@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "id": "book-catalog",
+  "name": "קטלוג הספרים",
+  "version": "0.1.0",
+  "stability": "stable",
+  "description": "קטלוג ספרים עם סנכרון, טעינת מאגרים ואינדקסים ברקע",
+  "author": "shishko",
+  "entrypoint": "index.html",
+  "minAppVersion": "0.9.98",
+  "sdkVersion": "1.x",
+  "permissions": [
+    "library.books.read",
+    "library.content.read",
+    "library.refresh",
+    "settings.read",
+    "tools.read",
+    "database.read",
+    "reader.open",
+    "app.open_url",
+    "ui.feedback",
+    "plugin.storage.read",
+    "plugin.storage.write",
+    "fs.user_files.write",
+    "events.subscribe:settings.changed",
+    "events.subscribe:theme.changed",
+    "network.localhost",
+    "plugin.open_other",
+    "app.run_on_startup",
+    "app.startup_contributions"
+  ],
+  "network": {
+    "enabled": true,
+    "allowlist": [
+      "127.0.0.1",
+      "https://hebrewbooks.org",
+      "https://www.hebrewbooks.org",
+      "https://beta.hebrewbooks.org",
+      "https://download.hebrewbooks.org"
+    ]
+  },
+  "contributes": {
+    "databaseSources": [
+      {
+        "id": "external_catalog",
+        "label": "קטלוגים חיצוניים",
+        "required": false
+      }
+    ],
+    "toolTab": {
+      "title": "קטלוג הספרים",
+      "order": 910,
+      "allowOrderBeforeBuiltIns": false,
+      "defaultPinned": true,
+      "iconName": "library_24_regular"
+    },
+    "startup": {
+      "activationEvents": [
+        "app.startup",
+        {
+          "topic": "settings.changed"
+        }
+      ]
+    }
+  },
+  "backgroundEntrypoint": "index.html"
+}
