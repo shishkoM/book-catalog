@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>קטלוג הספרים</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>קטלוג הספרים</h1>
+      <p id="summary" class="summary">טוען את ספריית אוצריא…</p>
+    </div>
+    <div class="topbar-actions">
+      <button id="importExcel" class="tonal-button" type="button" title="ייבוא קובץ xlsx, xls או csv">⇩ ייבוא מאקסל</button>
+      <button id="refreshLibraries" class="tonal-button" type="button" title="טעינה מחדש ומיזוג בלי למחוק מידע אישי">↻ רענון ספריות</button>
+      <button id="exportExcel" class="tonal-button" type="button">⇧ ייצוא לאקסל</button>
+      <button id="settingsButton" class="tonal-button" type="button">⚙ הגדרות</button>
+      <div class="zoom-controls" role="group" aria-label="גודל תצוגת הקטלוג">
+        <button id="zoomOut" class="icon-button" type="button" aria-label="הקטנת הקטלוג" title="הקטנה">−</button>
+        <input id="zoomValue" class="zoom-value" type="text" inputmode="numeric" value="100%" aria-label="גודל הקטלוג באחוזים" title="אפשר להקליד גודל בין 60% ל־160%">
+        <button id="zoomIn" class="icon-button" type="button" aria-label="הגדלת הקטלוג" title="הגדלה">＋</button>
+        <button id="zoomReset" class="zoom-reset" type="button" title="איפוס גודל הקטלוג">איפוס</button>
+      </div>
+      <button id="addBook" class="primary-button" type="button">＋ הוספת ספר ידני</button>
+      <input id="excelFile" class="hidden" type="file" accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" aria-label="בחירת קובץ אקסל">
+    </div>
+  </header>
+
+  <main>
+    <section class="filters" aria-label="חיפוש וסינון">
+      <div class="search-tools">
+        <label class="search-field">
+          <span>חיפוש</span>
+          <input id="query" type="search" autocomplete="off" placeholder="חיפוש, למשל: ספר:גאון יעקב, מחבר:קארו">
+        </label>
+        <button id="runSearch" class="tonal-button search-submit hidden" type="button" aria-hidden="true">חפש</button>
+        <span id="searchResultCount" class="search-result-count hidden" aria-live="polite" aria-hidden="true"></span>
+        <button id="exportSearchExcel" class="tonal-button hidden" type="button" title="ייצוא תוצאות החיפוש לאקסל" aria-hidden="true">ייצוא החיפוש לאקסל</button>
+      </div>
+      <div class="type-filter">
+        <span id="typeFilterLabel">סוגי ספרים</span>
+        <div id="typeFilterDropdown" class="type-filter-dropdown">
+          <button id="typeFilterButton" class="type-filter-button" type="button" aria-expanded="false" aria-controls="typeFilterOptions" aria-labelledby="typeFilterLabel typeFilterValue"><span id="typeFilterValue">כל הסוגים</span></button>
+          <div id="typeFilterOptions" class="type-filter-options" role="group" aria-labelledby="typeFilterLabel" hidden></div>
+        </div>
+        <select id="typeFilter" class="type-filter-native" multiple aria-hidden="true" tabindex="-1"></select>
+      </div>
+      <button id="clearFilters" class="tonal-button" type="button">ניקוי סינון</button>
+    </section>
+    <section id="bulkActions" class="bulk-actions hidden" aria-live="polite">
+      <span id="selectedCount">לא נבחרו ספרים</span>
+      <button id="deleteSelected" class="tonal-button delete-button" type="button">מחיקת הנבחרים</button>
+      <button id="clearSelection" class="tonal-button" type="button">ביטול הבחירה</button>
+    </section>
+
+    <div id="notice" class="notice hidden" role="status"></div>
+    <div id="catalogHeaderAnchor" class="catalog-header-anchor">
+      <div id="catalogHeaderViewport" class="catalog-header-viewport">
+        <div id="catalogHeader" class="catalog-header" role="row"></div>
+      </div>
+    </div>
+    <div id="catalogScroll" class="catalog-scroll">
+      <section id="bookList" class="book-list" aria-live="polite"></section>
+    </div>
+    <div id="showMore" class="show-more hidden" role="status" aria-live="polite"></div>
+    <div id="catalogLoadingStatus" class="catalog-loading-status hidden" role="status" aria-live="polite"><span class="catalog-loading-spinner" aria-hidden="true"></span><span>מציג מאגרים</span></div>
+    <div id="backgroundStatus" class="background-status hidden" role="status" aria-live="polite"></div>
+    <div id="emptyState" class="empty hidden">לא נמצאו ספרים התואמים לסינון.</div>
+  </main>
+
+  <dialog id="bookDialog">
+    <form id="bookForm" method="dialog">
+      <div class="dialog-title-row"><h2 id="dialogTitle">הוספת ספר ידני</h2><button id="closeDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
+      <div class="dialog-body-grid">
+      <input id="editId" type="hidden">
+      <input id="editTargetUid" type="hidden">
+      <label><span>מאגר</span><input id="manualRepository" maxlength="200"></label>
+      <label><span>הודפס בהוצאת</span><input id="manualPublisher" maxlength="300"></label>
+      <label><span>שם הספר</span><input id="manualTitle" required maxlength="200"></label>
+      <label><span>סוג הקובץ</span><input id="manualType" list="bookTypes" required maxlength="30" placeholder="pdf, text, epub…"><datalist id="bookTypes"><option value="text"><option value="pdf"><option value="epub"><option value="docx"><option value="external"></datalist></label>
+      <label><span>שם המחבר</span><input id="manualAuthor" maxlength="300"></label>
+      <label><span>נושא</span><input id="manualSubject" maxlength="300"></label>
+      <label><span>מקום הדפסה</span><input id="manualPrintingPlace" maxlength="200"></label>
+      <label><span>שנת הדפסה</span><input id="manualPrintingYear" maxlength="100"></label>
+      <label><span>שמות נוספים</span><input id="manualExtraTitles" maxlength="500"></label>
+      <label><span>מחברים נוספים</span><input id="manualAdditionalAuthors" maxlength="500"></label>
+      <label class="full-width-field"><span>נושאים נוספים</span><input id="manualAdditionalSubjects" maxlength="700"></label>
+      <label class="full-width-field"><span>נתיב הספרייה או מיקום</span><input id="manualPath" maxlength="1000" placeholder="הנתיב נועד להצגה ולחיפוש"></label>
+      <label><span>מספר סידורי במאגר</span><input id="manualSerialNumber" maxlength="100"></label>
+      <label><span>קישור לפתיחה</span><input id="manualOpenLink" type="url" maxlength="2000" placeholder="https://..."></label>
+      <label class="full-width-field"><span>הערות</span><textarea id="manualNote" rows="3" maxlength="1000"></textarea></label>
+      <p class="dialog-hint">בספר מאוצריא יישמרו רק השינויים והתוספות האישיים; רענון הספרייה לא ימחק אותם.</p>
+      </div>
+      <div class="dialog-actions"><button id="cancelDialog" class="tonal-button" type="button">ביטול</button><button class="primary-button" value="save" type="submit">שמירה</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="exportDialog">
+    <div class="export-dialog-content">
+      <div class="dialog-title-row"><h2>ייצוא נתוני הקטלוג</h2><button id="closeExportDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
+      <p class="dialog-hint">בחר מאגר אחד או יותר לייצוא.</p>
+      <label class="export-option select-all-option"><input id="selectAllRepositories" type="checkbox" checked><span>סימון הכול</span></label>
+      <div id="exportRepositoryList" class="export-repository-list"></div>
+      <button id="exportSelected" class="primary-button export-choice" type="button">ייצוא המאגרים המסומנים</button>
+    </div>
+  </dialog>
+
+
+  <dialog id="settingsDialog">
+    <div class="export-dialog-content settings-dialog-content">
+      <div class="dialog-title-row"><h2 id="settingsTitle">הגדרות</h2><button id="closeSettingsDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
+
+      <section id="settingsMainView" class="settings-view">
+        <h3>הגדרות חיפוש</h3>
+        <label class="setting-switch-row"><span>חיפוש מיידי בזמן ההקלדה (ברירת מחדל)</span><input id="searchImmediateEnabled" type="checkbox" checked><span class="setting-switch" aria-hidden="true"></span></label>
+        <div class="settings-menu">
+          <button id="refreshSettingsRow" class="settings-menu-row" type="button"><span>הגדרות רענון</span><span aria-hidden="true">›</span></button>
+          <button id="displaySettingsRow" class="settings-menu-row" type="button"><span>הגדרות תצוגה מתקדמות</span><span aria-hidden="true">›</span></button>
+          
+        </div>
+      </section>
+
+      <section id="displaySettingsView" class="settings-view hidden">
+        <button id="settingsBackFromDisplay" class="settings-back" type="button"><span aria-hidden="true">↑</span><span>חזרה להגדרות</span></button>
+        <h3>הגדרות תצוגה מתקדמות</h3>
+        <label class="setting-switch-row editions-setting-row"><span>הצגת מהדורות כקבוצה (כיבוי יציג כל ספר בנפרד בקטלוג)</span><input id="showEditionsEnabled" type="checkbox" checked><span class="setting-switch" aria-hidden="true"></span></label>
+        <div class="settings-menu">
+          <button id="columnVisibility" class="settings-menu-row" type="button"><span>עמודות מוצגות</span><span aria-hidden="true">›</span></button>
+          <button id="repositoryVisibility" class="settings-menu-row" type="button"><span>תצוגת מאגרים</span><span aria-hidden="true">›</span></button>
+          <button id="personalFoldersRow" class="settings-menu-row" type="button"><span>החרגת ספרים אישיים</span><span aria-hidden="true">›</span></button>
+        </div>
+      </section>
+
+      <section id="refreshSettingsView" class="settings-view hidden">
+        <button id="settingsBackFromRefresh" class="settings-back" type="button"><span aria-hidden="true">↑</span><span>חזרה להגדרות</span></button>
+        <h3>הגדרות רענון</h3>
+        <label class="export-option select-all-option auto-refresh-option"><input id="autoRefreshEnabled" type="checkbox"><span>טעינת מאגרים אוטומטית ברקע (כבוי כברירת מחדל)</span></label>
+        <p class="dialog-hint">כשהאפשרות כבויה, לא נטענים מחדש אוטומטית מאגרים שכבר מוצגים. קטלוג אוצריא הבסיסי ייטען אם עדיין אין מטמון. אפשר לטעון מאגר מסוים ידנית באמצעות כפתור ↻ לידו.</p>
+        <div id="refreshSourceList" class="refresh-source-list"></div>
+        <h4 class="refresh-subheading">אינדקסים</h4>
+        <label class="export-option select-all-option"><input id="indexesEnabled" type="checkbox" checked><span>הפעלת יצירה ורענון של אינדקסים</span></label>
+        <p class="dialog-hint">כשהאפשרות כבויה, לא ייווצרו ולא ירועננו אינדקסים. בחר אילו אינדקסים יישמרו וייבנו ברענון. ליד כל אינדקס מוצג אם הנתונים שלו שמורים במטמון.</p>
+        <p id="indexReleaseStatus" class="dialog-hint" role="status" aria-live="polite">בודק התאמה לגרסת התוסף…</p>
+        <div id="refreshIndexList" class="refresh-source-list"></div>
+        <button id="verifyIndexSizes" class="cache-clear-button export-choice" type="button">בדיקת גודל בפועל</button>
+        <p id="indexSizeAuditStatus" class="dialog-hint" role="status" aria-live="polite">המדידה המדויקת סופרת את הבתים הדחוסים של רשומות האינדקס. נפח האחסון הכולל של סביבת אוצריא יוצג בנפרד.</p>
+        <button id="saveRefreshSettings" class="primary-button export-choice" type="button">שמירת הגדרות</button>
+        <div class="cache-management">
+          <p class="dialog-hint">ניקוי המטמון ימחק רק את העותק המקומי השמור של קטלוג אוצריא. הוא לא ימחק ספרים או נתונים ממאגרי המקור.</p>
+          <button id="clearCatalogCache" class="cache-clear-button export-choice" type="button">מחיקת מטמון הקטלוג</button>
+        </div>
+      </section>
+
+      <section id="repositorySettingsView" class="settings-view hidden">
+        <button id="settingsBackFromRepository" class="settings-back" type="button"><span aria-hidden="true">↑</span><span>חזרה להגדרות</span></button>
+        <h3>תצוגת מאגרים</h3>
+        <p class="dialog-hint">הסרת סימון מסתירה את המאגר בלבד ואינה מוחקת את ספריו. סדר המאגרים כאן משמש כמיון משני: תחילה לפי העמודה שנבחרה בקטלוג, ובתוך ערך זה לפי סדר המאגרים כאן.</p>
+        <label class="export-option select-all-option"><input id="selectAllVisibleRepositories" type="checkbox"><span>הצגת כל המאגרים</span></label>
+        <div id="visibleRepositoryList" class="export-repository-list"></div>
+        <button id="saveRepositoryVisibility" class="primary-button export-choice" type="button">שמירת התצוגה</button>
+      </section>
+
+      <section id="personalFoldersView" class="settings-view hidden">
+        <button id="settingsBackFromPersonalFolders" class="settings-back" type="button"><span aria-hidden="true">↑</span><span>חזרה להגדרות</span></button>
+        <h3>החרגת ספרים אישיים</h3>
+        <p class="dialog-hint">הוסף תיקייה כדי להוציא את הספרים שבתוכה מהתצוגה הרגילה. לאחר ההוספה אפשר לבחור אם להציג אותה בקטלוג ובאיזה אופן.</p>
+        <div class="personal-folder-toolbar"><button id="addPersonalFolder" class="primary-button" type="button">הוסף תיקייה</button><span id="personalFolderStatus" class="dialog-hint" aria-live="polite"></span></div>
+        <div id="personalFolderPicker" class="personal-folder-picker hidden"><div class="personal-folder-picker-heading"><strong>בחר תיקייה מתוך ספריית אוצריא</strong><button id="closePersonalFolderPicker" class="tonal-button" type="button">סגירה</button></div><div id="personalFolderTree" class="personal-folder-tree"><p class="dialog-hint">טוען את מבנה התיקיות…</p></div></div>
+        <div id="personalFolderSelected" class="personal-folder-selected"><p class="dialog-hint">עדיין לא נוספו תיקיות.</p></div>
+      </section>
+
+      <section id="columnSettingsView" class="settings-view hidden">
+        <button id="settingsBackFromColumn" class="settings-back" type="button"><span aria-hidden="true">↑</span><span>חזרה להגדרות</span></button>
+        <h3>עמודות מוצגות</h3>
+        <p class="dialog-hint">עמודה ריקה לחלוטין לא תוצג גם כשהיא מסומנת.</p>
+        <label class="export-option select-all-option"><input id="selectAllVisibleColumns" type="checkbox"><span>הצגת כל העמודות הזמינות</span></label>
+        <div id="visibleColumnList" class="export-repository-list"></div>
+        <button id="saveColumnVisibility" class="primary-button export-choice" type="button">שמירת העמודות</button>
+      </section>
+    </div>
+  </dialog>
+
+
+  <dialog id="importConflictDialog">
+    <div class="export-dialog-content">
+      <div class="dialog-title-row"><h2>נתונים שונים בקובץ Excel</h2></div>
+      <p id="importConflictBody" class="import-conflict-body"></p>
+      <div class="dialog-actions conflict-actions">
+        <button id="importConflictHost" class="tonal-button" type="button">להעדיף את נתוני המאגר</button>
+        <button id="importConflictExcel" class="primary-button" type="button">להעדיף את נתוני Excel</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="detailsDialog">
+    <div class="details-dialog-content">
+      <div class="dialog-title-row"><h2 id="detailsTitle">תצוגה מקדימה ופרטים נוספים</h2><button id="closeDetailsDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
+      <div id="detailsLoading" class="details-loading" role="status">טוען את פרטי הספר…</div>
+      <div id="detailsBody" class="details-body hidden"></div>
+    </div>
+  </dialog>
+
+  <dialog id="authorDialog">
+    <div class="author-dialog-content">
+      <div class="dialog-title-row"><h2 id="authorTitle">ספרי המחבר</h2><button id="closeAuthorDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
+      <div id="authorMeta" class="author-meta" aria-live="polite"></div>
+      <div id="authorBookList" class="author-book-list"></div>
+    </div>
+  </dialog>
+
+  <dialog id="topicDialog">
+    <div class="topic-dialog-content">
+      <div class="dialog-title-row"><h2 id="topicTitle">ספרים בנושא</h2><button id="closeTopicDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
+      <div id="topicBookList" class="topic-book-list"></div>
+    </div>
+  </dialog>
+
+  <dialog id="editionDialog">
+    <div class="edition-dialog-content">
+      <div class="dialog-title-row edition-title-row"><div class="edition-title-block"><h2 id="editionTitle">מהדורות הספר</h2><div id="editionAuthorTitle" class="edition-author-title"></div><div id="editionCommonMeta" class="edition-common-meta"></div></div><button id="closeEditionDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
+      <div id="editionBookList" class="edition-book-list"></div>
+    </div>
+  </dialog>
+
+  <script>window.__bookCatalogPerfHtmlStart = performance.now(); console.info('[book-catalog perf] HTML reached scripts');</script>
+  <script src="xlsx.full.min.js"></script>
+  <script>console.info('[book-catalog perf] xlsx library evaluated', { elapsedMs: (performance.now() - window.__bookCatalogPerfHtmlStart).toFixed(1) });</script>
+  <script src="script.js"></script>
+</body>
+</html>

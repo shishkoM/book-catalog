@@ -1,0 +1,4 @@
+*.otzplugin
+book-catalog-*.zip
+book-catalog-diagnostics-*.json*
+*.log
