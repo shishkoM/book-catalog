@@ -8,6 +8,8 @@ on:
       - script.js
       - catalog-work.js
       - catalog-query.js
+      - scripts/browser-benchmark.cjs
+      - tests/helpers/browser-runtime.cjs
   workflow_dispatch:
 
 permissions:
