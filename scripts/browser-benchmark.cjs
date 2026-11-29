@@ -35,7 +35,7 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
   try {
     for (const [label, ref] of options.baselineRef ? [['baseline', options.baselineRef], ['current', null]] : [['current', null]]) {
       const server = await createServer({ ...options, ref }); servers.push(server);
-      versions.push({ label, server, cold: [], warm: [], bootRuns: [], queries: Object.fromEntries(queries.map(query => [query, { switching: [], repeat: [], rows: null, ids: null }])) });
+      versions.push({ label, server, cold: [], warm: [], bootRuns: [], queries: Object.fromEntries(queries.map(query => [query, { switching: [], repeat: [], indexReady: [], rows: null, ids: null }])) });
     }
     for (let sample = 0; sample < options.bootSamples; sample += 1) {
       const order = sample % 2 ? versions.slice().reverse() : versions;
@@ -69,7 +69,7 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
               const result = version.queries[query];
               if (result.rows !== null && (result.rows !== switching.rows || JSON.stringify(result.ids) !== JSON.stringify(switching.ids))) throw new Error(`${version.label}: result identity changed for ${query}`);
               result.rows = switching.rows; result.ids = switching.ids;
-              result.switching.push(switching.elapsedMs); result.repeat.push(repeat.elapsedMs);
+              result.switching.push(switching.elapsedMs); result.repeat.push(repeat.elapsedMs); result.indexReady.push({ switching: switching.indexReady, repeat: repeat.indexReady });
             }
             const after = await cdp.sample(true);
             version.resources = { timeDomain: cdp.timeDomain, wallMs: Date.now() - startedAt, before, after, deltas: metricDelta(before, after),
@@ -82,7 +82,7 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
     for (const version of versions) {
       const resources = version.resources;
       report.results.push({ label: version.label, source: version.server.metadata, coldBootToPaintMs: summary(version.cold), warmBootToPaintMs: summary(version.warm), bootRuns: version.bootRuns,
-        firstQuery: version.firstQuery, queries: Object.fromEntries(Object.entries(version.queries).map(([query, result]) => [query, { rows: result.rows, firstIds: result.ids, switchingToPaintMs: summary(result.switching), repeatToPaintMs: summary(result.repeat) }])),
+        firstQuery: version.firstQuery, queries: Object.fromEntries(Object.entries(version.queries).map(([query, result]) => [query, { rows: result.rows, firstIds: result.ids, switchingToPaintMs: summary(result.switching), repeatToPaintMs: summary(result.repeat), indexReady: result.indexReady }])),
         resources: { ...resources, sampledMainHeapPeakBytes: Math.max(0, ...(resources?.observations.heapSamples || []).map(item => item.usedJSHeapSize)), longTaskDurationsMs: summary((resources?.observations.longTasks || []).map(item => item.duration)) } });
     }
     report.resultAgreement = report.results.length < 2 ? null : queries.every(query => {
