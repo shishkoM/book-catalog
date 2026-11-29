@@ -2343,7 +2343,8 @@
 
   async function persistFieldSearchIndexNow(index, options = {}) {
     if (!options.task) return runCatalogHeavyTask(`persist:field:${index.field}:${index.snapshot?.catalogRevision}:${index.snapshot?.overlayRevision}`,
-      task => persistFieldSearchIndexNow(index, { ...options, task }), { ...options, optional: true,
+      task => persistFieldSearchIndexNow(index, { ...options, task }), { ...options, optional: options.manual !== true,
+        priority: options.manual === true ? 10 : options.priority,
         isCurrent: () => fieldSearchIndexCaches.get(index.field)?.index === index && recordMatchesCatalogSnapshot(index) })
       .catch(error => { if (error?.name === 'AbortError') return false; throw error; });
     const task = options.task, releaseIndex = catalogMemoryBudget.pin(`index:field:${index.field}`);
@@ -8220,7 +8221,9 @@
     let completed = 0;
     diagLog('field_index_manual_refresh_start', { catalogueBooks: books.length, fields: FIELD_INDEX_FIELDS.slice(), validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
     try {
-      await deletePersistedFieldSearchIndexes();
+      // Keep the last-good on-disk field indexes until each replacement is committed.
+      // Clearing every persisted index up front makes a single failed write destructive.
+      fieldSearchIndexCaches.clear();
       const generation = searchRunGeneration;
       for (const field of FIELD_INDEX_FIELDS) {
         if (status) status.textContent = `ברענון… ${completed}/${FIELD_INDEX_FIELDS.length} — ${field}`;
@@ -8233,8 +8236,14 @@
         owner.promise = null;
         if (!index) { fieldSearchIndexCaches.delete(field); throw new Error('בניית אינדקס העמודות הופסקה עקב שינוי בקטלוג'); }
         owner.index = index; owner.bookCount = index.bookCount;
-        const persisted = await persistFieldSearchIndex(index);
-        if (!persisted) throw new Error(`שמירת אינדקס העמודה ${field} נכשלה`);
+        const persisted = await persistFieldSearchIndex(index, { manual: true });
+        if (!persisted) {
+          const reason = !hostCatalogSnapshotCommitted() ? 'קטלוג הספרים טרם נשמר במלואו' :
+            !recordMatchesCatalogSnapshot(index) ? 'נתוני הקטלוג השתנו במהלך השמירה' :
+            fieldSearchIndexCaches.get(field)?.index !== index ? 'אינדקס העמודה הוחלף במהלך השמירה' :
+            'שמירת הנתונים נקטעה או נכשלה; יש לבדוק את יומן האבחון ואת שטח האחסון';
+          throw new Error(`שמירת אינדקס העמודה ${field} נכשלה: ${reason}`);
+        }
         completed += 1;
         if (status) status.textContent = `ברענון… ${completed}/${FIELD_INDEX_FIELDS.length}`;
         diagLog('field_index_manual_refresh_field_complete', { field, completed, total: FIELD_INDEX_FIELDS.length, grams: index.postings.size });
@@ -8246,7 +8255,7 @@
       clearIndexSize('fieldSearch');
       await refreshIndexSizes();
     } catch (error) {
-      diagLog('field_index_manual_refresh_failed', { completed, total: FIELD_INDEX_FIELDS.length, message: String(error?.message || error) });
+      diagLog('field_index_manual_refresh_failed', { completed, total: FIELD_INDEX_FIELDS.length, message: String(error?.message || error), preservedPreviousIndexes: true });
       if (status) status.textContent = `הרענון נכשל (${completed}/${FIELD_INDEX_FIELDS.length})`;
       console.warn('[book-catalog] field search indexes rebuild failed', error);
       showNotice(`בניית אינדקס חיפוש העמודות נכשלה: ${clean(error?.message || error)}`, true);
