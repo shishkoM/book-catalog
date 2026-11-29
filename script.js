@@ -440,7 +440,10 @@
     // Evict the entire cold-query cache under pressure, never the search index
     // or prepared view just to keep secondary unindexed search acceleration.
     const coldOwner = coldQueryDocs;
-    trackCatalogMemory('text:cold-query', coldOwner, coldQueryDocBytes, coldQueryDocCount,
+    // The entry cap limits separately managed cache owners, not the weak
+    // book keys inside this one byte-capped cache. Charging every book against
+    // maxEntries=20000 evicted it immediately on 100k-book catalogues.
+    trackCatalogMemory('text:cold-query', coldOwner, coldQueryDocBytes, 1,
       () => { if (coldQueryDocs === coldOwner) clearColdQueryDocuments(); });
     trackCatalogMemory('text:fields', searchFieldCache, fields.estimatedBytes, fields.entries, () => searchFieldCache.clear());
     for (const [key, memo] of [['memo:sort', sortCache], ['memo:author-title', authorTitleSetCache], ['memo:edition', editionGroupKeyCache]]) {
