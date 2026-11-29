@@ -70,12 +70,17 @@ function args() {
     // personal record. The UI error is intentional and must remain recoverable.
     const manualBefore = await page.evaluate(() => __catalogTest.state.manualBooks.length);
     await page.locator('#addBook').click(); await page.locator('#manualTitle').fill('טיוטה מוגנת');
+    await page.locator('#manualType').fill('pdf');
+    assert.equal(await page.locator('#bookForm').evaluate(form => form.checkValidity()), true, 'The storage-failure fixture must pass native form validation');
     await page.evaluate(() => __catalogTest.saveRestore());
     assert.equal(await page.evaluate(() => __host.restored), null);
     assert.equal(await page.evaluate(() => __host.unsaved), true);
+    const manualWritesBefore = await page.evaluate(() => __host.calls['storage.set'] || 0);
     await page.evaluate(() => { __host.failStorage = true; });
     await page.locator('#bookForm button[type="submit"]').click();
-    await page.waitForFunction(() => document.querySelector('#notice').classList.contains('error'));
+    await page.waitForFunction(() => document.querySelector('#notice').classList.contains('error') &&
+      document.querySelector('#notice').textContent === 'שמירת הספר הידני נכשלה.', null, { timeout: 10000 });
+    assert.ok(await page.evaluate(before => (__host.calls['storage.set'] || 0) > before, manualWritesBefore), 'The submit must reach the injected SDK storage failure');
     assert.equal(await page.evaluate(() => __catalogTest.state.manualBooks.length), manualBefore);
     await page.evaluate(() => { __host.failStorage = false; }); await page.locator('#cancelDialog').click();
     report.checks.push('unsaved editor disables eviction; injected quota failure preserves personal records');

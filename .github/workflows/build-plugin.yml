@@ -46,12 +46,14 @@ jobs:
       - name: Run regression tests
         run: node --test tests/*.test.cjs
       - name: Install pinned browser harness
+        id: browser-tools
         run: |
           npm install --prefix .ci-deps --no-package-lock --ignore-scripts playwright@1.62.1
           .ci-deps/node_modules/.bin/playwright install --with-deps chromium
       - name: Validate UI, restore, IndexedDB and thirty lifecycle cycles
         run: node tests/ui-browser.cjs --count 10000 --cycles 30 --output artifacts/ui-browser.json
       - name: Validate offline Excel workers, cancellation and thirty operation cycles
+        if: always() && steps.browser-tools.outcome == 'success'
         run: node tests/excel-browser.cjs --cycles 30
       - name: Save browser evidence
         if: always()
