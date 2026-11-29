@@ -1,0 +1,58 @@
+name: Extended catalog performance benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      book_count:
+        description: 'Synthetic catalog size'
+        required: true
+        type: choice
+        options:
+          - '10000'
+          - '100000'
+          - '300000'
+        default: '10000'
+      cycles:
+        description: 'Measured search cycles'
+        required: true
+        type: choice
+        options:
+          - '3'
+          - '10'
+          - '30'
+        default: '10'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Browser performance (manual only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CODEX_PRIMARY_RUNTIME_NODE_MODULES: ${{ github.workspace }}/.ci-deps/node_modules
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - name: Check out repository and baseline
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Chromium
+        run: |
+          npm install --prefix .ci-deps --no-package-lock --ignore-scripts playwright@1.62.1
+          .ci-deps/node_modules/.bin/playwright install --with-deps chromium
+      - name: Measure cold and warm startup, queries and memory
+        run: node scripts/browser-benchmark.cjs --count ${{ inputs.book_count }} --cycles ${{ inputs.cycles }} --boot-samples 2 --output artifacts/browser-${{ inputs.book_count }}.json
+      - name: Upload measurements when available
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-benchmark-${{ inputs.book_count }}
+          path: artifacts/**
+          if-no-files-found: warn
+          retention-days: 30
