@@ -32,6 +32,34 @@ function args() {
     assert.ok((await page.evaluate(() => __catalogTest.snapshot())).mounted < 150);
     report.checks.push('real DOM bounded at startup; RTL');
 
+    // The index-size status can be longer than the dialog width (especially
+    // with incomplete column indexes). Its refresh button must remain visible
+    // at narrow widths and with long Hebrew status text.
+    const indexLayout = await page.evaluate(() => {
+      const fixture = document.createElement('div');
+      fixture.id = 'refreshIndexList';
+      fixture.style.cssText = 'width:260px;max-width:260px;box-sizing:border-box;direction:rtl;position:fixed;top:0;left:0;z-index:99999;background:white';
+      const row = document.createElement('label');
+      row.className = 'export-option refresh-source-option';
+      const checkbox = document.createElement('input'); checkbox.type = 'checkbox';
+      const title = document.createElement('span'); title.className = 'refresh-index-label'; title.textContent = 'אינדקס חיפוש עמודות';
+      const size = document.createElement('small'); size.className = 'refresh-index-size';
+      size.textContent = 'גודל: 15.81 MB (8/12 עמודות; בתים בפועל נמדדו; חסרות עמודות נוספות ארוכות במיוחד)';
+      const button = document.createElement('button'); button.className = 'icon-button source-refresh-now'; button.type = 'button'; button.textContent = '↻';
+      row.append(checkbox, title, size, button); fixture.append(row); document.body.append(fixture);
+      const box = node => node.getBoundingClientRect();
+      const parent = box(fixture), control = box(button), status = box(size), titleBox = box(title);
+      const result = { buttonInside: control.left >= parent.left - 1 && control.right <= parent.right + 1,
+        statusInside: status.left >= parent.left - 1 && status.right <= parent.right + 1,
+        wrapsToNextLine: status.top >= titleBox.bottom - 1,
+        statusFits: size.scrollWidth <= size.clientWidth + 1,
+        buttonWidth: control.width };
+      fixture.remove(); return result;
+    });
+    assert.ok(indexLayout.buttonInside && indexLayout.statusInside && indexLayout.wrapsToNextLine && indexLayout.statusFits && indexLayout.buttonWidth >= 30, JSON.stringify(indexLayout));
+    report.checks.push('long field index status wraps; refresh control remains visible at 260px');
+
+
     await page.evaluate(() => { const { scroller, listOffset } = __catalogTest.metrics(); scroller.scrollTop = listOffset + 80 * __catalogTest.snapshot().rowHeight; });
     await frame(page);
     const reuse = await page.evaluate(async () => {
