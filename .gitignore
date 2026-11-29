@@ -2,3 +2,6 @@
 book-catalog-*.zip
 book-catalog-diagnostics-*.json*
 *.log
+dist/
+test-results/
+__pycache__/

@@ -1,0 +1,314 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+
+function ids(rows) {
+  return Array.from(rows).flatMap(row => Array.from(row._editionGroup || [row], book => book.id)).sort();
+}
+function orderedIds(rows) {
+  return Array.from(rows).flatMap(row => Array.from(row._editionGroup || [row], book => book.id));
+}
+
+for (const disable of ['all', 'search']) test(`plain search is exact with ${disable} indexes disabled`, () => {
+  const c = loadSearchRuntime();
+  c.state.refreshSettings.showEditions = false;
+  if (disable === 'all') c.state.refreshSettings.indexesEnabled = false;
+  else c.state.refreshSettings.indexes.search = false;
+  const books = c.setBooks([{ id: 'a', title: 'aaaa' }, { id: 'b', title: 'bbbb' }]);
+  assert.deepEqual(ids(c.filteredBooks(books, 'zzzz')), []);
+  assert.deepEqual(ids(c.filteredBooks(books, 'aaaa')), ['a']);
+});
+
+test('live numeric postings still refer to the same books after a same-count reorder', async () => {
+  const c = loadSearchRuntime();
+  const oldBooks = c.setBooks([{ id: 'a', title: 'aaaa' }, { id: 'b', title: 'bbbb' }]);
+  const built = await c.build(oldBooks);
+  const record = { version: 9, pluginReleaseVersion: '0.1.0', bookCount: 2,
+    sourceTitleLayout: 1, data: c.serializeSearchIndex(built, oldBooks) };
+  const restored = await c.restoreSearchIndexRecord(oldBooks, record);
+  const reordered = [oldBooks[1], oldBooks[0]];
+  const rebound = await c.rebindSearchIndexBooks(restored, oldBooks, reordered);
+  assert.ok(rebound);
+  assert.deepEqual(ids(c.indexedSearchCandidates(reordered, c.parseAdvancedQuery('a'), rebound)), ['a']);
+});
+
+const fixture = () => [
+  { id: 'a1', source: 'manual', title: 'גָּאוֹן יעקב', author: 'רבי יעקב', topics: 'תורה, הלכה', type: 'pdf', repository: 'מאגר א', printingYear: '1901', note: 'ראשון' },
+  { id: 'a2', source: 'manual', title: 'גאון יעקב', author: 'יעקב', topics: 'תורה', type: 'text', repository: 'מאגר ב', printingYear: '1950', note: '' },
+  { id: 'b', source: 'manual', title: 'ספר יעקב מחבר: ישראל', author: 'ישראל', topics: 'היסטוריה', type: 'pdf', repository: 'מאגר א', printingYear: '2005', publisher: 'דפוס חדש' },
+  { id: 'c', source: 'manual', title: 'Alpha beta', author: 'Other', extraTitles: 'Gamma', type: 'epub', repository: 'Hidden', printingYear: '1850' },
+  { id: 'd', source: 'manual', title: 'beta alpha', author: '', topics: '', type: 'text', repository: 'מאגר א', printingYear: '' },
+];
+const queries = ['zzzz', 'א', 'יע', 'יעקב', 'גאון יעקב', 'Alpha', 'מאגר:מאגר א', 'ספר:גאון יעקב',
+  'מחבר:יעקב', 'נושא:תורה', 'לא:היסטוריה', 'חסר:הוצאה', 'שנה:1900-1999', 'מאגר:מאגר א, יעקב',
+  'נושא:תורה, לא:ראשון', 'סוג:pdf', 'ספר:ספר יעקב מחבר: ישראל', 'שנה:1900-1999, מחבר:יעקב', 'לא:zzzz, חסר:מחבר'];
+
+for (const grouped of [false, true]) for (const prepared of [false, true]) {
+  test(`cooperative fallback preserves grammar/visibility/types/editions (grouped=${grouped}, prepared=${prepared})`, async () => {
+    const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, exactSearchRows,' });
+    c.state.refreshSettings.indexesEnabled = false;
+    c.state.refreshSettings.showEditions = grouped;
+    c.state.hiddenRepositories.add('Hidden');
+    c.setTypes(['pdf', 'text']);
+    const books = c.setBooks(fixture());
+    if (prepared) c.setBase(books, c.filteredBooks(books, ''));
+    for (const query of queries) {
+      const expected = orderedIds(c.filteredBooks(books, query));
+      const generation = c.setQuery(query);
+      const actual = await c.prepareExactSearchResults(books, query, generation);
+      assert.deepEqual(orderedIds(actual), expected, query);
+      assert.equal(c.exactSearchRows(books, query), actual);
+    }
+  });
+}
+
+test('old exact queries yield and cannot publish after cancellation or same-count snapshot replacement', async () => {
+  let yields = 0;
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, exactSearchRows,',
+    setTimeout(callback) { yields += 1; return setImmediate(callback); } });
+  c.state.refreshSettings.indexesEnabled = false;
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(Array.from({ length: 5000 }, (_, i) => ({ id: String(i), title: 'aaaa' })));
+  const generation = c.setQuery('aaaa');
+  const first = c.prepareExactSearchResults(books, 'aaaa', generation);
+  c.setQuery('zzzz');
+  assert.equal(await first, null);
+  assert.ok(yields > 0);
+  assert.equal(c.exactSearchRows(books, 'aaaa'), null);
+  const nextGeneration = c.setQuery('aaaa');
+  const second = c.prepareExactSearchResults(books, 'aaaa', nextGeneration);
+  c.setBooks(Array.from({ length: 5000 }, (_, i) => ({ id: String(i), title: 'bbbb' })));
+  assert.equal(await second, null);
+});
+
+test('fresh and restored indexes use numeric postings and return the same exact matches', async () => {
+  const c = loadSearchRuntime();
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(fixture());
+  c.state.refreshSettings.indexesEnabled = false;
+  const expected = new Map(queries.map(query => [query, ids(c.filteredBooks(books, query))]));
+  c.state.refreshSettings.indexesEnabled = true;
+  const built = await c.build(books);
+  for (const map of [...built.fields.values(), ...built.grams.values(), ...built.shortGrams.values(), built.shortAnyBooks, built.editionGroups]) {
+    for (const posting of map.values()) assert.ok(posting instanceof Uint32Array);
+  }
+  for (const query of queries) assert.deepEqual(ids(c.filteredBooks(books, query)), expected.get(query), `built ${query}`);
+  const data = c.serializeSearchIndex(built, books);
+  assert.equal(data.shortAnyBooks[0][1], built.shortAnyBooks.get(data.shortAnyBooks[0][0]), 'serialization shares numeric buffers');
+  const restored = await c.restoreSearchIndexRecord(books, { version: 9, pluginReleaseVersion: '0.1.0', sourceTitleLayout: 1, bookCount: books.length, data });
+  c.setIndex(books, restored);
+  for (const query of queries) assert.deepEqual(ids(c.filteredBooks(books, query)), expected.get(query), `restored ${query}`);
+});
+
+test('partial and field indexes rebind numeric positions once per changed live snapshot', async () => {
+  const c = loadSearchRuntime();
+  const books = c.setBooks(fixture());
+  const built = await c.build(books);
+  const partial = { ...built, fields: new Map(), grams: new Map(), shortGrams: new Map(), editionGroups: new Map(), order: null, partial: true };
+  const fieldIndex = await c.buildFieldSearchIndex('title', books, 0);
+  c.setFieldIndex('title', books, fieldIndex);
+  c.setIndex(books, partial);
+  const reordered = c.setBooks(books.slice().reverse().map(book => ({ ...book })));
+  const rebound = await c.ensureSearchIndex(reordered, { shortOnly: true });
+  assert.ok(rebound);
+  assert.deepEqual(ids(c.indexedSearchCandidates(reordered, c.parseAdvancedQuery('ג'), rebound)), ['a1', 'a2', 'b', 'd']);
+  const field = await c.ensureFieldSearchIndex('title', reordered, 0);
+  const clause = c.parseAdvancedQuery('ספר:גאון').clauses[0];
+  assert.deepEqual(ids(c.fieldIndexCandidates(reordered, clause, field)), ['a1', 'a2']);
+});
+
+test('same-count replacement with different identities uses fallback without rebuilding or a wrong binding', async () => {
+  const c = loadSearchRuntime();
+  const books = c.setBooks([{ id: 'a', title: 'aaaa' }, { id: 'b', title: 'bbbb' }]);
+  await c.build(books);
+  const replacement = c.setBooks([{ id: 'c', title: 'cccc' }, { id: 'd', title: 'dddd' }]);
+  assert.equal(await c.ensureSearchIndex(replacement), null);
+  assert.equal(await c.ensureSearchIndex(replacement), null);
+  const sameCount = c.setBooks(replacement.map(book => ({ ...book })));
+  assert.equal(await c.ensureSearchIndex(sameCount), null);
+});
+
+test('normalized text caches evict within entry and byte budgets without changing matching', () => {
+  const c = loadSearchRuntime({ extraExports: 'createSearchTextCache,' });
+  const cache = c.createSearchTextCache(2, 8, 0), a = {}, b = {}, d = {};
+  cache.set(a, 'aaaa'); cache.set(b, 'bb');
+  assert.equal(cache.get(a), 'aaaa');
+  cache.set(d, 'dd');
+  assert.equal(cache.get(b), undefined, 'least recently used value is evicted');
+  cache.set(d, 'too-long-for-budget');
+  assert.equal(cache.get(d), undefined);
+  assert.ok(cache.stats().codeUnits <= 8);
+  const fields = { title: 'a' };
+  cache.set(b, fields); fields.author = 'long author'; cache.set(b, fields);
+  assert.equal(cache.get(b), undefined, 'growth of cached field objects is accounted for');
+});
+
+test('text-cache recency handles overwrite, delete and clear within metadata-inclusive byte caps', () => {
+  const c = loadSearchRuntime({ extraExports: 'createSearchTextCache,' });
+  const cache = c.createSearchTextCache(3, 1000), a = {}, b = {}, d = {}, e = {};
+  cache.set(a, 'a'); cache.set(b, 'bb'); cache.set(d, 'ccc');
+  assert.equal(cache.get(a), 'a');
+  cache.set(e, 'dddd');
+  assert.equal(cache.get(b), undefined, 'the least recently used entry is evicted');
+  cache.set(d, 'changed');
+  assert.equal(cache.get(d), 'changed');
+  assert.equal(cache.delete(a), true);
+  assert.equal(cache.delete(a), false);
+  assert.equal(cache.stats().entries, 2);
+  assert.equal(cache.stats().codeUnits, 11);
+  assert.equal(cache.stats().estimatedBytes, 22 + 2 * cache.stats().entryOverheadBytes);
+  cache.clear();
+  assert.equal(cache.stats().entries, 0);
+  assert.equal(cache.stats().estimatedBytes, 0);
+  cache.set(a, 'reused');
+  assert.equal(cache.get(a), 'reused');
+  const bytesLimited = c.createSearchTextCache(100, 300);
+  bytesLimited.set('a', 'b'); bytesLimited.set('c', 'd'); bytesLimited.set('e', 'f');
+  assert.equal(bytesLimited.get('a'), undefined, 'node/key/value overhead triggers byte eviction before the entry cap');
+  assert.equal(bytesLimited.stats().entries, 2);
+  assert.ok(bytesLimited.stats().estimatedBytes <= bytesLimited.stats().maxBytes);
+});
+
+test('shared field normalization avoids sequential-scan cache thrashing without growing budgets', () => {
+  const c = loadSearchRuntime({
+    extraExports: `normalizationCalls() { return normalizeCalls; }, fieldCacheStats() { return searchFieldCache.stats(); },`,
+    setup: `let normalizeCalls = 0; const normalizeOriginal = normalizeText;
+      normalizeText = value => { normalizeCalls += 1; return normalizeOriginal(value); };`
+  });
+  const books = Array.from({ length: 10000 }, (_, i) => ({ publisher: i % 2 ? 'הוצאת בּדיקה' : 'דפוס חדש', printingYear: String(1900 + i % 100) }));
+  for (let pass = 0; pass < 2; pass++) {
+    for (const book of books) c.advancedFieldValue(book, 'publisher');
+    for (const book of books) c.advancedFieldValue(book, 'printingYear');
+  }
+  assert.ok(c.normalizationCalls() <= 102, 'normalization follows distinct metadata values, not catalog length');
+  const stats = c.fieldCacheStats();
+  assert.ok(stats.entries <= 102);
+  assert.equal(stats.maxEntries, 8192);
+  assert.equal(stats.maxCodeUnits, 4 * 1024 * 1024);
+  assert.ok(stats.codeUnits <= stats.maxCodeUnits);
+  assert.ok(stats.estimatedBytes <= stats.maxBytes);
+  books[0].publisher = 'מהדורה חדשה';
+  assert.equal(c.advancedFieldValue(books[0], 'publisher'), 'מהדורה חדשה', 'raw text keys do not retain a stale per-book field value');
+});
+
+test('text-key cache budgets include retained keys as well as normalized values', () => {
+  const c = loadSearchRuntime({ extraExports: 'createSearchTextCache,' });
+  const cache = c.createSearchTextCache(2, 10, 0);
+  cache.set('long-key', 'value');
+  assert.equal(cache.get('long-key'), undefined);
+  cache.set('raw', 'text');
+  assert.equal(cache.stats().codeUnits, 7);
+  cache.set('next', 'one');
+  assert.equal(cache.get('raw'), undefined);
+  assert.equal(cache.stats().codeUnits, 7);
+});
+
+test('component-normalized haystacks preserve whole-string and cross-field phrase semantics', () => {
+  const c = loadSearchRuntime({ extraExports: `
+    referenceHaystack(book) {
+      return normalizeText([bookDisplayTitle(book), book.extraTitles, book.author, book.additionalAuthors,
+        book.topics, book.repository, repositoryLabel(book), book.serialNumber, book.publisher,
+        book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type), book.note].join(' '));
+    },
+  ` });
+  const books = [
+    { title: '  אָב־ \n', extraTitles: ' [ג] ', author: 'Σ', additionalAuthors: ' Ａ', repository: 'מאגר', type: 'PDF', note: 'בּדיקה' },
+    { title: 'Alpha', extraTitles: 'beta', author: null, printingYear: '１９９０', serialNumber: 123, type: '', note: '... ' },
+    { title: 'a\u0301', extraTitles: '\u0301 b', author: 'İΣ', path: 'a/b_c\\d', type: 'text', note: '״׳--\t' },
+  ];
+  for (const book of books) assert.equal(c.bookSearchHaystack(book), c.referenceHaystack(book));
+  assert.equal(c.matchesAdvancedQuery(books[1], c.parseAdvancedQuery('לא:alpha beta')), false);
+  assert.equal(c.matchesAdvancedQuery(books[1], c.parseAdvancedQuery('לא:beta gamma')), true);
+});
+
+test('broad prepared-view queries skip repository checks when no repository is hidden', () => {
+  const c = loadSearchRuntime({ extraExports: `
+    rejectVisibilityChecks() { repositoryIsVisible = () => { throw new Error('unexpected repository scan'); }; },
+  ` });
+  c.state.refreshSettings.indexesEnabled = false;
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(fixture());
+  c.setBase(books, c.filteredBooks(books, ''));
+  const expected = new Map(['חסר:הוצאה', 'שנה:1900-1999', 'לא:ראשון'].map(query => [query, orderedIds(c.filteredBooks(books, query))]));
+  c.rejectVisibilityChecks();
+  for (const [query, rows] of expected) assert.deepEqual(orderedIds(c.filteredBooks(books, query)), rows);
+});
+
+test('repeating the same query uses the result before intersecting postings', async () => {
+  const c = loadSearchRuntime();
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(fixture());
+  const index = await c.build(books);
+  const rows = c.filteredBooks(books, 'גאון');
+  index.fields.values = () => { throw new Error('candidate intersection should not repeat'); };
+  assert.equal(c.filteredBooks(books, 'גאון'), rows);
+});
+
+test('a reordered short sidecar can upgrade to its saved full index without reverting positions', async () => {
+  const c = loadSearchRuntime({ extraExports: `restoreShortSearchIndexRecord,
+    setPersisted(record) { persistedSearchIndexRecord = record; persistedSearchIndexLoaded = true; },` });
+  const books = c.setBooks([{ id: 'a', title: 'aaaa' }, { id: 'b', title: 'bbbb' }]);
+  const built = await c.build(books);
+  const record = { version: 9, savedAt: 1234, pluginReleaseVersion: '0.1.0', sourceTitleLayout: 1,
+    bookCount: 2, data: c.serializeSearchIndex(built, books) };
+  const short = await c.restoreShortSearchIndexRecord(books, { ...record, version: 1, data: { shortAnyBooks: record.data.shortAnyBooks } });
+  c.setIndex(books, short); c.setPersisted(record);
+  const reversed = c.setBooks([books[1], books[0]]);
+  assert.ok(await c.ensureSearchIndex(reversed, { shortOnly: true }));
+  const full = await c.ensureSearchIndex(reversed);
+  assert.equal(full.partial, false);
+  assert.deepEqual(ids(c.indexedSearchCandidates(reversed, c.parseAdvancedQuery('aaaa'), full)), ['a']);
+});
+
+test('concurrent field requests serialize actual restore/build work', async () => {
+  const c = loadSearchRuntime({
+    extraExports: 'getPeakFieldWork() { return peakWork; },',
+    setup: `let activeWork = 0, peakWork = 0;
+      loadFieldSearchIndex = async (field, books) => {
+        activeWork += 1; peakWork = Math.max(peakWork, activeWork);
+        await delay(1); activeWork -= 1;
+        return { field, bookCount: books.length, postings: new Map(), pluginReleaseVersion: '0.1.0', sourceTitleLayout: 1 };
+      };`
+  });
+  const books = c.setBooks(fixture());
+  const indexes = await Promise.all(['title', 'author', 'topics'].map(field => c.ensureFieldSearchIndex(field, books, 0)));
+  assert.equal(indexes.length, 3);
+  assert.equal(c.getPeakFieldWork(), 1);
+});
+
+test('numeric serialization yields, shares live buffers and stops when its owner is replaced', async () => {
+  let yields = 0;
+  const c = loadSearchRuntime({ extraExports: 'serializeSearchIndexCooperatively,',
+    setTimeout(callback) { yields += 1; return setImmediate(callback); } });
+  const books = c.setBooks(Array.from({ length: 1000 }, (_, i) => ({ id: String(i), title: `book${i}` })));
+  const index = await c.build(books);
+  const before = yields;
+  let current = true;
+  const pending = c.serializeSearchIndexCooperatively(index, books, () => current);
+  current = false;
+  assert.equal(await pending, null);
+  assert.ok(yields > before);
+  const data = await c.serializeSearchIndexCooperatively(index, books);
+  assert.equal(data.tokenDictionary, index.tokenDictionary);
+  assert.equal(data.fields[0][1][0][1], index.fields.get(data.fields[0][0]).get(data.fields[0][1][0][0]));
+  assert.ok(data.fields[0][1][0][1].byteLength > 0, 'serialization never detaches live search buffers');
+});
+
+test('search dispatch completes through the exact path when indexing is disabled or fails', async () => {
+  for (const mode of ['disabled', 'failed']) {
+    const c = loadSearchRuntime({
+      extraExports: 'ensureSearchIndexForSearch, exactSearchRows, getRenderCount() { return renderCount; },',
+      setup: `let renderCount = 0; resetAndRender = () => { renderCount += 1; };
+        setCatalogLoadingStatus = () => {}; hideNotice = () => {}; showNotice = () => {};
+        ${mode === 'failed' ? 'ensureSearchIndex = async () => { throw new Error("unavailable"); };' : ''}`,
+      setTimeout(callback) { return setImmediate(callback); }
+    });
+    c.state.refreshSettings.indexesEnabled = mode !== 'disabled';
+    c.state.refreshSettings.showEditions = false;
+    const books = c.setBooks([{ id: 'a', title: 'aaaa' }, { id: 'b', title: 'bbbb' }]);
+    const generation = c.setQuery('zzzz');
+    await c.ensureSearchIndexForSearch(generation);
+    assert.deepEqual(ids(c.exactSearchRows(books, 'zzzz')), []);
+    assert.equal(c.getRenderCount(), 1);
+  }
+});

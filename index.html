@@ -16,6 +16,7 @@
       <button id="importExcel" class="tonal-button" type="button" title="ייבוא קובץ xlsx, xls או csv">⇩ ייבוא מאקסל</button>
       <button id="refreshLibraries" class="tonal-button" type="button" title="טעינה מחדש ומיזוג בלי למחוק מידע אישי">↻ רענון ספריות</button>
       <button id="exportExcel" class="tonal-button" type="button">⇧ ייצוא לאקסל</button>
+      <button id="cancelExcel" class="tonal-button hidden" type="button">ביטול פעולת Excel</button>
       <button id="settingsButton" class="tonal-button" type="button">⚙ הגדרות</button>
       <div class="zoom-controls" role="group" aria-label="גודל תצוגת הקטלוג">
         <button id="zoomOut" class="icon-button" type="button" aria-label="הקטנת הקטלוג" title="הקטנה">−</button>
@@ -225,8 +226,7 @@
   </dialog>
 
   <script>window.__bookCatalogPerfHtmlStart = performance.now(); console.info('[book-catalog perf] HTML reached scripts');</script>
-  <script src="xlsx.full.min.js"></script>
-  <script>console.info('[book-catalog perf] xlsx library evaluated', { elapsedMs: (performance.now() - window.__bookCatalogPerfHtmlStart).toFixed(1) });</script>
+  <script src="catalog-runtime.js"></script>
   <script src="script.js"></script>
 </body>
 </html>

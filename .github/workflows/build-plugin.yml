@@ -2,57 +2,48 @@ name: Build Otzaria plugin
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '*.js'
+      - '*.html'
+      - '*.css'
+      - 'manifest.json'
+      - 'plugin-files.json'
+      - 'THIRD_PARTY_LICENSES.txt'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/build-plugin.yml'
+  pull_request:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Package .otzplugin
+    name: Test and package .otzplugin
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Validate plugin files and read version
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check runtime syntax
+        shell: bash
+        run: |
+          for file in *.js; do node --check "$file"; done
+
+      - name: Run regression tests
+        run: node --test tests/*.test.cjs
+
+      - name: Build and validate installable packages
         id: plugin
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          files = [
-              "manifest.json",
-              "index.html",
-              "script.js",
-              "style.css",
-              "xlsx.full.min.js",
-              "THIRD_PARTY_LICENSES.txt",
-          ]
-          for filename in files:
-              if not Path(filename).is_file():
-                  raise SystemExit(f"Missing required plugin file: {filename}")
-          manifest = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
-          if manifest.get("id") != "book-catalog":
-              raise SystemExit("Unexpected plugin ID in manifest.json")
-          version = manifest.get("version")
-          if not isinstance(version, str) or not version or not all(c.isalnum() or c in ".-_" for c in version):
-              raise SystemExit("Invalid plugin version")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"version={version}\n")
-          PY
-
-      - name: Build installable package
-        shell: bash
-        run: |
-          mkdir -p dist
-          zip -q -9 "dist/book-catalog-${{ steps.plugin.outputs.version }}.otzplugin" \
-            manifest.json index.html script.js style.css xlsx.full.min.js THIRD_PARTY_LICENSES.txt
-          cp "dist/book-catalog-${{ steps.plugin.outputs.version }}.otzplugin" \
-             "dist/book-catalog-${{ steps.plugin.outputs.version }}.zip"
-          unzip -t "dist/book-catalog-${{ steps.plugin.outputs.version }}.otzplugin"
+        run: python3 scripts/build_plugin.py
 
       - name: Upload downloadable packages
         uses: actions/upload-artifact@v4

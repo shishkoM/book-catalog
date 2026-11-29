@@ -1,0 +1,12 @@
+[
+  "manifest.json",
+  "index.html",
+  "background.html",
+  "catalog-background.js",
+  "catalog-runtime.js",
+  "script.js",
+  "style.css",
+  "excel-worker.js",
+  "xlsx.full.min.js",
+  "THIRD_PARTY_LICENSES.txt"
+]

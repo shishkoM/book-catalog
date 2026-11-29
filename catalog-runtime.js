@@ -1,0 +1,155 @@
+/* Small runtime utilities shared by the catalogue and its regression tests. */
+(function (root, factory) {
+  'use strict';
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.BookCatalogRuntime = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  // Store detached records, never references to a catalogue or a workbook.
+  // The byte budget is a conservative UTF-16 estimate, including entry overhead.
+  function createDiagnosticBuffer({ maxEntries = 1500, maxBytes = 2 * 1024 * 1024, maxEventBytes = 16 * 1024 } = {}) {
+    const slots = new Array(maxEntries);
+    let start = 0, size = 0, bytes = 0, dropped = 0, sequence = 0;
+    const evict = () => {
+      bytes -= slots[start].bytes;
+      slots[start] = undefined;
+      start = (start + 1) % maxEntries;
+      size -= 1;
+      dropped += 1;
+    };
+    return {
+      push(type, details = {}) {
+        let record = { ...details, seq: ++sequence, time: new Date().toISOString(), epochMs: Date.now(), type };
+        let json;
+        try { json = JSON.stringify(record); }
+        catch (_) { record = { seq: sequence, time: record.time, type, detailsUnavailable: true }; json = JSON.stringify(record); }
+        if (json.length * 2 + 128 > maxEventBytes) {
+          record = { seq: sequence, time: record.time, type, detailsTruncated: true };
+          json = JSON.stringify(record);
+        }
+        const entryBytes = json.length * 2 + 128;
+        if (entryBytes > maxBytes || maxEntries < 1) { dropped += 1; return; }
+        while (size && (size >= maxEntries || bytes + entryBytes > maxBytes)) evict();
+        slots[(start + size) % maxEntries] = { value: JSON.parse(json), bytes: entryBytes };
+        size += 1; bytes += entryBytes;
+      },
+      rows() { return Array.from({ length: size }, (_, i) => slots[(start + i) % maxEntries].value); },
+      clear() { slots.fill(undefined); start = size = bytes = dropped = sequence = 0; },
+      stats() { return { entries: size, estimatedBytes: bytes, dropped, maxEntries, maxBytes }; }
+    };
+  }
+
+  // A consumer deadline does not cancel SDK work. Keep the slot and identity
+  // until the original promise settles, even after all consumers time out.
+  function createRequestGate({ limit, name, timeoutMs }) {
+    const pending = new Map();
+    let peak = 0, started = 0, timeouts = 0;
+    const pendingError = message => Object.assign(new Error(message), {
+      code: 'catalog_request_pending', requestPending: true, retryable: false, source: name
+    });
+    function run(key, work, options = {}) {
+      const timeout = options.timeoutMs ?? timeoutMs;
+      let entry = pending.get(key);
+      if (entry?.timedOut) return Promise.reject(pendingError(`${name}: הבקשה הקודמת עדיין פעילה במארח`));
+      if (entry) return entry.consumer;
+      if (pending.size >= limit) return Promise.reject(pendingError(`${name}: ממתין לסיום בקשות קודמות במארח`));
+      entry = { timedOut: false, timer: null, consumer: null };
+      pending.set(key, entry);
+      peak = Math.max(peak, pending.size); started += 1;
+      const actual = Promise.resolve().then(work);
+      entry.consumer = new Promise((resolve, reject) => {
+        if (timeout > 0) entry.timer = setTimeout(() => {
+          entry.timedOut = true; timeouts += 1;
+          reject(pendingError(options.message || `${name}: המארח לא השיב בזמן; הבקשה עדיין פעילה`));
+        }, timeout);
+        const settle = (complete, value) => {
+          clearTimeout(entry.timer);
+          if (pending.get(key) === entry) pending.delete(key);
+          // An awaiting consumer may issue its next request immediately. Release
+          // the settled operation before making that continuation runnable.
+          complete(value);
+        };
+        actual.then(value => settle(resolve, value), error => settle(reject, error));
+      });
+      return entry.consumer;
+    }
+    return { run, stats: () => ({ name, limit, active: pending.size, peak, started, timeouts }) };
+  }
+
+  // One active write and one latest pending snapshot. Superseded callers wait
+  // for that latest snapshot; older writes can never commit after newer ones.
+  function createLatestWriter(write) {
+    let active = false, pending = null;
+    const idleWaiters = [];
+    async function drain() {
+      if (active) return;
+      active = true;
+      try {
+        while (pending) {
+          const batch = pending; pending = null;
+          try {
+            const result = await write(batch.value);
+            batch.waiters.forEach(waiter => waiter.resolve(result));
+          } catch (error) { batch.waiters.forEach(waiter => waiter.reject(error)); }
+        }
+      } finally { active = false; idleWaiters.splice(0).forEach(resolve => resolve()); }
+    }
+    const enqueue = value => new Promise((resolve, reject) => {
+      if (pending) { pending.value = value; pending.waiters.push({ resolve, reject }); }
+      else pending = { value, waiters: [{ resolve, reject }] };
+      void drain();
+    });
+    enqueue.idle = () => !active && !pending ? Promise.resolve() : new Promise(resolve => idleWaiters.push(resolve));
+    return enqueue;
+  }
+
+  // Compare persisted values during a source refresh, never during startup or
+  // a search. Metadata such as _detailsFetchedAt is deliberately included.
+  function sameStoredValue(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+    if (Array.isArray(left) !== Array.isArray(right)) return false;
+    const keys = Object.keys(left);
+    if (keys.length !== Object.keys(right).length) return false;
+    return keys.every(key => Object.prototype.hasOwnProperty.call(right, key) && sameStoredValue(left[key], right[key]));
+  }
+
+  async function reuseUnchangedBooks(previous, incoming, yieldToUi = () => Promise.resolve(), getIdentity = null) {
+    if (previous === incoming) return previous;
+    if (!Array.isArray(previous) || previous.length !== incoming.length) return incoming;
+    // Saved postings are positional and intentionally validated by bookCount.
+    // Keep the established physical order when a provider returns the same IDs
+    // in a different order. This work happens at refresh commit, never at boot.
+    if (getIdentity) {
+      const byIdentity = new Map();
+      for (let i = 0; i < incoming.length; i++) {
+        const key = getIdentity(incoming[i]);
+        if (!key || byIdentity.has(key)) { byIdentity.clear(); break; }
+        byIdentity.set(key, incoming[i]);
+        if ((i + 1) % 1000 === 0) await yieldToUi();
+      }
+      if (byIdentity.size === previous.length) {
+        const ordered = new Array(previous.length);
+        let matched = true;
+        for (let i = 0; i < previous.length; i++) {
+          const key = getIdentity(previous[i]);
+          if (!byIdentity.has(key)) { matched = false; break; }
+          ordered[i] = byIdentity.get(key); byIdentity.delete(key);
+          if ((i + 1) % 1000 === 0) await yieldToUi();
+        }
+        if (matched) incoming = ordered;
+      }
+    }
+    let unchanged = true;
+    for (let i = 0; i < incoming.length; i++) {
+      if (sameStoredValue(previous[i], incoming[i])) incoming[i] = previous[i];
+      else unchanged = false;
+      if ((i + 1) % 1000 === 0) await yieldToUi();
+    }
+    return unchanged ? previous : incoming;
+  }
+
+  return { createDiagnosticBuffer, createRequestGate, createLatestWriter, sameStoredValue, reuseUnchangedBooks };
+});

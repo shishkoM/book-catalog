@@ -490,7 +490,7 @@ dialog :where([class*="dialog-content"], .settings-dialog-content, .settings-vie
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-#authorDialog .related-virtual-spacer, #topicDialog .related-virtual-spacer {
+#authorDialog .related-virtual-spacer, #topicDialog .related-virtual-spacer, #editionDialog .related-virtual-spacer {
   display: block;
   width: 1px;
   min-height: 0;
