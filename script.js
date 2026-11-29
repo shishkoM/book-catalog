@@ -9412,7 +9412,10 @@
     }
     if (!books.length && !state.loading && !searchAwaitingIndex) {
       requestAnimationFrame(() => {
-        if (generation === renderGeneration && !renderedBooks.length) recordFirstCatalogueRows({ resultRows: 0, paintedRows: 0, rowBuildMs: 0, domCommitMs: 0 });
+        if (generation === renderGeneration && !renderedBooks.length) {
+          catalogRestoreScroll = null;
+          recordFirstCatalogueRows({ resultRows: 0, paintedRows: 0, rowBuildMs: 0, domCommitMs: 0 });
+        }
       });
     }
   }
@@ -9852,7 +9855,8 @@
     const geometry = readCatalogGeometry();
     if (!geometry) return;
     const metrics = catalogViewportMetrics(geometry);
-    const restoring = catalogRestoreScroll !== null && !state.loading && !searchInProgress;
+    const restoring = catalogRestoreScroll !== null && !state.loading && !searchInProgress &&
+      renderedBooks.length > 0 && catalogTopSpacer && el.bookList.contains(catalogTopSpacer);
     if (restoring) metrics.scrollTop = Math.min(Math.max(0, renderedBooks.length - 1), catalogRestoreScroll) * (geometry.row + geometry.gap);
     const grid = work.grid ? prepareCatalogGridTemplate(catalogRequestedColumns || renderedColumns, geometry) : null;
     const horizontalSource = catalogHorizontalSource || el.catalogScroll;
@@ -9895,7 +9899,6 @@
       if (horizontalTargetPosition !== horizontal) horizontalTarget.scrollLeft = horizontal;
     }
     catalogHorizontalSource = null;
-    if (restoring) restoreCatalogueScrollIfNeeded(metrics, geometry);
     if (plan) {
       const { count, start, end, step, created, rowBuildMs } = plan;
       const commitStartedAt = searchDiagNow();
@@ -9916,6 +9919,7 @@
       recordFirstCatalogueRows({ resultRows: count, paintedRows: end - start, rowBuildMs, domCommitMs });
       finishPendingSearchPaint(searchRunGeneration, { rowBuildMs, domCommitMs, paintedRows: end - start });
     }
+    if (restoring) restoreCatalogueScrollIfNeeded(metrics, geometry);
     focusPendingCatalogRow();
   }
   function disposeCatalogLayout() {
@@ -11000,10 +11004,11 @@
   }
 
   function restoreCatalogueScrollIfNeeded(metrics, geometry) {
-    if (catalogRestoreScroll === null || appRunMode === 'background' || state.loading || searchInProgress) return;
+    // Preferences can finish before async ordering/grouping has any rows. Keep
+    // the saved position until the prepared virtual view supplies its extent.
+    if (catalogRestoreScroll === null || appRunMode === 'background' || state.loading || searchInProgress || !renderedBooks.length) return;
     const position = catalogRestoreScroll;
     catalogRestoreScroll = null;
-    if (!renderedBooks.length) return;
     const { row, gap } = geometry || catalogVirtualStep();
     const { scroller, listOffset } = metrics || catalogViewportMetrics();
     const top = Math.max(0, listOffset + Math.min(renderedBooks.length - 1, position) * (row + gap));

@@ -21,7 +21,7 @@ function loadUi(overrides = {}) {
       visibleColumnValue, clearVisibleColumnValues,
       activeColumnsForCatalogue, prepareCatalogSelection, setCatalogSelection,
       clearBookSelection, estimatedUiValueBytes, filterRelatedBooks,
-      supportsCatalogRestoreVersion, validateCatalogRestoreState, collectCatalogRestoreState, flushCatalogRestoreState,
+      supportsCatalogRestoreVersion, validateCatalogRestoreState, collectCatalogRestoreState, flushCatalogRestoreState, restoreCatalogueScrollIfNeeded,
       setRows(rows) { renderedBooks = rows; },
       setupLayoutRows(rows, create) {
         renderedBooks = rows; renderedColumns = [{ key: 'title' }]; createBookRow = create;
@@ -282,6 +282,19 @@ test('older host versions remain usable without attempting the new restore API',
   assert.equal(calls, 0);
 });
 
+test('restore retains its logical position until asynchronous catalogue rows are available', () => {
+  const ui = loadUi();
+  ui.setupRestore(restoreState({ query: '', scrollRow: 100 }));
+  const scroller = { scrollTop: 0 }, metrics = { scroller, listOffset: 40 }, geometry = { row: 84, gap: 8 };
+  ui.restoreCatalogueScrollIfNeeded(metrics, geometry);
+  assert.equal(ui.restoreStatus().scroll, 100, 'layout before prepared rows must not consume the saved position');
+  assert.equal(scroller.scrollTop, 0);
+  ui.setRows(Array.from({ length: 1000 }, (_, i) => book(i)));
+  ui.restoreCatalogueScrollIfNeeded(metrics, geometry);
+  assert.equal(scroller.scrollTop, 9240);
+  assert.equal(ui.restoreStatus().scroll, null);
+});
+
 test('cold restored search reentry preserves undo and draft, while a new submission records its previous query', () => {
   const ui = loadUi();
   ui.state.manualBooks = [book(0)];
@@ -388,13 +401,23 @@ test('layout frame batches reads before writes, caches geometry during scrolling
     MutationObserver: class { constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this); } observe() {} disconnect() { this.disconnected = true; } },
   });
   Object.assign(ui.el, { catalogScroll: host, bookList: list, catalogHeader: header, catalogHeaderViewport: header, catalogHeaderAnchor: anchor });
-  ui.setupLayoutRows(Array.from({ length: 1000 }, (_, i) => book(i)), (_, index) => new Element(String(index)));
+  ui.setupRestore(restoreState({ query: '', scrollRow: 100 }));
+  let storedScroll = 0;
+  Object.defineProperty(host, 'scrollTop', { get() { return storedScroll; }, set(value) {
+    if (value === 9200) assert.ok(list.children.length > 2, 'restored scroll is written after rows and spacers are committed');
+    trace.push('write'); storedScroll = value;
+  } });
   const frame = () => { trace.length = 0; const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); const firstWrite = trace.indexOf('write'); assert.ok(firstWrite < 0 || !trace.slice(firstWrite).includes('read'), 'all geometry reads precede style/DOM writes'); };
-  ui.bindCatalogLayout(); ui.renderCatalogVirtualWindow();
+  ui.bindCatalogLayout();
+  frame();
+  assert.equal(ui.restoreStatus().scroll, 100, 'an early layout frame cannot discard pending restoration');
+  ui.setupLayoutRows(Array.from({ length: 1000 }, (_, i) => book(i)), (_book, _columns, index) => new Element(String(index)));
+  ui.renderCatalogVirtualWindow();
   assert.equal(frames.size, 1, 'resize, grid, sticky and rows share one pending frame');
   frame();
+  assert.equal(host.scrollTop, 9200); assert.equal(ui.restoreStatus().scroll, null);
   const initial = ui.layoutStats();
-  assert.equal(initial.geometryReads, 1);
+  assert.equal(initial.geometryReads, 2);
   for (let i = 1; i <= 20; i += 1) { host.scrollTop = i * 92; ui.paintCatalogWindow(); ui.paintCatalogWindow(); frame(); }
   assert.equal(ui.layoutStats().geometryReads, initial.geometryReads, 'plain scroll reuses dimensions and scroll owner');
   ui.invalidateCatalogGeometry(); frame();

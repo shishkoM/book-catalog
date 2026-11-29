@@ -68,8 +68,11 @@ function instrument(source) {
       setDraft(value) { el.query.value = value; lastQueryInputValue = value; },
       dispose() { if (typeof disposeCatalogUi === 'function') disposeCatalogUi(); },
       async idle() {
-        await testPaint(() => !searchInProgress && !state.loading);
+        // Both versions paint before the queue finishes publishing the complete
+        // catalogue. A fixed delay can reload the baseline mid-transaction.
+        await testPaint(() => !searchInProgress && !state.loading && !catalogQueueRunning && !catalogRefreshInProgress);
         if (typeof catalogCacheWriter === 'function') await catalogCacheWriter.idle?.();
+        if (!hostBooksCacheIsComplete || completeCatalogSourceBooks !== state.hostBooks) throw new Error('Warm benchmark requires a committed complete catalogue cache');
         await new Promise(resolve => setTimeout(resolve, 300));
       },
       storage: {

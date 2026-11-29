@@ -34,3 +34,32 @@ test('local browser fixture server serves shipped assets and instrumented SDK st
     assert.deepEqual(server.failures, []);
   } finally { await server.close(); }
 });
+
+
+test('browser warm readiness waits for baseline publication and accepts an empty committed catalogue', async () => {
+  const body = instrument('(() => {})();').match(/async idle\(\) \{([\s\S]*?)\n      \},\n      storage:/)[1];
+  for (const hasWriter of [false, true]) {
+    let predicate, ready, writerWaits = 0;
+    const books = [];
+    const context = vm.createContext({
+      state: { loading: false, hostBooks: books }, searchInProgress: false,
+      catalogQueueRunning: true, catalogRefreshInProgress: false,
+      hostBooksCacheIsComplete: false, completeCatalogSourceBooks: null,
+      testPaint(check) { predicate = check; return new Promise(resolve => { ready = resolve; }); },
+      setTimeout(callback) { callback(); }
+    });
+    if (hasWriter) { context.catalogCacheWriter = () => {}; context.catalogCacheWriter.idle = async () => { writerWaits++; }; }
+    vm.runInContext(`globalThis.waitForIdle = async () => {${body}}`, context);
+    const waiting = context.waitForIdle();
+    assert.equal(predicate(), false, 'first paint is not proof that the catalogue commit finished');
+    context.catalogQueueRunning = false; context.catalogRefreshInProgress = true;
+    assert.equal(predicate(), false);
+    context.catalogRefreshInProgress = false;
+    context.hostBooksCacheIsComplete = true; context.completeCatalogSourceBooks = books;
+    assert.equal(predicate(), true); ready(); await waiting;
+    assert.equal(writerWaits, hasWriter ? 1 : 0);
+    context.hostBooksCacheIsComplete = false;
+    const failed = context.waitForIdle(); ready();
+    await assert.rejects(failed, /committed complete catalogue cache/);
+  }
+});
