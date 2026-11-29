@@ -1,0 +1,46 @@
+name: Search speed comparison
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/verify-search-speed.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Before/after Chromium (${{ matrix.books }} books)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        books: [10000, 100000]
+    env:
+      CODEX_PRIMARY_RUNTIME_NODE_MODULES: ${{ github.workspace }}/.ci-deps/node_modules
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install browser benchmark dependencies
+        run: |
+          npm install --prefix .ci-deps --no-package-lock --ignore-scripts playwright@1.62.1
+          .ci-deps/node_modules/.bin/playwright install --with-deps chromium
+      - name: Compare against pre-Issue-1 baseline
+        run: |
+          node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --output artifacts/search-${{ matrix.books }}.json
+      - name: Upload complete measured results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: search-speed-${{ matrix.books }}
+          path: artifacts/search-${{ matrix.books }}.json
+          if-no-files-found: warn
+          retention-days: 30
