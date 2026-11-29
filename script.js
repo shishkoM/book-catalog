@@ -12163,8 +12163,17 @@
     let haystack;
     return (parsedQuery?.clauses || []).every(clause => {
       if (clause.kind === 'text') {
-        haystack ??= bookSearchHaystack(book);
-        return clause.value.split(' ').filter(Boolean).every(word => haystack.includes(word));
+        // Plain-text terms match independently anywhere in the book metadata.
+        // Checking fields in order avoids constructing a large all-fields
+        // haystack for every book in a cold or uncached search. Retain the
+        // joined haystack for NOT queries, where multiword phrase semantics
+        // explicitly depend on the combined text.
+        return clause.value.split(' ').filter(Boolean).every(word => {
+          for (const field of MIXED_TEXT_SEARCH_FIELDS) {
+            if (advancedFieldValue(book, field).includes(word)) return true;
+          }
+          return false;
+        });
       }
       if (clause.kind === 'not') {
         haystack ??= bookSearchHaystack(book);
