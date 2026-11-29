@@ -31,7 +31,10 @@ test('SDK deadline keeps the real request slot until settlement and deduplicates
   assert.ok(results.every(result => result.status === 'rejected' && result.reason.requestPending));
   assert.equal(calls, 2); assert.equal(gate.stats().active, 2);
   await assert.rejects(gate.run('a', () => 123), error => error.requestPending);
-  finishA('late'); finishB('late'); await tick();
+  let idle = false; gate.idle().then(() => { idle = true; }); await tick();
+  assert.equal(idle, false); assert.equal(gate.stats().timedOutActive, 2);
+  finishA('late'); await tick(); assert.equal(idle, false);
+  finishB('late'); await tick(); assert.equal(idle, true);
   assert.equal(gate.stats().active, 0);
   assert.equal(await gate.run('c', () => 'recovered'), 'recovered'); await tick();
   assert.equal(gate.stats().active, 0); assert.equal(gate.stats().peak, 2);

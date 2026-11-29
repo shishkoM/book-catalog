@@ -5,3 +5,7 @@ book-catalog-diagnostics-*.json*
 dist/
 test-results/
 __pycache__/
+
+.ci-deps/
+node_modules/
+artifacts/

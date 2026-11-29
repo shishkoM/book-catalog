@@ -1,0 +1,94 @@
+{
+  "format": "catalog-index-codec-profile-v1",
+  "commit": "7533896",
+  "codecSha256": "5e63647cc1d60497500f789f39135f52ab8b783c7997e2e8a951f123c258b5f5",
+  "count": 10000,
+  "seed": 259,
+  "node": "v24.22.3",
+  "samples": 1,
+  "definition": "One local full10k synthetic-index observation. Wall elapsed times; no browser/CPU-utilization/RAM claims. Tracked buffer counts exclude object/string/native heap.",
+  "legacy": {
+    "graphStructuredCloneMs": 127.2220440000001,
+    "jsonEncodeMs": 503.4257429999998,
+    "jsonBytes": 4264850,
+    "gzipSyncMs": 33.106329999999616,
+    "gzipBytes": 281540
+  },
+  "binary": {
+    "packWallMs": 966.5328249999998,
+    "unpackWallMs": 387.2573190000003,
+    "storageFormat": "gzip-binary-search-v1",
+    "bytes": 251182,
+    "profiles": [
+      {
+        "encodeMs": 761.2591120000002,
+        "binaryBytes": 2915155,
+        "inputNumericBytes": 7494772,
+        "numericArenaBytes": 7494772,
+        "numericLists": 23401,
+        "peakTrackedBufferBytes": 3417519,
+        "compressionMs": 63.54158499999994,
+        "payloadBytes": 251182,
+        "transferredBuffers": 1,
+        "transferredBytes": 251182,
+        "postMessageSynchronousMs": 0.044715999999880296,
+        "execution": "worker",
+        "inputTransferBytes": 2915155,
+        "codec": "BCI1",
+        "operation": "encode",
+        "outputBytes": 251182,
+        "peakDefinition": "Explicit binary payload buffers, including stream collection/copy upper bound; excludes borrowed live postings and JS object/string/native compressor memory. Not process RAM."
+      },
+      {
+        "decodeMs": 257.3503340000002,
+        "binaryBytes": 2915155,
+        "numericArenaBytes": 7494772,
+        "numericLists": 23401,
+        "peakTrackedBufferBytes": 10912291,
+        "inflateMs": 45.99008099999992,
+        "transferredBuffers": 1,
+        "transferredBytes": 7494772,
+        "postMessageSynchronousMs": 13.90973699999995,
+        "execution": "worker",
+        "inputTransferBytes": 251182,
+        "codec": "BCI1",
+        "operation": "decode",
+        "payloadBytes": 251182,
+        "retainedPayloadBytes": 251182,
+        "peakDefinition": "Explicit input/binary/numeric buffers and stream collection upper bound; includes incoming payload whether borrowed or transferred, excludes JS object/string/native decompressor memory. Not process RAM."
+      }
+    ]
+  },
+  "streamingExport": {
+    "wallMs": 1273.818416,
+    "writer": "streaming-ooxml-zip",
+    "rows": 10000,
+    "sheets": 1,
+    "workbookCellObjects": 0,
+    "compressedArchiveBytes": 928107,
+    "maxInputRows": 256,
+    "maxPendingChunks": 1,
+    "largestXmlChunkBytes": 3614,
+    "peakLinkPositionBytes": 49152,
+    "peakTrackedBufferBytes": 1916208,
+    "peakDefinition": "Conservative explicit compressed chunks + Blob copy + bounded XML chunks + link row IDs; excludes native compression and JS strings/objects. Not process RAM.",
+    "outputBlobBytes": 928947
+  },
+  "workers": {
+    "created": 2,
+    "terminated": 2,
+    "inputTransfers": [
+      {
+        "buffers": 1,
+        "unique": 1,
+        "bytes": 2915155
+      },
+      {
+        "buffers": 1,
+        "unique": 1,
+        "bytes": 251182
+      }
+    ]
+  },
+  "restored": true
+}

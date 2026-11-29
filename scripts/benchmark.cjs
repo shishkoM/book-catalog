@@ -112,7 +112,7 @@ async function measureTrial(options) {
   // These API timings are deliberately separate from disk/codec/structured
   // clone. restore reads the in-memory format-9 object returned by serialize.
   const serialized = wallTime(() => c.serializeSearchIndex(build.value, books));
-  const record = { version: 9, bookCount: books.length, pluginReleaseVersion: build.value.pluginReleaseVersion,
+  const record = { ...c.indexSnapshotMetadata(books), version: 9, bookCount: books.length, pluginReleaseVersion: build.value.pluginReleaseVersion,
     sourceTitleLayout: build.value.sourceTitleLayout, data: serialized.value };
   const restored = await wallTimeAsync(() => c.restoreSearchIndexRecord(books, record));
   if (!restored.value) throw new Error('In-memory index restore did not complete');
@@ -168,11 +168,13 @@ function snapshotSource(directory, label, reader, metadata) {
   const script = reader('script.js');
   fs.writeFileSync(path.join(target, 'script.js'), script);
   const dependencies = [];
-  try {
-    const runtime = reader('catalog-runtime.js');
-    fs.writeFileSync(path.join(target, 'catalog-runtime.js'), runtime);
-    dependencies.push({ file: 'catalog-runtime.js', bytes: runtime.length, sha256: sha256(runtime) });
-  } catch (_) { /* The pinned baseline has no runtime module. */ }
+  for (const file of ['catalog-runtime.js', 'catalog-work.js', 'catalog-store.js', 'catalog-source-pages.js', 'catalog-query.js', 'catalog-index-codec.js']) {
+    try {
+      const runtime = reader(file);
+      fs.writeFileSync(path.join(target, file), runtime);
+      dependencies.push({ file, bytes: runtime.length, sha256: sha256(runtime) });
+    } catch (_) { /* Older pinned baselines may not have an optional runtime module. */ }
+  }
   return { label, file: path.join(target, 'script.js'), trials: [], source: {
     ...metadata, scriptBytes: script.length, scriptSha256: sha256(script), dependencies,
     startup: describeStartup(reader),

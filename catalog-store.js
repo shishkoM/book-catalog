@@ -1,0 +1,407 @@
+/* Immutable provider chunks, atomic manifests, and fenced cross-view leases. */
+(function (root, factory) {
+  'use strict';
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else { root.BookCatalogStore = api; if (root.BookCatalogRuntime) root.BookCatalogRuntime.store = api; }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+  let sequence = 0;
+  const unique = () => typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID()
+    : Date.now().toString(36) + '-' + (++sequence).toString(36) + '-' + Math.random().toString(36).slice(2);
+  const staleError = message => Object.assign(new Error(message || 'Catalogue snapshot changed'), { code: 'catalog_snapshot_conflict' });
+  const abortError = () => Object.assign(new Error('Catalogue operation cancelled'), { name: 'AbortError' });
+  const sourceRecordKey = (key, revision) => 'catalogSource:' + key + ':' + revision;
+  const sourcePointerKey = key => 'catalogSourceLatest:' + key;
+  const manifestKeys = ['completeCatalog', 'hostBooks', 'catalogSummary', 'catalogSourceRegistry'];
+
+  function createIdbBackend(openDb) {
+    return {
+      async transact(keys, update, { write = false, expand = null } = {}) {
+        const db = await openDb();
+        try {
+          return await new Promise((resolve, reject) => {
+            const tx = db.transaction('catalogs', write ? 'readwrite' : 'readonly'), store = tx.objectStore('catalogs');
+            const values = new Map(), requested = new Set(); let pending = 0, result, failure = null, applied = false;
+            const fail = error => { failure = error; try { tx.abort(); } catch (_) { reject(error); } };
+            const request = names => {
+              for (const key of names) {
+                if (requested.has(key)) continue;
+                requested.add(key); pending++;
+                const read = store.get(key);
+                read.onsuccess = () => { values.set(key, read.result || null); pending--; if (!pending) apply(); };
+                read.onerror = () => fail(read.error || new Error('Catalogue record read failed'));
+              }
+            };
+            const apply = () => {
+              if (applied || failure) return;
+              try {
+                const next = expand ? expand(values).filter(key => !requested.has(key)) : [];
+                if (next.length) { request(next); return; }
+                applied = true;
+                const output = update(values) || {};
+                if (output && typeof output.then === 'function') throw new Error('IndexedDB updater must be synchronous');
+                for (const record of output.puts || []) store.put(record);
+                for (const key of output.deletes || []) store.delete(key);
+                result = output.value;
+              } catch (error) { fail(error); }
+            };
+            tx.oncomplete = () => resolve(result);
+            tx.onerror = tx.onabort = () => reject(failure || tx.error || new Error('Catalogue transaction failed'));
+            request(keys); if (!pending) apply();
+          });
+        } finally { db.close(); }
+      },
+      async keys() {
+        const db = await openDb();
+        try { return await new Promise((resolve, reject) => {
+          const tx = db.transaction('catalogs', 'readonly'), request = tx.objectStore('catalogs').getAllKeys();
+          request.onsuccess = () => resolve(request.result || []); request.onerror = () => reject(request.error);
+        }); } finally { db.close(); }
+      }
+    };
+  }
+
+  function createCoordinator({ backend, owner = unique(), ttlMs = 120000, renewMs = 20000,
+    locks = null, now = Date.now, onPending = null } = {}) {
+    const running = new Map(), held = new Set(), serialTails = new Map();
+    let disposed = false, queuedJobs = 0;
+    const wait = (ms, signal) => new Promise((resolve, reject) => {
+      if (signal?.aborted) { reject(abortError()); return; }
+      const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(abortError()); };
+      const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, ms);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+    async function withLease(key, work, options) {
+      const leaseKey = 'catalogLease:' + key, token = unique(), startedAt = now();
+      let renewal = null, lost = false, released = false;
+      const validate = values => {
+        const record = values.get(leaseKey);
+        return !lost && record?.owner === owner && record.token === token && record.expiresAt > now();
+      };
+      for (let attempt = 0; ; attempt++) {
+        if (disposed || options.signal?.aborted) throw abortError();
+        const claimed = await backend.transact([leaseKey], values => {
+          const previous = values.get(leaseKey);
+          if (previous && previous.expiresAt > now()) return { value: false };
+          return { puts: [{ key: leaseKey, owner, token, expiresAt: now() + ttlMs }], value: true };
+        }, { write: true });
+        if (claimed) break;
+        if (now() - startedAt >= (options.waitMs ?? 120000)) throw Object.assign(new Error('A catalogue refresh is already active in another view'), { code: 'catalog_refresh_busy' });
+        await wait(Math.min(1500, 100 * (attempt + 1)), options.signal);
+      }
+      held.add(key);
+      const renew = async () => {
+        if (released || lost) return;
+        try {
+          const okay = await backend.transact([leaseKey], values => {
+            if (!validate(values)) return { value: false };
+            return { puts: [{ ...values.get(leaseKey), expiresAt: now() + ttlMs }], value: true };
+          }, { write: true });
+          if (!okay) lost = true;
+        } catch (_) { lost = true; }
+        if (!lost && !released) renewal = setTimeout(renew, renewMs);
+      };
+      renewal = setTimeout(renew, renewMs);
+      const release = async () => {
+        if (released) return; released = true; held.delete(key); clearTimeout(renewal);
+        try { await backend.transact([leaseKey], values => {
+          const record = values.get(leaseKey);
+          return { deletes: record?.owner === owner && record.token === token ? [leaseKey] : [] };
+        }, { write: true }); } catch (_) { /* expiry recovers a closed view */ }
+      };
+      let deferred = null;
+      try {
+        return await work({ key, leaseKey, token, owner, validate, signal: options.signal,
+          async assert() {
+            if (disposed || options.signal?.aborted) throw abortError();
+            const valid = await backend.transact([leaseKey], values => ({ value: validate(values) }));
+            if (!valid) throw staleError('Catalogue refresh lease was superseded');
+          } });
+      } catch (error) {
+        if (error?.requestPending && onPending) deferred = onPending(error);
+        throw error;
+      } finally {
+        // A consumer timeout did not cancel its real SDK request. Preserve the
+        // lease until that work settles; another view must not amplify it.
+        if (deferred) Promise.resolve(deferred).then(release, release);
+        else await release();
+      }
+    }
+    function start(key, work, options) {
+      if (disposed) return Promise.reject(abortError());
+      if (running.has(key)) return running.get(key);
+      if (held.has(key)) return Promise.reject(Object.assign(new Error('The previous host request is still running'), { code: 'catalog_refresh_busy' }));
+      const run = async () => {
+        if (!locks?.request) return withLease(key, work, options);
+        let entered = false;
+        try { return await locks.request('book-catalog:' + key,
+          { mode: 'exclusive', ...(options.signal ? { signal: options.signal } : {}) },
+          () => { entered = true; return withLease(key, work, options); }); }
+        catch (error) { if (entered || options.signal?.aborted) throw error; return withLease(key, work, options); }
+      };
+      const promise = run().finally(() => running.delete(key)); running.set(key, promise); return promise;
+    }
+    return {
+      run(key, work, options = {}) {
+        if (disposed) return Promise.reject(abortError());
+        if (options.deduplicate !== false) return serialTails.get(key) || start(key, work, options);
+        // Refreshes may share one result. Different commit/GC operations must
+        // instead keep every callback, in arrival order, under the same fence.
+        const previous = serialTails.get(key) || running.get(key) || Promise.resolve();
+        queuedJobs++;
+        const execution = previous.catch(() => {}).then(() => { queuedJobs--; return start(key, work, options); });
+        const promise = execution.finally(() => { if (serialTails.get(key) === promise) serialTails.delete(key); });
+        serialTails.set(key, promise); return promise;
+      },
+      dispose() { disposed = true; },
+      stats() { return { running: running.size, queued: queuedJobs, held: held.size, owner }; }
+    };
+  }
+
+  function createProviderStore({ backend, sourceKey, identity, equals, checkpoint = () => Promise.resolve(),
+    chunkSize = 512, newRevision = unique, onCommitted = null } = {}) {
+    if (!Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > 8192) throw new RangeError('Provider chunkSize must be between 1 and 8192');
+    const sources = new Map();
+    let cachedBooks = null, mutation = 0, writes = 0, stagedBytes = 0;
+    const sourceOrder = () => [...sources.keys()].sort((a, b) => a === 'otzaria' ? -1 : b === 'otzaria' ? 1 : a.localeCompare(b));
+    function books() {
+      if (!cachedBooks) { cachedBooks = []; for (const key of sourceOrder()) for (const book of sources.get(key).books) cachedBooks.push(book); }
+      return cachedBooks;
+    }
+    function replace(key, incoming, { complete = true, descriptor = null } = {}) {
+      const previous = sources.get(key);
+      if (previous?.books === incoming && previous.complete === complete && (!descriptor || previous.descriptor === descriptor)) return false;
+      const baseDescriptor = descriptor || previous?.baseDescriptor || previous?.descriptor || null;
+      const baseBooks = descriptor ? incoming : previous?.baseBooks || (previous?.descriptor ? previous.books : null);
+      sources.set(key, { key, books: incoming, complete, descriptor,
+        baseDescriptor, baseBooks, baseRevision: baseDescriptor?.revision || previous?.baseRevision || null,
+        dirty: !descriptor, dirtyRows: descriptor ? new Set() : new Set(previous?.dirtyRows || []),
+        allRowsDirty: descriptor ? false : Boolean(previous?.allRowsDirty || !baseDescriptor),
+        generation: (previous?.generation || 0) + 1 });
+      cachedBooks = null; mutation++; return true;
+    }
+    function ingest(allBooks, { descriptors = null, complete = true } = {}) {
+      if (cachedBooks === allBooks && !descriptors) return books();
+      const groups = new Map();
+      for (const book of allBooks) { const key = sourceKey(book); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(book); }
+      if (descriptors) for (const [key, descriptor] of descriptors) if (!groups.has(key) && descriptor.bookCount === 0) groups.set(key, []);
+      // Preserve each known source's committed base when callers adopt a new
+      // combined array. This costs one partition pass, with no startup hash or
+      // duplicate payload traversal, and permits chunk reuse on the next save.
+      for (const key of sources.keys()) if (!groups.has(key)) { sources.delete(key); mutation++; }
+      for (const [key, rows] of groups) replace(key, rows, { complete: descriptors?.get(key)?.complete ?? complete, descriptor: descriptors?.get(key) || null });
+      cachedBooks = null;
+      return books();
+    }
+    async function compareAndReplace(key, incoming, options = {}) {
+      const previous = sources.get(key);
+      if (!previous) { replace(key, incoming, options); return true; }
+      const prior = new Map(previous.books.map(book => [identity(book), book]));
+      let unchanged = incoming.length === previous.books.length;
+      for (let i = 0; i < incoming.length; i++) {
+        const old = prior.get(identity(incoming[i]));
+        if (old && equals(old, incoming[i])) incoming[i] = old; else unchanged = false;
+        if (unchanged && incoming[i] !== previous.books[i]) unchanged = false;
+        if ((i + 1) % 512 === 0) await checkpoint();
+      }
+      if (unchanged) {
+        if (typeof options.complete === 'boolean' && options.complete !== previous.complete) {
+          previous.complete = options.complete; previous.dirty = true; previous.generation++; mutation++;
+        }
+        return false;
+      }
+      replace(key, incoming, { ...options, complete: options.complete ?? previous.complete }); return true;
+    }
+    function dirty(book = null) {
+      if (book) {
+        const source = sources.get(sourceKey(book));
+        if (source) { source.dirty = true; source.dirtyRows.add(book); source.generation++; }
+      } else for (const source of sources.values()) { source.dirty = true; source.dirtyRows.clear(); source.allRowsDirty = true; source.generation++; }
+      mutation++;
+    }
+    function expandManifest(values, key) {
+      const record = values.get(key), names = [];
+      if (record?.ref) names.push(record.ref);
+      if (record?.version === 3) for (const source of record.sources || []) {
+        names.push(source.recordKey);
+        const descriptor = values.get(source.recordKey);
+        if (descriptor) names.push(...(descriptor.chunks || []).map(chunk => chunk.key));
+      }
+      return names;
+    }
+    async function read({ source = null, preferComplete = true } = {}) {
+      const keys = source ? [sourcePointerKey(source)] : ['completeCatalog', 'hostBooks', 'catalogSummary'];
+      return backend.transact(keys, values => {
+        let record, complete = false;
+        if (source) {
+          const pointer = values.get(sourcePointerKey(source)); record = pointer && values.get(pointer.recordKey);
+          if (!record) return { value: null };
+          if (record.version !== 1 || record.source !== source || record.revision !== pointer.revision || !Array.isArray(record.chunks)) throw new Error('Invalid provider descriptor');
+          const rows = [];
+          for (const chunk of record.chunks || []) {
+            const stored = values.get(chunk.key);
+            if (!Array.isArray(stored?.books) || stored.books.length !== chunk.count) throw new Error('Invalid provider chunk');
+            rows.push(...stored.books);
+          }
+          if (rows.length !== record.bookCount) throw new Error('Incomplete provider snapshot');
+          return { value: { books: rows, descriptor: record } };
+        }
+        const savedComplete = values.get('completeCatalog'), fallback = values.get('hostBooks');
+        record = preferComplete && savedComplete ? savedComplete : fallback?.ref ? values.get(fallback.ref) : fallback;
+        complete = record?.key === 'completeCatalog';
+        if (!record) return { value: null };
+        if (record.version === 1 && Array.isArray(record.books)) return { value: { ...record, complete, legacy: true, summary: values.get('catalogSummary') } };
+        if (record.version !== 3 || !Array.isArray(record.sources)) throw new Error('Unsupported catalogue manifest');
+        const rows = [], descriptors = new Map();
+        for (const ref of record.sources) {
+          const descriptor = values.get(ref.recordKey);
+          if (!descriptor || descriptor.revision !== ref.revision || !Array.isArray(descriptor.chunks)) throw new Error('Missing provider snapshot');
+          descriptors.set(ref.key, descriptor);
+          let count = 0;
+          for (const chunk of descriptor.chunks) {
+            const stored = values.get(chunk.key);
+            if (!Array.isArray(stored?.books) || stored.books.length !== chunk.count) throw new Error('Invalid provider chunk');
+            for (const book of stored.books) rows.push(book);
+            count += stored.books.length;
+          }
+          if (count !== descriptor.bookCount) throw new Error('Provider snapshot count mismatch');
+        }
+        if (rows.length !== record.bookCount) throw new Error('Catalogue snapshot count mismatch');
+        return { value: { ...record, books: rows, descriptors, complete, legacy: false, summary: values.get('catalogSummary') } };
+      }, { expand: values => {
+        if (source) {
+          const pointer = values.get(sourcePointerKey(source)), descriptor = pointer && values.get(pointer.recordKey);
+          return [...(pointer ? [pointer.recordKey] : []), ...(descriptor?.chunks || []).map(chunk => chunk.key)];
+        }
+        return [...expandManifest(values, 'completeCatalog'), ...expandManifest(values, 'hostBooks')];
+      } });
+    }
+    async function save({ complete = true, snapshot, signature = null, savedAt = new Date().toISOString(),
+      fence = null, isCurrent = () => true, task = null } = {}) {
+      const pause = task ? () => task.checkpoint() : checkpoint;
+      const generation = mutation, candidates = [], captured = [];
+      for (const key of sourceOrder()) {
+        const source = sources.get(key); captured.push([key, source, source.generation]);
+        if (!source.dirty && source.descriptor) { candidates.push(source.descriptor); continue; }
+        const revision = newRevision(), chunks = [];
+        const oldChunks = new Map(); let oldOffset = 0;
+        for (const chunk of source.baseDescriptor?.chunks || []) { oldChunks.set(oldOffset, chunk); oldOffset += chunk.count; }
+        for (let offset = 0; offset < source.books.length; offset += chunkSize) {
+          if (mutation !== generation || !isCurrent()) throw staleError();
+          const count = Math.min(chunkSize, source.books.length - offset), old = oldChunks.get(offset);
+          let reuse = !source.allRowsDirty && old?.count === count && source.baseBooks;
+          if (reuse) for (let index = offset; index < offset + count; index++) {
+            const book = source.books[index];
+            if (book !== source.baseBooks[index] || source.dirtyRows.has(book)) { reuse = false; break; }
+          }
+          if (reuse) chunks.push(old);
+          else {
+            const chunk = source.books.slice(offset, offset + count);
+            const key = 'catalogChunk:' + Date.now() + ':' + revision + ':' + offset;
+            const chunkBytes = chunk.reduce((sum, book) => sum + Object.values(book).reduce((size, value) => size + (typeof value === 'string' ? value.length * 2 : 16), 64), 0);
+            task?.accountMemory?.(chunkBytes + count * 8);
+            const writing = backend.transact([], () => ({ puts: [{ key, version: 1, createdAt: Date.now(), books: chunk }] }), { write: true });
+            if (task?.wait) await task.wait(writing); else await writing;
+            writes++; stagedBytes += chunkBytes;
+            chunks.push({ key, count });
+          }
+          await pause();
+        }
+        candidates.push({ key: sourceRecordKey(source.key, revision), source: source.key, version: 1, revision,
+          complete: source.complete, bookCount: source.books.length, chunks, savedAt });
+      }
+      const latestKeys = candidates.map(source => sourcePointerKey(source.source));
+      const result = await backend.transact([...manifestKeys, ...latestKeys, ...(fence ? [fence.leaseKey] : [])], values => {
+        if (mutation !== generation || !isCurrent() || (fence && !fence.validate(values))) throw staleError();
+        const puts = [], refs = [], sourceCompleteness = {};
+        const registry = new Set(values.get('catalogSourceRegistry')?.sources || []);
+        // A local view may predate a provider committed by another view. Never
+        // assemble a complete manifest that silently drops that provider; its
+        // snapshot token/count also needs reloading before this save can retry.
+        const publishedComplete = values.get('completeCatalog');
+        const publishedHost = values.get('hostBooks');
+        const publishedKeys = new Set([...registry, ...(publishedComplete?.sources || []).map(ref => ref.key), ...(publishedHost?.sources || []).map(ref => ref.key)]);
+        if (complete && [...publishedKeys].some(key => !sources.has(key))) throw staleError('Reload providers committed by another view before assembling the catalogue');
+        for (const descriptor of candidates) {
+          const local = sources.get(descriptor.source), latest = values.get(sourcePointerKey(descriptor.source));
+          const latestRevision = latest?.revision || null;
+          if (local.dirty && latestRevision !== (local.baseRevision || null)) throw staleError('Another view committed or cleared this source');
+          if (!local.dirty && latestRevision !== descriptor.revision) throw staleError('Reload the newly committed or cleared source before assembling the catalogue');
+          if (local.dirty) {
+            puts.push(descriptor, { key: sourcePointerKey(descriptor.source), recordKey: descriptor.key,
+              revision: descriptor.revision, complete: descriptor.complete, bookCount: descriptor.bookCount, savedAt });
+          }
+          refs.push({ key: descriptor.source, recordKey: descriptor.key, revision: descriptor.revision, bookCount: descriptor.bookCount });
+          sourceCompleteness[descriptor.source] = descriptor.complete;
+        }
+        const old = values.get(complete ? 'completeCatalog' : 'hostBooks');
+        const same = old?.version === 3 && JSON.stringify(old.sources) === JSON.stringify(refs)
+          && JSON.stringify(old.snapshot) === JSON.stringify(snapshot);
+        if (same) return { value: { manifest: old, written: false } };
+        const manifest = { key: complete ? 'completeCatalog' : 'hostBooks', version: 3, savedAt, signature,
+          snapshot, sources: refs, bookCount: candidates.reduce((n, source) => n + source.bookCount, 0) };
+        for (const key of sourceOrder()) registry.add(key);
+        puts.push(manifest, { key: 'catalogSourceRegistry', version: 1, sources: [...registry].sort() });
+        if (complete) puts.push({ key: 'hostBooks', version: 2, ref: 'completeCatalog', savedAt },
+          { key: 'catalogSummary', version: 1, complete: true, savedAt, snapshot,
+            bookCount: manifest.bookCount, providers: refs.filter(ref => ref.key !== 'otzaria').map(ref => ref.key), sourceCompleteness });
+        return { puts, value: { manifest, written: true } };
+      }, { write: true });
+      for (const [key, source, sourceGeneration] of captured) if (sources.get(key) === source && source.generation === sourceGeneration) {
+        const descriptor = candidates.find(item => item.source === key);
+        source.descriptor = descriptor; source.baseDescriptor = descriptor; source.baseBooks = source.books; source.baseRevision = descriptor.revision; source.dirty = false; source.dirtyRows.clear(); source.allRowsDirty = false;
+      }
+      if (result.written) onCommitted?.(result.manifest);
+      return result;
+    }
+    async function collectGarbage({ graceMs = 3600000, task = null } = {}) {
+      if (!backend.keys) return 0;
+      const pause = task ? () => task.checkpoint() : checkpoint;
+      const allKeys = await backend.keys();
+      const keys = [...manifestKeys, ...allKeys.filter(key => String(key).startsWith('catalogSourceLatest:'))];
+      // Only manifests/descriptors are read. Loading every live chunk here would
+      // clone the complete catalogue merely to decide which keys to retain.
+      const live = await backend.transact(keys, values => {
+        const names = new Set(values.keys());
+        for (const [key, value] of values) if (String(key).startsWith('catalogSource:'))
+          for (const chunk of value?.chunks || []) names.add(chunk.key);
+        return { value: names };
+      }, { expand: values => {
+        const refs = [];
+        for (const [key, value] of values) {
+          if (value?.ref) refs.push(value.ref);
+          if (value?.version === 3) for (const source of value.sources || []) refs.push(source.recordKey);
+          if (String(key).startsWith('catalogSourceLatest:') && value) refs.push(value.recordKey);
+        }
+        return refs;
+      } });
+      let removed = 0, batch = [];
+      const flush = async () => {
+        if (!batch.length) return;
+        const deletes = batch; batch = [];
+        await backend.transact([], () => ({ deletes }), { write: true }); removed += deletes.length;
+        await pause();
+      };
+      for (const key of allKeys) {
+        if (!/^(catalogChunk:|catalogSource:)/.test(String(key)) || live.has(key)) continue;
+        // New chunk keys contain their creation time, so garbage collection need
+        // not deserialize abandoned payloads. Old keys are inspected singly.
+        const stamp = String(key).match(/^catalogChunk:([0-9]{13}):/);
+        let time = stamp ? Number(stamp[1]) : null;
+        if (time === null) time = await backend.transact([key], values => {
+          const value = values.get(key);
+          return { value: value?.createdAt || Date.parse(value?.savedAt || '') || Date.now() };
+        });
+        if (Date.now() - time >= graceMs) batch.push(key);
+        if (batch.length >= 128 || time === null) await flush();
+        if (!stamp) await pause();
+      }
+      await flush(); return removed;
+    }
+    return { sources, source: key => sources.get(key) || null, books, ingest, replace, compareAndReplace, dirty, read, save, collectGarbage,
+      stats: () => ({ sources: sources.size, dirtySources: [...sources.values()].filter(source => source.dirty).length,
+        mutation, chunkWrites: writes, estimatedStagedBytes: stagedBytes }) };
+  }
+  return { createIdbBackend, createCoordinator, createProviderStore, unique, staleError, sourcePointerKey };
+});

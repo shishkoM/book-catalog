@@ -64,7 +64,7 @@ test('disabled providers do not force background catalogue/UI loading', async ()
 for (const otzarCompletion of [null, false, { complete: false }]) {
   test(`background retries present but incomplete Otzar data: ${JSON.stringify(otzarCompletion)}`, async () => {
     const result = await bootstrap({ otzarCompletion, summary: { version: 1, complete: true, providers: ['otzar', 'responsa', 'hebrewbooks'] } });
-    assert.deepEqual(result.scripts, ['catalog-runtime.js', 'script.js']);
+    assert.deepEqual(result.scripts, ['catalog-runtime.js', 'catalog-work.js', 'catalog-store.js', 'catalog-source-pages.js', 'catalog-query.js', 'catalog-index-codec.js', 'script.js']);
     assert.equal(result.calls.filter(x => x.method === 'plugin.backgroundDone').length, 0);
   });
 }
@@ -83,18 +83,18 @@ test('disabled Otzar does not require a completion marker', async () => {
 
 test('unavailable Otzar completion marker delegates rather than assuming completion', async () => {
   const result = await bootstrap({ failOtzarCompletion: true, summary: { version: 1, complete: true, providers: ['otzar', 'responsa', 'hebrewbooks'] } });
-  assert.deepEqual(result.scripts, ['catalog-runtime.js', 'script.js']);
+  assert.deepEqual(result.scripts, ['catalog-runtime.js', 'catalog-work.js', 'catalog-store.js', 'catalog-source-pages.js', 'catalog-query.js', 'catalog-index-codec.js', 'script.js']);
   assert.equal(result.calls.filter(x => x.method === 'plugin.backgroundDone').length, 0);
 });
 
 for (const scenario of ['missing cache', 'missing source', 'auto enabled']) {
   test(`background lazily delegates data work for ${scenario}`, async () => {
     const result = await bootstrap({ settings: { auto: scenario === 'auto enabled' }, summary: scenario === 'missing cache' ? null : { version: 1, complete: true, providers: scenario === 'missing source' ? [] : ['otzar', 'responsa', 'hebrewbooks'] } });
-    assert.deepEqual(result.scripts, ['catalog-runtime.js', 'script.js']);
+    assert.deepEqual(result.scripts, ['catalog-runtime.js', 'catalog-work.js', 'catalog-store.js', 'catalog-source-pages.js', 'catalog-query.js', 'catalog-index-codec.js', 'script.js']);
     assert.equal(result.window.__bookCatalogBackgroundBoot.boot.sessionId, 'fixture');
     assert.equal(result.calls.filter(x => x.method === 'plugin.backgroundDone').length, 0, 'data runtime owns completion');
     result.handlers.get('plugin.ready')(); await tick();
-    assert.equal(result.scripts.length, 2, 'repeated lifecycle events do not start duplicate jobs');
+    assert.equal(result.scripts.length, 7, 'repeated lifecycle events do not start duplicate jobs');
   });
 }
 

@@ -1,135 +1,164 @@
 'use strict';
-
-// Optional real-DOM smoke test: node tests/ui-browser.cjs (requires Playwright).
-// CHROMIUM_PATH can select an installed browser without downloading one.
-const fs = require('node:fs');
-const path = require('node:path');
+// Browser acceptance on the shipped HTML/CSS/runtime, with only Otzaria mocked.
 const assert = require('node:assert/strict');
-const { chromium } = require(require.resolve('playwright', { paths: [process.env.CODEX_PRIMARY_RUNTIME_NODE_MODULES || '', process.cwd()] }));
-const root = path.join(__dirname, '..');
-let source = fs.readFileSync(path.join(root, 'script.js'), 'utf8');
-source = source.replace("document.addEventListener('DOMContentLoaded', init);", '/* startup controlled by browser test */');
-source = source.replace(/\}\)\(\);\s*$/, `
-  globalThis.__renderCalls = 0;
-  render = () => { globalThis.__renderCalls += 1; };
-  recordFirstCatalogueRows = () => {};
-  finishPendingSearchPaint = () => {};
-  globalThis.__ui = {
-    state, el,
-    setup(count = 10000) {
-      for (const element of document.querySelectorAll('[id]')) el[element.id] = element;
-      standaloneMode = true; state.loading = false;
-      bindEvents();
-      state.manualBooks = Array.from({ length: count }, (_, index) => ({
-        uid: String(index), title: 'ספר ' + index, author: 'מחבר', topics: 'הלכה, תורה',
-        repository: 'ספרים אישיים', type: 'pdf', catalogSource: 'manual'
-      }));
-      renderedBooks = state.manualBooks;
-      renderedColumns = columnDefinitions().filter(column => ['title', 'author', 'subject', 'type'].includes(column.key));
-      prepareCatalogSelection(); renderCatalogHeader(renderedColumns); renderCatalogVirtualWindow();
-    },
-    metrics: catalogViewportMetrics, step: catalogVirtualStep,
-    focusBookRowByIndex, setCatalogZoom, openEditionDialog, closeEditionDialog,
-    renderRelatedBooks, closeAuthorDialog, closeTopicDialog, clearBookSelection,
-    openEditions(count = 10000) { openEditionDialog({ ...state.manualBooks[0], _editionGroup: state.manualBooks.slice(0, count) }); },
-    openRelated(kind) {
-      if (kind === 'author') { authorDialogBooks = state.manualBooks; el.authorDialog.showModal(); renderRelatedBooks(el.authorBookList, authorDialogBooks); }
-      else { topicDialogBooks = state.manualBooks; el.topicDialog.showModal(); renderRelatedBooks(el.topicBookList, topicDialogBooks); }
-    },
-    snapshot() { return { selected: state.selectedManualIds.size, selectedInView: catalogSelection.selectedCount, rows: catalogRowNodes.size, author: authorDialogBooks.length, topic: topicDialogBooks.length, editions: editionDialogBooks.length }; },
-  };
-})();`);
-
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { createServer, launch, openCatalogue, frame } = require('./helpers/browser-runtime.cjs');
+const { verifyBrowserStorage } = require('./helpers/store-browser.cjs');
+function args() {
+  const result = { count: 10000, cycles: 30, output: null };
+  for (let i = 2; i < process.argv.length; i += 2) {
+    const key = process.argv[i].slice(2), value = process.argv[i + 1];
+    if (!['count', 'cycles', 'output'].includes(key) || !value) throw new Error('Use --count N --cycles N --output FILE');
+    result[key] = key === 'output' ? value : Number(value);
+  }
+  if (!Number.isSafeInteger(result.count) || result.count < 1000 || !Number.isSafeInteger(result.cycles) || result.cycles < 1) throw new Error('Invalid test size');
+  return result;
+}
 (async () => {
-  const executablePath = process.env.CHROMIUM_PATH || (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
-  const browser = await chromium.launch({ headless: true, executablePath, args: ['--no-sandbox'] });
+  const options = args(), server = await createServer(options), browser = await launch();
+  let session;
+  const report = { format: 'book-catalog-browser-acceptance-v1', environment: 'Chromium with mocked Otzaria SDK; not an Otzaria host test', source: server.metadata, count: options.count, cycles: options.cycles, checks: [] };
   try {
-    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-    const errors = [];
-    page.on('pageerror', error => errors.push(error.message));
-    await page.route('http://catalog.test/**', async route => {
-      const filename = new URL(route.request().url()).pathname.replace(/^\//, '') || 'index.html';
-      if (filename === 'script.js') return route.fulfill({ contentType: 'application/javascript', body: source });
-      if (filename === 'index.html') {
-        const html = fs.readFileSync(path.join(root, filename), 'utf8').replace(/<script[^>]*xlsx\.full\.min\.js[^>]*><\/script>/, '');
-        return route.fulfill({ contentType: 'text/html', body: html });
-      }
-      const target = path.join(root, filename);
-      if (!fs.existsSync(target)) return route.fulfill({ status: 404, body: '' });
-      return route.fulfill({ contentType: filename.endsWith('.css') ? 'text/css' : 'application/javascript', body: fs.readFileSync(target) });
-    });
-    await page.goto('http://catalog.test/');
+    session = await openCatalogue(browser, server);
+    const { page, cdp } = session;
+    report.browser = await browser.version(); report.timeDomain = cdp.timeDomain;
+    report.coldBootPaintMs = await page.evaluate(() => __host.bootPaintMs);
+    await page.evaluate(() => __catalogTest.idle());
+    report.initial = await cdp.sample(true);
     await page.addStyleTag({ content: '#catalogScroll { height: 420px; overflow: auto !important; }' });
-    await page.evaluate(() => __ui.setup());
-    await page.waitForFunction(() => __ui.snapshot().rows > 0);
-    const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.evaluate(() => __catalogTest.invalidateLayout()); await frame(page);
+    assert.equal(await page.locator('#bookList').evaluate(node => getComputedStyle(node).direction), 'rtl');
+    assert.ok((await page.evaluate(() => __catalogTest.snapshot())).mounted < 150);
+    report.checks.push('real DOM bounded at startup; RTL');
 
-    await page.locator('.row-selector').first().check();
-    assert.equal(await page.evaluate(() => __ui.snapshot().selected), 1);
-    await page.locator('.select-visible-books').check();
-    assert.equal(await page.evaluate(() => __ui.snapshot().selected), 10000);
-    await page.locator('.book-row[data-rendered-index="0"]').focus();
-    await page.keyboard.press('Space');
-    assert.equal(await page.evaluate(() => __ui.snapshot().selected), 9999);
-    await page.evaluate(() => __ui.clearBookSelection());
-    assert.equal(await page.evaluate(() => __renderCalls), 0, 'selection must not call the query/render pipeline');
-
-    await page.evaluate(() => {
-      const { scroller, listOffset } = __ui.metrics(), { row, gap } = __ui.step();
-      scroller.scrollTop = listOffset + 80 * (row + gap);
-    });
-    await frame();
+    await page.evaluate(() => { const { scroller, listOffset } = __catalogTest.metrics(); scroller.scrollTop = listOffset + 80 * __catalogTest.snapshot().rowHeight; });
+    await frame(page);
     const reuse = await page.evaluate(async () => {
-      const { scroller } = __ui.metrics(), { row, gap } = __ui.step();
-      const nodes = [...document.querySelectorAll('#bookList [data-rendered-index]')];
-      const preserved = nodes[20]; preserved.focus({ preventScroll: true });
-      scroller.scrollTop += row + gap;
+      const before = [...__catalogTest.el.bookList.querySelectorAll('[data-rendered-index]')], preserved = before[20]; preserved.focus({ preventScroll: true });
+      const { scroller } = __catalogTest.metrics(); scroller.scrollTop += __catalogTest.snapshot().rowHeight;
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const after = [...document.querySelectorAll('#bookList [data-rendered-index]')];
-      return { added: after.filter(node => !nodes.includes(node)).length, connected: preserved.isConnected, focused: document.activeElement === preserved, count: after.length };
+      const after = [...__catalogTest.el.bookList.querySelectorAll('[data-rendered-index]')];
+      return { added: after.filter(node => !before.includes(node)).length, connected: preserved.isConnected, focused: document.activeElement === preserved };
     });
-    assert.equal(reuse.added, 1); assert.equal(reuse.connected, true); assert.equal(reuse.focused, true); assert.ok(reuse.count < 100);
-
-    for (const zoom of [0.6, 1.6, 1]) {
-      await page.evaluate(zoom => __ui.setCatalogZoom(zoom, false, false), zoom);
-      await frame();
+    assert.deepEqual(reuse, { added: 1, connected: true, focused: true }); report.reuse = reuse;
+    report.checks.push('one-row scroll preserves overlapping nodes and native focus');
+    for (const zoom of [.6, 1.6, 1]) {
+      await page.evaluate(zoom => __catalogTest.zoom(zoom, false, false), zoom); await frame(page);
       const geometry = await page.evaluate(() => {
-        const { scrollTop, viewportHeight } = __ui.metrics(), { row, gap } = __ui.step();
-        const indexes = [...document.querySelectorAll('#bookList [data-rendered-index]')].map(node => Number(node.dataset.renderedIndex));
-        return { start: Math.min(...indexes), end: Math.max(...indexes), firstVisible: Math.floor(scrollTop / (row + gap)), limit: Math.ceil(viewportHeight / (row + gap)) + 28, count: indexes.length };
+        const metrics = __catalogTest.metrics(), snapshot = __catalogTest.snapshot();
+        const indexes = [...__catalogTest.el.bookList.querySelectorAll('[data-rendered-index]')].map(row => Number(row.dataset.renderedIndex));
+        return { first: Math.floor(metrics.scrollTop / snapshot.rowHeight), start: Math.min(...indexes), end: Math.max(...indexes), count: indexes.length, limit: Math.ceil(metrics.viewportHeight / snapshot.rowHeight) + 28 };
       });
-      assert.ok(geometry.start <= geometry.firstVisible && geometry.end >= geometry.firstVisible, JSON.stringify(geometry));
-      assert.ok(geometry.count <= geometry.limit);
+      assert.ok(geometry.start <= geometry.first && geometry.end >= geometry.first, JSON.stringify(geometry)); assert.ok(geometry.count <= geometry.limit);
     }
-    await page.evaluate(() => __ui.focusBookRowByIndex(9999));
-    await frame();
-    assert.equal(await page.evaluate(() => document.activeElement.dataset.renderedIndex), '9999', 'End navigation materializes destination before focusing');
+    report.checks.push('zoom60–160 viewport geometry');
 
-    await page.evaluate(() => __ui.openEditions());
-    await page.waitForFunction(() => document.querySelectorAll('#editionBookList [data-related-book-index]').length > 0);
-    assert.ok(await page.locator('#editionBookList [data-related-book-index]').count() < 100, '10k editions retain only a viewport');
-    await page.locator('#editionBookList [data-related-book-index]').first().focus();
-    await page.keyboard.press('End');
-    await frame();
-    assert.equal(await page.evaluate(() => document.activeElement.dataset.relatedBookIndex), '9999');
-    await page.keyboard.press('Escape');
-    await frame();
-    assert.equal(await page.evaluate(() => __ui.snapshot().editions), 0);
-    assert.equal(await page.locator('#editionBookList').evaluate(node => node.childElementCount), 0);
-    assert.equal(await page.locator('#editionBookList').evaluate(node => node.onscroll), null);
+    // Selected records are personal records provided by the mock SDK, not a
+    // replacement render pipeline. Actual Search and checkbox events run.
+    await page.evaluate(() => __catalogTest.query('ספר אישי לבדיקה'));
+    await page.locator('#bookList .row-selector').first().check();
+    assert.equal(await page.evaluate(() => __catalogTest.snapshot().selected.length), 1);
+    await page.locator('.select-visible-books').check();
+    assert.equal(await page.evaluate(() => __catalogTest.snapshot().selected.length), 12);
+    await page.locator('#bookList [data-rendered-index]').first().focus(); await page.keyboard.press('Space');
+    assert.equal(await page.evaluate(() => __catalogTest.snapshot().selected.length), 11);
+    await page.evaluate(() => __catalogTest.clearSelection());
+    report.checks.push('real checkbox, select-all and Space selection');
 
-    for (const kind of ['author', 'topic']) {
-      for (let i = 0; i < 5; i += 1) {
-        await page.evaluate(kind => __ui.openRelated(kind), kind);
-        await frame();
-        await page.keyboard.press('Escape');
-        await frame();
-        assert.equal(await page.evaluate(kind => __ui.snapshot()[kind], kind), 0);
-        assert.equal(await page.locator(`#${kind}BookList`).evaluate(node => node.childElementCount), 0);
-        assert.equal(await page.locator(`#${kind}BookList`).evaluate(node => node.onscroll), null);
+    // Protect unsaved work, and prove failed SDK storage never publishes a new
+    // personal record. The UI error is intentional and must remain recoverable.
+    const manualBefore = await page.evaluate(() => __catalogTest.state.manualBooks.length);
+    await page.locator('#addBook').click(); await page.locator('#manualTitle').fill('טיוטה מוגנת');
+    await page.evaluate(() => __catalogTest.saveRestore());
+    assert.equal(await page.evaluate(() => __host.restored), null);
+    assert.equal(await page.evaluate(() => __host.unsaved), true);
+    await page.evaluate(() => { __host.failStorage = true; });
+    await page.locator('#bookForm button[type="submit"]').click();
+    await page.waitForFunction(() => document.querySelector('#notice').classList.contains('error'));
+    assert.equal(await page.evaluate(() => __catalogTest.state.manualBooks.length), manualBefore);
+    await page.evaluate(() => { __host.failStorage = false; }); await page.locator('#cancelDialog').click();
+    report.checks.push('unsaved editor disables eviction; injected quota failure preserves personal records');
+
+    report.cycleSamples = []; report.dialogPeakSamples = [];
+    for (let cycle = 0; cycle < options.cycles; cycle += 1) {
+      const query = cycle % 2 ? 'הלכה' : 'שנה:1900-1999';
+      const queryResult = await page.evaluate(query => __catalogTest.query(query), query);
+      for (const kind of ['author', 'topic', 'edition']) {
+        await page.evaluate(kind => kind === 'edition' ? __catalogTest.openEditions() : __catalogTest.openRelated(kind), kind); await frame(page);
+        const list = page.locator(`#${kind}BookList`);
+        assert.ok(await list.locator('[data-related-book-index]').count() < 150);
+        report.dialogPeakSamples.push({ cycle, kind, ...(await cdp.sample(false)) });
+        await list.locator('[data-related-book-index]').first().focus(); await page.keyboard.press('End'); await frame(page);
+        assert.equal(await page.evaluate(() => document.activeElement.dataset.relatedBookIndex), String(options.count + 11));
+        await page.keyboard.press('Escape'); await frame(page);
+        assert.equal(await list.evaluate(node => node.childElementCount), 0); assert.equal(await list.evaluate(node => node.onscroll), null);
       }
+      await page.evaluate(() => { __host.emit('plugin.suspended'); __host.emit('plugin.resumed'); });
+      report.cycleSamples.push({ cycle, queryMs: queryResult.elapsedMs, ...(await cdp.sample(cycle === options.cycles - 1)) });
     }
-    assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ browser: await browser.version(), records: 10000, overlap: reuse, passed: ['selection-no-query', 'row-reuse-and-focus', 'zoom-60-160', 'keyboard-end', 'edition-virtualization', 'native-escape-teardown', 'repeated-related-dialog-teardown'] }, null, 2));
-  } finally { await browser.close(); }
+    report.checks.push(`${options.cycles} query/dialog/suspend cycles, all dialogs release DOM and scroll closures`);
+
+    // Reparent the live catalogue under a real ShadowRoot and host scroller.
+    await page.evaluate(() => {
+      const host = document.createElement('div'); host.id = 'shadow-host'; document.body.append(host);
+      const shadow = host.attachShadow({ mode: 'open' }), style = document.createElement('style');
+      style.textContent = [...document.styleSheets].flatMap(sheet => [...sheet.cssRules].map(rule => rule.cssText)).join('\n'); shadow.append(style);
+      const scroller = document.createElement('div'); scroller.id = 'real-shadow-scroller'; scroller.style.cssText = 'height:380px;overflow:auto;direction:rtl'; shadow.append(scroller);
+      __catalogTest.el.catalogScroll.style.setProperty('height', 'auto', 'important'); __catalogTest.el.catalogScroll.style.setProperty('overflow', 'visible', 'important');
+      scroller.append(__catalogTest.el.catalogScroll);
+    });
+    await frame(page); await frame(page);
+    assert.equal(await page.evaluate(() => __catalogTest.metrics().scroller.id), 'real-shadow-scroller');
+    await page.evaluate(() => __catalogTest.focus(0)); await frame(page);
+    await page.keyboard.press('End'); await frame(page);
+    assert.equal(await page.evaluate(() => __catalogTest.el.bookList.getRootNode().activeElement.dataset.renderedIndex), String((await page.evaluate(() => __catalogTest.snapshot().rows)) - 1));
+    report.checks.push('actual Shadow DOM host scroller and native End focus after reparent');
+
+    // Restore a submitted query plus an unsubmitted draft, selection and logical
+    // position after a real reload. It is a simulated host eviction contract.
+    await page.evaluate(() => __catalogTest.query(''));
+    await page.evaluate(() => { __catalogTest.focus(100); __catalogTest.state.selectedManualIds.add('manual-3'); __catalogTest.setDraft('טיוטה שלא נשלחה'); }); await frame(page);
+    await page.evaluate(() => __catalogTest.saveRestore());
+    const saved = await page.evaluate(() => __host.restored);
+    assert.ok(saved && saved.scrollRow > 0); assert.ok(saved.selectedManualIds.includes('manual-3'));
+    await page.reload(); await page.waitForFunction(() => __host.bootPaintMs !== null); await frame(page);
+    report.warmBootPaintMs = await page.evaluate(() => __host.bootPaintMs);
+    const restored = await page.evaluate(() => __catalogTest.snapshot());
+    assert.equal(restored.draft, saved.draftQuery); assert.equal(restored.query, saved.query); assert.deepEqual(restored.selected, saved.selectedManualIds);
+    assert.ok(Math.abs(restored.scroll / restored.rowHeight - saved.scrollRow) < 2, JSON.stringify({ saved, restored }));
+    assert.equal(await page.evaluate(() => __host.calls['library.getTree'] || 0), 0, 'warm restore uses the committed catalogue');
+    report.checks.push('real reload restores draft/query/selection/logical scroll without a mocked host rescan');
+
+    // Corrupt only the derived search record; the complete personal/catalogue
+    // state must survive and exact search must rebuild or fall back safely.
+    const expected = await page.evaluate(() => __catalogTest.query('הלכה'));
+    await page.evaluate(async () => {
+      await new Promise((resolve, reject) => { const request = indexedDB.open('book_catalog_cache_v1', 2); request.onsuccess = () => { const db = request.result, tx = db.transaction('catalogs', 'readwrite'); tx.objectStore('catalogs').put({ key: 'searchIndex', version: -999, data: 'deliberately-corrupt' }); tx.oncomplete = () => { db.close(); resolve(); }; tx.onerror = () => reject(tx.error); }; request.onerror = () => reject(request.error); });
+      sessionStorage.removeItem('mock-restore');
+    });
+    await page.reload(); await page.waitForFunction(() => __host.bootPaintMs !== null);
+    const recovered = await page.evaluate(() => __catalogTest.query('הלכה'));
+    assert.equal(recovered.rows, expected.rows); assert.deepEqual(recovered.ids, expected.ids);
+    report.checks.push('corrupt derived IndexedDB record recovers without losing result identity');
+
+    report.final = await cdp.sample(true);
+    report.observed = await page.evaluate(() => ({ longTasks: __host.longTasks, sampledHeapPeakBytes: Math.max(0, ...__host.heapSamples.map(item => item.usedJSHeapSize)), worker: __host.worker, snapshot: __catalogTest.snapshot() }));
+    await page.evaluate(() => __catalogTest.dispose());
+    assert.equal(await page.evaluate(() => __catalogTest.el.bookList.childElementCount), 0);
+    assert.equal(await page.evaluate(() => __catalogTest.snapshot().listeners), 0);
+    assert.deepEqual(session.errors, []); assert.deepEqual(session.externalRequests, []); assert.deepEqual(server.failures, []);
+    report.storage = await verifyBrowserStorage(browser, server);
+    report.checks.push(...report.storage.checks);
+    assert.deepEqual(server.failures, []);
+    report.status = 'passed';
+  } catch (error) {
+    report.status = 'failed'; report.error = error.stack || error.message;
+    if (session) { report.runtimeErrors = session.errors; if (options.output) await session.page.screenshot({ path: `${options.output}.png`, fullPage: true }).catch(() => {}); }
+    throw error;
+  } finally {
+    if (options.output) { await fs.mkdir(path.dirname(path.resolve(options.output)), { recursive: true }); await fs.writeFile(options.output, JSON.stringify(report, null, 2)); }
+    console.log(JSON.stringify({ status: report.status, checks: report.checks, output: options.output }));
+    await session?.context.close(); await browser.close(); await server.close();
+  }
 })().catch(error => { console.error(error); process.exitCode = 1; });

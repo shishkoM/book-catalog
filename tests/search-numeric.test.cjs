@@ -1,0 +1,127 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Q = require('../catalog-query.js');
+const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+const { generateFixture } = require('../scripts/generate-fixture.cjs');
+
+function list(values) { return Uint32Array.from([...new Set(values)].sort((a, b) => a - b)); }
+const output = rows => Array.from(rows).flatMap(row => Array.from(row._editionGroup || [row], book => book.id)).sort();
+
+test('numeric sparse and bitmap unions/intersections match an independent set oracle', () => {
+  const pool = Q.createScratchPool();
+  for (const universe of [1, 32, 33, 100, 10000]) for (const density of [1, 7, 35]) {
+    const lists = [0, 1, 2].map(seed => list(Array.from({ length: Math.ceil(universe / density) }, (_, i) => (i * (seed + 1) * density + seed) % universe)));
+    const copies = lists.map(value => value.slice()), session = pool.session(), oracleSets = lists.map(value => new Set(value));
+    try {
+      assert.deepEqual(Array.from(Q.runSync(Q.union(lists, universe, session))), [...new Set(lists.flatMap(value => Array.from(value)))].sort((a, b) => a - b));
+      assert.deepEqual(Array.from(Q.runSync(Q.intersect(lists, session))), Array.from(lists[0]).filter(value => oracleSets.slice(1).every(items => items.has(value))));
+      assert.deepEqual(lists, copies, 'shared index postings are never mutated');
+    } finally { session.close(); }
+  }
+  assert.equal(pool.stats().activeBytes, 0);
+  assert.ok(pool.stats().retainedBytes <= pool.stats().maxRetainedBytes);
+});
+
+test('numeric membership switches by cardinality and handles signed bit boundaries', () => {
+  const pool = Q.createScratchPool(), session = pool.session();
+  try {
+    const small = Q.runSync(Q.membership(list([0, 31, 32, 63, 99]), 10000, session));
+    const dense = Q.runSync(Q.membership(list(Array.from({ length: 100 }, (_, i) => i)), 100, session));
+    assert.equal(small.kind, 'sparse'); assert.equal(dense.kind, 'bitmap');
+    for (const n of [0, 31, 32, 63, 99]) { assert.equal(small.has(n), true); assert.equal(dense.has(n), true); }
+    assert.equal(small.has(98), false); assert.equal(dense.has(100), false); assert.equal(dense.has(-1), false);
+  } finally { session.close(); }
+});
+
+test('scratch leases isolate concurrent operations, cap active and retained memory, and reuse released buffers', async () => {
+  const pool = Q.createScratchPool({ maxRetainedBytes: 256, maxActiveBytes: 512 });
+  const first = pool.session(), second = pool.session(), a = first.take(64), b = second.take(64);
+  a.fill(123); b.fill(456);
+  assert.notEqual(a.buffer, b.buffer);
+  assert.throws(() => first.take(1), Q.ScratchLimitError);
+  assert.equal(second.release(a), false);
+  first.close(); assert.equal(pool.stats().activeBytes, 256);
+  const third = pool.session(), c = third.take(64);
+  assert.equal(c.buffer, a.buffer); assert.equal(b[0], 456);
+  second.close(); third.close();
+  assert.equal(pool.stats().activeBytes, 0); assert.equal(pool.stats().retainedBytes, 256);
+  pool.trim(); assert.equal(pool.stats().retainedBytes, 0);
+  assert.throws(() => first.take(1), /Closed/);
+});
+
+test('cooperative operations cancel before publishing results and release owned scratch', async () => {
+  const pool = Q.createScratchPool(), session = pool.session(); let current = true, yields = 0;
+  try {
+    const posting = Uint32Array.from({ length: 15000 }, (_, i) => i);
+    await assert.rejects(Q.run(Q.union([posting, posting], 15000, session), { isCurrent: () => current, pause: async () => { yields++; current = false; } }), { name: 'AbortError' });
+    assert.ok(yields > 0);
+  } finally { session.close(); }
+  assert.equal(pool.stats().activeBytes, 0);
+});
+
+for (const mode of ['full', 'short', 'fields']) test(`numeric ${mode} candidate pipeline preserves all query grammar`, async () => {
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, queryScratchPool,' });
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(generateFixture({ count: 1000, seed: 13579 }));
+  c.state.hiddenRepositories.add(books[7].repository);
+  c.setTypes(['pdf', 'text']);
+  c.setBase(books, c.filteredBooks(books, ''));
+  const queries = ['א', 'הל', 'הלכה', 'שערי הלכה', 'מחבר:יעקב', 'נושא:תורה, הלכה', 'חסר:הוצאה', 'שנה:1900-1999', 'לא:נדירה', 'סוג:pdf', 'לא:הוצאה חדשה', 'zzzz_no_match'];
+  const expected = new Map();
+  for (const query of queries) {
+    c.state.refreshSettings.indexesEnabled = false;
+    expected.set(query, output(c.filteredBooks(books, query)));
+  }
+  c.state.refreshSettings.indexesEnabled = true;
+  if (mode !== 'fields') {
+    const index = await c.build(books);
+    c.setIndex(books, mode === 'short' ? { ...index, partial: true, fields: new Map(), grams: new Map(), shortGrams: new Map(), order: null } : index);
+  } else for (const field of ['author', 'topics', 'type', 'printingYear', 'publisher']) c.setFieldIndex(field, books, await c.buildFieldSearchIndex(field, books, 0));
+  for (const query of queries) {
+    const rows = await c.prepareExactSearchResults(books, query, c.setQuery(query), { useIndexes: true });
+    assert.deepEqual(output(rows), expected.get(query), query);
+    assert.equal(c.queryScratchPool.stats().activeBytes, 0);
+  }
+});
+
+test('one/two character postings do not normalize the full document again', async () => {
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, forbidDocuments() { bookSearchHaystack = () => { throw new Error("document scan"); }; },' });
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks([{ id: 'yes', title: 'alpha' }, { id: 'no', title: 'beta' }]);
+  c.setBase(books, c.filteredBooks(books, '')); await c.build(books); c.forbidDocuments();
+  assert.deepEqual(output(await c.prepareExactSearchResults(books, 'al', c.setQuery('al'), { useIndexes: true })), ['yes']);
+});
+
+test('field type text does not index the JavaScript object coercion string', async () => {
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults,' });
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks([{ id: 'a', title: 'alpha', type: 'pdf' }]); await c.build(books);
+  assert.deepEqual(output(await c.prepareExactSearchResults(books, 'ob', c.setQuery('ob'), { useIndexes: true })), []);
+  assert.deepEqual(output(c.filteredBooks(books, 'סוג:object')), []);
+});
+
+test('broad indexed query yields during row collection and cannot publish after source revision changes', async () => {
+  let yields = 0;
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, exactSearchRows, queryScratchPool,', setTimeout(callback) { yields++; return setImmediate(callback); } });
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(Array.from({ length: 12000 }, (_, i) => ({ id: i, title: `Volume ${i}`, printingYear: '1950' })));
+  c.setBase(books, c.filteredBooks(books, '')); await c.build(books);
+  const before = yields, generation = c.setQuery('שנה:1900-1999');
+  const pending = c.prepareExactSearchResults(books, 'שנה:1900-1999', generation, { useIndexes: true });
+  c.setBooks(books.map(book => ({ ...book, printingYear: '2050' })));
+  assert.equal(await pending, null);
+  assert.ok(yields > before);
+  assert.equal(c.queryScratchPool.stats().activeBytes, 0);
+  assert.equal(c.exactSearchRows(books, 'שנה:1900-1999'), null);
+});
+
+test('scratch exhaustion selects an exact cooperative streaming fallback', async () => {
+  const c = loadSearchRuntime({ extraExports: `prepareExactSearchResults,
+    constrainScratch() { const tiny = BookCatalogQuery.createScratchPool({ maxActiveBytes: 16, maxRetainedBytes: 16 }); queryScratchPool.session = tiny.session; return tiny; },` });
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(Array.from({ length: 200 }, (_, i) => ({ id: i, title: 'Shared', publisher: i % 2 ? 'Press' : '' })));
+  c.setBase(books, c.filteredBooks(books, '')); const pool = c.constrainScratch();
+  const rows = await c.prepareExactSearchResults(books, 'חסר:הוצאה', c.setQuery('חסר:הוצאה'), { useIndexes: true });
+  assert.deepEqual(output(rows), Array.from(books).filter(book => !book.publisher).map(book => book.id).sort());
+  assert.equal(pool.stats().activeBytes, 0);
+});

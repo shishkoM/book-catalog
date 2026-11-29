@@ -50,13 +50,12 @@
       const otzarComplete = completion === true || completion?.complete === true;
       const providers = new Set(summary?.providers || []);
       const missing = ['otzar', 'responsa', 'hebrewbooks'].some(provider => settings.sources?.[provider] !== false &&
-        (!providers.has(provider) || (provider === 'otzar' && !otzarComplete)));
+        (!providers.has(provider) || (summary?.sourceCompleteness ? summary.sourceCompleteness[provider] !== true : provider === 'otzar' && !otzarComplete)));
       if (settings.auto !== true && summary?.version === 1 && summary.complete && !missing) return;
       // Load the common data code only when a refresh or source discovery is
       // required. It has a headless init path; no UI, styles or Excel are loaded.
       window.__bookCatalogBackgroundBoot = { boot, ready: true, settings };
-      await loadScript('catalog-runtime.js');
-      await loadScript('script.js');
+      for (const resource of ['catalog-runtime.js', 'catalog-work.js', 'catalog-store.js', 'catalog-source-pages.js', 'catalog-query.js', 'catalog-index-codec.js', 'script.js']) await loadScript(resource);
       delegated = true;
     } catch (error) { console.warn('[book-catalog] background bootstrap failed', error); }
     finally {

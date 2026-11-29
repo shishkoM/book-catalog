@@ -10,10 +10,21 @@ const ROOT = path.resolve(__dirname, '..');
 const MAIN = fs.readFileSync(path.join(ROOT, 'script.js'), 'utf8');
 const VENDOR = fs.readFileSync(path.join(ROOT, 'xlsx.full.min.js'), 'utf8');
 const WORKER = fs.readFileSync(path.join(ROOT, 'excel-worker.js'), 'utf8');
+const STREAM_WRITER = fs.readFileSync(path.join(ROOT, 'excel-stream-writer.js'), 'utf8');
 const plain = value => JSON.parse(JSON.stringify(value));
 
+function normalizationSource() {
+  const names = ['clean', 'normalizeText', 'normalizePath', 'normalizeImportedType', 'safeHttpUrl',
+    'hebrewBooksOpenLinkForRecord', 'makeId', 'normalizeManualBook', 'excelFieldName', 'excelRowToBook'];
+  return names.map(name => {
+    const start = MAIN.indexOf(`  function ${name}(`);
+    const lineEnd = MAIN.indexOf('\n', start);
+    return MAIN.slice(start, MAIN.slice(start, lineEnd).endsWith('}') ? lineEnd : MAIN.indexOf('\n  }', lineEnd) + 4);
+  }).join('\n') + '\nlet excelHeaderAliases = null;';
+}
+
 function spreadsheetContext() {
-  const context = vm.createContext({ ArrayBuffer, Uint8Array, Int8Array, Uint16Array, Uint32Array, Int32Array, Float64Array, DataView, TextEncoder, TextDecoder, Blob, Response, CompressionStream, DecompressionStream, console });
+  const context = vm.createContext({ ArrayBuffer, Uint8Array, Int8Array, Uint16Array, Uint32Array, Int32Array, Float64Array, DataView, TextEncoder, TextDecoder, Blob, Response, CompressionStream, DecompressionStream, performance, console });
   context.self = context;
   vm.runInContext(VENDOR, context, { filename: 'xlsx.full.min.js' });
   assert.equal(context.XLSX, undefined, 'loading the factory must not evaluate SheetJS');
@@ -23,6 +34,10 @@ function spreadsheetContext() {
 
 function workerRuntime() {
   const context = spreadsheetContext();
+  context.Date = class extends Date { constructor(...args) { super(...(args.length ? args : ['2026-01-01T00:00:00Z'])); } static now() { return 1767225600000; } };
+  vm.runInContext('Math.random = () => 0.125;\n' + normalizationSource(), context);
+  vm.runInContext(STREAM_WRITER, context);
+  context.createXlsxStreamWriter = context.BookCatalogXlsxStreamWriter;
   const replies = [];
   context.postMessage = message => replies.push(message);
   vm.runInContext(WORKER, context, { filename: 'excel-worker.js' });
@@ -67,11 +82,9 @@ test('Excel is absent from the startup path and the SheetJS vendor body remains 
   assert.equal(require('node:crypto').createHash('sha256').update(body).digest('hex'), 'c9506197caf809a075b6dee1da0d36fb19da7158ffe8a88e7b0c96c5d8623c99');
 });
 
-test('export roundtrip preserves Hebrew, hyperlinks, RTL, widths and frozen header without recompressing styles', async () => {
+test('streaming XLSX roundtrip preserves Hebrew, hyperlinks, RTL, widths and frozen header without a resident SheetJS workbook', async () => {
   const runtime = workerRuntime();
-  let beforePatch;
-  const write = runtime.context.XLSX.write;
-  runtime.context.XLSX.write = (...args) => { const bytes = write(...args); beforePatch = Buffer.from(bytes); return bytes; };
+  runtime.context.XLSX.write = () => { throw new Error('export must not materialize a SheetJS workbook'); };
   const headers = ['שם הספר', 'מאגר', 'קישור לפתיחה'];
   assert.equal((await runtime.request('start', { headers, linkColumn: 2, sheetName: 'קטלוג ספרים' })).type, 'ready');
   const rows = Array.from({ length: 2003 }, (_, i) => [`ספר ${i}`, 'אוצריא', `https://example.test/book/${i}`]);
@@ -82,18 +95,22 @@ test('export roundtrip preserves Hebrew, hyperlinks, RTL, widths and frozen head
   }
   const result = await runtime.request('finish');
   assert.equal(result.type, 'done');
-  const workbook = runtime.context.XLSX.read(result.buffer, { type: 'array', cellStyles: true });
+  const buffer = await result.blob.arrayBuffer();
+  const workbook = runtime.context.XLSX.read(buffer, { type: 'array', cellStyles: true });
   const sheet = workbook.Sheets[workbook.SheetNames[0]];
   assert.deepEqual(plain(runtime.context.XLSX.utils.sheet_to_json(sheet, { header: 1 })), [headers, ...rows]);
   assert.equal(sheet.C2.l.Target, rows[0][2]);
   assert.equal(sheet.C2004.l.Target, rows[2002][2]);
   assert.ok(sheet['!cols'][2].wch >= 41);
-  const xml = zipEntry(result.buffer, 'xl/worksheets/sheet1.xml').content.toString();
+  const xml = zipEntry(buffer, 'xl/worksheets/sheet1.xml').content.toString();
   assert.match(xml.slice(0, 1000), /rightToLeft="true"|rightToLeft="1"/);
   assert.match(xml.slice(0, 1000), /state="frozen"/);
   assert.match(xml.slice(0, 1000), /ySplit="1"/);
   assert.match(xml.slice(0, 1000), /showGridLines="0"/);
-  assert.deepEqual(zipEntry(result.buffer, 'xl/styles.xml').compressed, zipEntry(beforePatch, 'xl/styles.xml').compressed);
+  assert.equal(result.profile.workbookCellObjects, 0);
+  assert.ok(result.profile.largestXmlChunkBytes <= 65536);
+  assert.ok(result.profile.peakTrackedBufferBytes >= result.blob.size);
+  assert.match(zipEntry(buffer, 'xl/styles.xml').content.toString(), /<styleSheet/);
   assert.equal((await runtime.request('rows', { rows: [['after completion']] })).type, 'error', 'completed workbook must be released');
 });
 
@@ -110,8 +127,9 @@ for (const format of ['xlsx', 'xls', 'csv']) {
     fixture.utils.book_append_sheet(book, second, 'שני');
     const bytes = fixture.write(book, { type: 'array', bookType: format });
     const expectedBook = fixture.read(bytes, { type: 'array', raw: false, cellDates: false });
-    const expected = expectedBook.SheetNames.map(name => ({ name, rows: plain(fixture.utils.sheet_to_json(expectedBook.Sheets[name], { defval: '', raw: false })) }));
     const runtime = workerRuntime();
+    const expected = expectedBook.SheetNames.flatMap(name => fixture.utils.sheet_to_json(expectedBook.Sheets[name], { defval: '', raw: false })
+      .map((row, i) => runtime.context.excelRowToBook(row, name, i)).filter(Boolean));
     let largestHeaderRead = 0;
     const toJson = runtime.context.XLSX.utils.sheet_to_json;
     runtime.context.XLSX.utils.sheet_to_json = (ws, opts) => {
@@ -119,22 +137,22 @@ for (const format of ['xlsx', 'xls', 'csv']) {
       return toJson(ws, opts);
     };
     assert.equal((await runtime.request('import', { buffer: bytes })).type, 'ready');
-    const actual = new Map();
+    const actual = [], unknown = new Set();
     let batches = 0;
     while (true) {
       const response = await runtime.request('import-next');
       assert.notEqual(response.type, 'error', response.message);
       if (response.done) break;
       batches++;
-      assert.ok(response.rows.length <= 256, 'single reply is capped');
-      if (!actual.has(response.sheetName)) actual.set(response.sheetName, []);
-      const target = actual.get(response.sheetName);
-      assert.equal(response.rowOffset, target.length);
-      target.push(...plain(response.rows));
+      assert.ok(response.records.length <= 256 && response.parsedRows <= 256, 'single normalized reply is capped');
+      assert.equal(response.rows, undefined, 'raw row objects must not be cloned to the UI');
+      actual.push(...plain(response.records));
+      response.unknownHeaders.forEach(header => unknown.add(header));
     }
     assert.ok(batches >= 3);
     assert.equal(largestHeaderRead, 1);
-    assert.deepEqual([...actual].map(([name, rows]) => ({ name, rows })), plain(expected));
+    assert.deepEqual(actual, plain(expected));
+    assert.ok(unknown.has('תאריך') && unknown.has('כמות'));
   });
 }
 
@@ -143,6 +161,51 @@ test('malformed workbook fails with an owned error response and no partial impor
   const result = await runtime.request('import', { buffer: new Uint8Array([0x50, 0x4b, 3, 4]).buffer });
   assert.equal(result.type, 'error');
   assert.equal(runtime.replies.filter(x => x.type === 'import-rows').length, 0);
+});
+
+test('streaming workbook rolls over the Excel sheet row limit with links and frozen headers on each sheet', async () => {
+  const runtime = workerRuntime();
+  await runtime.request('start', { headers: ['שם הספר', 'מאגר', 'קישור לפתיחה'], linkColumn: 2, sheetName: 'בדיקה', maxSheetRows: 3 });
+  const rows = Array.from({ length: 5 }, (_, i) => [`ספר ${i}`, 'מאגר', `https://example.test/${i}?a=1&b=2`]);
+  await runtime.request('rows', { rows });
+  const result = await runtime.request('finish'), buffer = await result.blob.arrayBuffer();
+  const book = runtime.context.XLSX.read(buffer, { type: 'array' });
+  assert.equal(book.SheetNames.length, 3);
+  assert.deepEqual(Array.from(book.SheetNames).flatMap(name => plain(runtime.context.XLSX.utils.sheet_to_json(book.Sheets[name], { header: 1 })).slice(1)), rows);
+  for (let i = 0; i < 3; i++) {
+    const sheet = book.Sheets[book.SheetNames[i]];
+    // This bundled SheetJS version retains XML escaping in .l.Target on read
+    // (its own writer has the same behavior). The relationship XML is escaped once.
+    assert.equal(sheet.C2.l.Target, rows[i * 2][2].replace(/&/g, '&amp;'));
+    assert.doesNotMatch(zipEntry(buffer, `xl/worksheets/_rels/sheet${i + 1}.xml.rels`).content.toString(), /&amp;amp;/);
+    const xml = zipEntry(buffer, `xl/worksheets/sheet${i + 1}.xml`).content.toString();
+    assert.match(xml, /rightToLeft="1"/); assert.match(xml, /state="frozen"/);
+  }
+});
+
+test('streaming XLSX preserves literal text, numbers, booleans and control escapes without compression APIs', async () => {
+  const runtime = workerRuntime();
+  runtime.context.CompressionStream = undefined;
+  await runtime.request('start', { headers: ['שם הספר', 'ערך', 'סוג'], linkColumn: -1 });
+  const rows = [['  שלום & <עולם> 😀  ', 0, false], ['=1+1', '_x0041_', 'a\u0000b\r\nc'], ['ניקוד: תּוֹרָה', 1.5, true]];
+  await runtime.request('rows', { rows });
+  const result = await runtime.request('finish'), buffer = await result.blob.arrayBuffer();
+  const book = runtime.context.XLSX.read(buffer, { type: 'array' }), sheet = book.Sheets[book.SheetNames[0]];
+  assert.deepEqual(plain(runtime.context.XLSX.utils.sheet_to_json(sheet, { header: 1 })).slice(1), rows);
+  assert.equal(sheet.A3.f, undefined, 'text beginning with = stays literal');
+});
+
+test('oversize cell/output fails explicitly and releases the streaming export', async () => {
+  for (const kind of ['cell', 'archive']) {
+    const runtime = workerRuntime();
+    runtime.context.CompressionStream = undefined;
+    const start = await runtime.request('start', { headers: ['שם הספר'], linkColumn: -1, maxOutputBytes: kind === 'archive' ? 2000 : 100000 });
+    assert.notEqual(start.type, 'error');
+    const result = await runtime.request('rows', { rows: [[kind === 'cell' ? 'א'.repeat(32768) : 'א'.repeat(2000)]] });
+    assert.equal(result.type, 'error');
+    assert.match(result.message, /מגבלת|ממגבלת/);
+    assert.equal((await runtime.request('finish')).type, 'error');
+  }
 });
 
 function clientHarness(options = {}) {
@@ -175,6 +238,7 @@ function clientHarness(options = {}) {
         if (!scripts.has(script)) return;
         if (options.failResource) { script.onerror?.(); return; }
         if (script.src.endsWith('/xlsx.full.min.js')) context.BookCatalogSheetJS = function () { return {}; };
+        else if (script.src.endsWith('/excel-stream-writer.js')) context.BookCatalogXlsxStreamWriter = function () { return {}; };
         else context.BookCatalogExcelWorkerMain = function () {};
         script.onload?.();
       });
@@ -202,6 +266,7 @@ function clientHarness(options = {}) {
   context.bookToExportArray = book => [book.title];
   context.delay = async () => {};
   context.clean = value => String(value || '');
+  vm.runInContext(normalizationSource(), context);
   const start = MAIN.indexOf('  let activeExcelOperation = null;');
   const end = MAIN.indexOf('  function repositoryKey(', start);
   // The actual lifecycle/session functions, with app-only UI helpers injected.
@@ -231,6 +296,19 @@ test('double export has one owner; successful repeated exports terminate workers
   assert.ok([...h.buttons.values()].every(b => !b.disabled));
 });
 
+test('Excel cooperates with the shared heavy-operation lease and bounds formatted chunk bytes', async () => {
+  const h = clientHarness();
+  let acquired = 0, checkpoints = 0, released = 0;
+  h.context.acquireCatalogHeavyOperation = async () => { acquired++; return { checkpoint: async () => { checkpoints++; }, release() { released++; } }; };
+  const books = Array.from({ length: 100 }, (_, i) => ({ title: `${i} ${'א'.repeat(32000)}` }));
+  await h.api.exportExcel(books, 'large-cells.xlsx');
+  assert.equal(acquired, 1); assert.equal(released, 1); assert.ok(checkpoints > 1);
+  for (const message of h.workers[0].messages.filter(message => message.type === 'rows')) {
+    const bytes = message.rows.reduce((sum, row) => sum + row[0].length * 2, 0);
+    assert.ok(bytes <= 1024 * 1024 + 65000, 'only the final individual row may exceed the preparation byte target');
+  }
+});
+
 test('ACK backpressure allows one request; abort rejects pending work and a later operation can start', async () => {
   const h = clientHarness({ autoReply: false });
   const op = h.api.beginExcelOperation('export');
@@ -246,6 +324,17 @@ test('ACK backpressure allows one request; abort rejects pending work and a late
   const next = h.api.beginExcelOperation('import');
   assert.ok(next);
   h.api.finishExcelOperation(next);
+});
+
+test('a worker-stage budget rejection settles Excel rather than leaving its ACK pending', async () => {
+  const h = clientHarness({ autoReply: false }), operation = h.api.beginExcelOperation('export');
+  let released = 0;
+  operation.workLease = { accountMemory() { throw new Error('shared memory budget'); }, release() { released++; } };
+  const session = await h.api.createExcelWorkerSession(operation), pending = session.request('start');
+  h.workers[0].reply(h.workers[0].messages[0], 'ready', { profile: { peakTrackedBufferBytes: 100 } });
+  await assert.rejects(pending, /shared memory budget/);
+  h.api.finishExcelOperation(operation);
+  assert.equal(released, 1); assert.equal(h.running, false); assert.equal(h.workers[0].terminated, 1);
 });
 
 for (const mode of ['cancel', 'pagehide']) test(`pending restore preflight releases Excel ownership on ${mode}, before the SDK settles`, { timeout: 2000 }, async () => {
@@ -372,7 +461,7 @@ function importHarness(mode) {
       dispose() { disposed++; },
       async request(type) {
         if (type === 'import') { if (mode === 'cancel') operation.controller.abort(); return {}; }
-        if (!this.sentRows) { this.sentRows = true; return { rows: [{ title: 'ספר חדש' }], headers: ['title'], sheetName: 'one', rowOffset: 0 }; }
+        if (!this.sentRows) { this.sentRows = true; return { records: [{ title: 'ספר חדש', uid: 'new' }], unknownHeaders: [] }; }
         return { done: true };
       }
     }),

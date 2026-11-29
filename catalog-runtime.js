@@ -45,6 +45,7 @@
   // until the original promise settles, even after all consumers time out.
   function createRequestGate({ limit, name, timeoutMs }) {
     const pending = new Map();
+    const idleWaiters = [];
     let peak = 0, started = 0, timeouts = 0;
     const pendingError = message => Object.assign(new Error(message), {
       code: 'catalog_request_pending', requestPending: true, retryable: false, source: name
@@ -67,6 +68,7 @@
         const settle = (complete, value) => {
           clearTimeout(entry.timer);
           if (pending.get(key) === entry) pending.delete(key);
+          if (!pending.size) idleWaiters.splice(0).forEach(done => done());
           // An awaiting consumer may issue its next request immediately. Release
           // the settled operation before making that continuation runnable.
           complete(value);
@@ -75,7 +77,8 @@
       });
       return entry.consumer;
     }
-    return { run, stats: () => ({ name, limit, active: pending.size, peak, started, timeouts }) };
+    return { run, idle: () => pending.size ? new Promise(resolve => idleWaiters.push(resolve)) : Promise.resolve(),
+      stats: () => ({ name, limit, active: pending.size, timedOutActive: [...pending.values()].filter(entry => entry.timedOut).length, peak, started, timeouts }) };
   }
 
   // One active write and one latest pending snapshot. Superseded callers wait
@@ -151,5 +154,12 @@
     return unchanged ? previous : incoming;
   }
 
-  return { createDiagnosticBuffer, createRequestGate, createLatestWriter, sameStoredValue, reuseUnchangedBooks };
+  const api = { createDiagnosticBuffer, createRequestGate, createLatestWriter, sameStoredValue, reuseUnchangedBooks };
+  // Node regression harnesses load the same modules as the classic-script HTML.
+  if (typeof module === 'object' && module.exports && typeof require === 'function') {
+    for (const [key, file] of [['work', './catalog-work.js'], ['store', './catalog-store.js'], ['pages', './catalog-source-pages.js']]) {
+      try { api[key] = require(file); } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
+    }
+  }
+  return api;
 });

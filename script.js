@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 259;
+  const BUILD_TRACKING_ID = 260;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -28,11 +28,129 @@
   const RESPONSA_FIRST_PORT = 39700;
   const RESPONSA_PORT_COUNT = 10;
   const state = { hostBooks: [], manualBooks: [], hiddenRepositories: new Set(), hiddenColumns: new Set(), repositoryOrder: [], columnOrder: [], columnWidths: {}, selectedManualIds: new Set(), pageZoom: 1, loading: true, sortKey: 'title', sortDirection: 'asc', refreshSettings: { auto: false, searchImmediate: true, showEditions: true, sources: { otzaria: true, otzar: true, responsa: true, hebrewbooks: true, printing: true }, indexesEnabled: true, indexes: { search: true, topics: true, authors: true, fieldSearch: true } } };
+  // Snapshot revisions are assigned at data commits and stored with their
+  // payloads. Opening a catalogue and checking an index never hashes its books.
+  const INDEX_SCHEMA_VERSION = 1;
+  const SEARCH_NORMALIZATION_VERSION = 1;
+  const hostCatalogSnapshots = new WeakMap(), manualCatalogSnapshots = new WeakMap(), combinedCatalogSnapshots = new WeakMap();
+  const committedHostCatalogSnapshots = new WeakMap();
+  let catalogRevisionSequence = 0;
+  let folderCatalogSnapshot = { version: 1, revision: 'empty-folders-v1', orderRevision: 'empty-folders-v1' };
+  let savedFolderPayload = {};
+  let savedManualPayload = [], savedManualSnapshot = null;
+  let manualCatalogWriteQueue = Promise.resolve();
+  let folderCatalogWriteQueue = Promise.resolve();
+  function newCatalogRevision() {
+    return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${(++catalogRevisionSequence).toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+  }
+  function validCatalogSnapshotMetadata(value) {
+    return value?.version === 1 && typeof value.revision === 'string' && value.revision.length > 0 &&
+      typeof value.orderRevision === 'string' && value.orderRevision.length > 0;
+  }
+  function newSourceSnapshot(previous, orderChanged = true) {
+    const revision = newCatalogRevision();
+    return Object.freeze({ version: 1, revision, orderRevision: !orderChanged && previous?.orderRevision || revision });
+  }
+  function sourceSnapshotMetadata(table, books, kind) {
+    let value = table.get(books);
+    if (!value) {
+      value = books.length ? newSourceSnapshot() : Object.freeze({ version: 1, revision: `empty-${kind}-v1`, orderRevision: `empty-${kind}-v1` });
+      table.set(books, value);
+    }
+    return value;
+  }
+  function adoptHostCatalogSnapshot(books, storedMeta) {
+    const value = validCatalogSnapshotMetadata(storedMeta) ? Object.freeze({ version: 1, revision: storedMeta.revision, orderRevision: storedMeta.orderRevision }) : newSourceSnapshot();
+    hostCatalogSnapshots.set(books, value);
+    if (validCatalogSnapshotMetadata(storedMeta)) committedHostCatalogSnapshots.set(books, value);
+    return value;
+  }
+  function hostCatalogSnapshotMetadata(books = state.hostBooks) { return sourceSnapshotMetadata(hostCatalogSnapshots, books, 'host'); }
+  function markHostCatalogSnapshotCommitted(books, metadata) {
+    const current = hostCatalogSnapshotMetadata(books);
+    if (!validCatalogSnapshotMetadata(metadata) || current.revision !== metadata.revision || current.orderRevision !== metadata.orderRevision) return false;
+    committedHostCatalogSnapshots.set(books, current);
+    return true;
+  }
+  function hostCatalogSnapshotCommitted(books = state.hostBooks) {
+    const snapshot = hostCatalogSnapshotMetadata(books);
+    return (!books.length && snapshot.revision === 'empty-host-v1') || committedHostCatalogSnapshots.get(books) === snapshot;
+  }
+  function commitHostCatalogSnapshot(books, { orderChanged = true } = {}) {
+    const value = newSourceSnapshot(hostCatalogSnapshots.get(books), orderChanged);
+    hostCatalogSnapshots.set(books, value);
+    if (books === state.hostBooks) invalidateCatalogDerivedData();
+    return value;
+  }
+  function manualCatalogSnapshotMetadata(books = state.manualBooks) { return sourceSnapshotMetadata(manualCatalogSnapshots, books, 'manual'); }
+  function currentCatalogSnapshot() {
+    const host = hostCatalogSnapshotMetadata(), manual = manualCatalogSnapshotMetadata();
+    return { version: 1, catalogRevision: host.revision, catalogOrderRevision: host.orderRevision,
+      overlayRevision: manual.revision, overlayOrderRevision: manual.orderRevision, exclusionRevision: folderCatalogSnapshot.revision };
+  }
+  function sameCatalogSnapshot(left, right) {
+    return Boolean(left && right && left.version === 1 && right.version === 1 &&
+      left.catalogRevision === right.catalogRevision && left.catalogOrderRevision === right.catalogOrderRevision &&
+      left.overlayRevision === right.overlayRevision && left.overlayOrderRevision === right.overlayOrderRevision &&
+      left.exclusionRevision === right.exclusionRevision);
+  }
+  function indexSnapshotMetadata(books = combinedBooks()) {
+    let snapshot = combinedCatalogSnapshots.get(books);
+    if (!snapshot) {
+      snapshot = books === state.hostBooks ? currentCatalogSnapshot() : { ...currentCatalogSnapshot(), catalogRevision: newCatalogRevision(), catalogOrderRevision: newCatalogRevision() };
+      combinedCatalogSnapshots.set(books, Object.freeze(snapshot));
+    }
+    return { snapshot, indexSchemaVersion: INDEX_SCHEMA_VERSION, normalizationVersion: SEARCH_NORMALIZATION_VERSION };
+  }
+  function recordMatchesCatalogSnapshot(record, books = combinedBooks()) {
+    return Boolean(record && record.indexSchemaVersion === INDEX_SCHEMA_VERSION && record.normalizationVersion === SEARCH_NORMALIZATION_VERSION &&
+      sameCatalogSnapshot(record.snapshot, indexSnapshotMetadata(books).snapshot));
+  }
+  function storedIndexSnapshotMetadata(record) {
+    return { snapshot: record?.snapshot, indexSchemaVersion: record?.indexSchemaVersion, normalizationVersion: record?.normalizationVersion };
+  }
+  async function accountSearchIndexMemory(index, { task = null } = {}) {
+    // Count only this index's owned structures. Book payloads belong to the
+    // catalogue, and shared typed buffers are charged once per index owner.
+    let bytes = 256, entries = 0, work = 0;
+    const buffers = new Set();
+    const charge = value => {
+      if (ArrayBuffer.isView(value)) {
+        bytes += 64;
+        if (!buffers.has(value.buffer)) { buffers.add(value.buffer); bytes += value.buffer.byteLength; }
+      } else if (value instanceof Set) bytes += 64 + value.size * 40;
+      else if (Array.isArray(value)) bytes += 32 + value.length * 8;
+    };
+    const maps = [index.postings, index.shortQueries, index.shortAnyBooks, index.editionGroups];
+    for (const parent of [index.fields, index.grams, index.shortGrams]) if (parent) {
+      bytes += 64 + parent.size * 64;
+      for (const map of parent.values()) maps.push(map);
+    }
+    for (const map of maps) if (map) {
+      bytes += 64;
+      for (const [key, value] of map) {
+        entries += 1; bytes += 64 + (typeof key === 'string' ? 32 + key.length * 2 : 8); charge(value);
+        if (++work % 512 === 0) await catalogTaskCheckpoint(task);
+      }
+    }
+    if (index.order) bytes += 64 + index.order.size * 48;
+    if (index.tokenDictionary) {
+      bytes += 32 + index.tokenDictionary.length * 8;
+      for (const token of index.tokenDictionary) {
+        bytes += 32 + String(token).length * 2;
+        if (++work % 512 === 0) await catalogTaskCheckpoint(task);
+      }
+    }
+    index.estimateMemoryBytes = bytes;
+    index.estimateMemoryEntries = entries;
+    return index;
+  }
   const naturalCollator = new Intl.Collator('he-IL', { usage: 'sort', sensitivity: 'base', numeric: true, ignorePunctuation: true });
   const AUTHOR_PREFIXES = ['כבוד קדושת', 'כ״ק', 'מורנו ורבנו', 'מורנו הרב', 'הרב הגאון', 'הגאון רבי', 'האדמו״ר', 'אדמו״ר', 'מוהר״ר', 'מוהרר', 'הרה״ג', 'הרהג', 'מרן', 'מורנו', 'רבנו', 'רבינו', 'הגאון', 'הרה״צ', 'הרהצ', 'הצדיק', 'חכם', 'הרב', 'רבי', 'רב', 'ר׳'].map(normalizeText).sort((a, b) => b.length - a.length);
   const AUTHOR_SUFFIXES = ['שליט״א', 'שליטא', 'זצ״ל', 'זצל', 'ז״ל', 'זל', 'זיע״א', 'זיעא', 'ע״ה', 'עה', 'הי״ד', 'היד'].map(normalizeText).sort((a, b) => b.length - a.length);
   const AUTHOR_MINOR_SUFFIXES = ['בן אברהם'].map(normalizeText).sort((a, b) => b.length - a.length);
-  const sortCache = new WeakMap();
+  let sortCache = createCatalogWeakMemo('memo:sort');
   // WeakMap alone does not bound cached text while catalogue books stay alive.
   // These budgets count retained UTF-16 code units, not total process RAM.
   let searchCache = createSearchTextCache(4096, 2 * 1024 * 1024);
@@ -156,7 +274,10 @@
   diagLog('diagnostic_session_start', { trackingId: BUILD_TRACKING_ID, manifestVersion: PLUGIN_RELEASE_VERSION, startedAt: new Date().toISOString() });
   window.addEventListener('pagehide', event => {
     flushDiagLog();
+    catalogHeavyScheduler.suspend(true);
     if (event.persisted) return;
+    catalogHeavyScheduler.dispose(); catalogMemoryBudget.clear();
+    catalogSourceCoordinator?.dispose(); catalogSnapshotChannel?.close(); catalogSnapshotChannel = null;
     if (typeof disposeCatalogUi === 'function') disposeCatalogUi();
     clearTimeout(searchDebounceTimer);
     clearTimeout(externalSettingsTimer);
@@ -187,6 +308,7 @@
       format: 'book-catalog-diagnostics-v2', exportedAt: new Date().toISOString(),
       session: { startedAt: rows[0]?.time || null, endedAt: rows[rows.length - 1]?.time || new Date().toISOString(), eventCount: rows.length, aggregatedScrollWindowCount: diagAggregates.virtualWindow.count, totalDiagnosticActivity: rows.length + diagAggregates.virtualWindow.count, eventsTruncated: diagBuffer.stats().dropped > 0, detailed: detailedDiagnosticsEnabled, buffer: diagBuffer.stats() },
       runtime: { userAgent: navigator.userAgent || null, language: navigator.language || null, platform: navigator.platform || null, online: navigator.onLine, memory: performance?.memory ? { usedJSHeapSize: performance.memory.usedJSHeapSize, totalJSHeapSize: performance.memory.totalJSHeapSize, jsHeapSizeLimit: performance.memory.jsHeapSizeLimit } : null },
+      work: { scheduler: catalogHeavyScheduler.stats(), caches: catalogMemoryBudget.stats(), sources: catalogProviderStore?.stats() || null },
       requests: { metadata: metadataRequestGate.stats(), database: databaseRequestGate.stats(), responsa: responsaRequestGate.stats() },
       build: { trackingId: BUILD_TRACKING_ID, manifestVersion: PLUGIN_RELEASE_VERSION },
       startup: { firstRowsCommittedMs: catalogueStartupMetrics.firstRowsCommittedMs, firstRows: catalogueStartupMetrics.firstRows, elapsedSinceStartMs: +(searchDiagNow() - catalogueStartupMetrics.startedAt).toFixed(3) },
@@ -240,6 +362,188 @@
     updateSearchDiagnosticsPanel();
     updateDiagLogSummary();
   }
+  const catalogHeavyScheduler = BookCatalogRuntime.work.createScheduler({ sliceMs: 8, maxRetained: 2, setTimer: setTimeout, clearTimer: clearTimeout, now: searchDiagNow });
+  const catalogMemoryBudget = BookCatalogRuntime.work.createMemoryBudget({ maxBytes: 128 * 1024 * 1024, maxEntries: 20000 });
+  const catalogMemoryOwners = new Map();
+  let catalogMemorySyncPending = false;
+  let catalogHeavySequence = 0;
+
+  function createCatalogWeakMemo(budgetKey) {
+    let values = new WeakMap(), entries = 0, bytes = 0, reads = 0;
+    const primitiveBytes = value => typeof value === 'string' ? 40 + value.length * 2 : 16;
+    // These memos contain small scalar records/maps, never catalogue payloads.
+    // Weakly collected keys can leave an overestimate until clear, but cannot
+    // leave an uncharged live value or create a strong reference to a book.
+    const valueBytes = value => {
+      if (!value || typeof value !== 'object') return primitiveBytes(value);
+      let size = 64;
+      if (value instanceof Map) {
+        for (const [key, item] of value) size += 48 + primitiveBytes(key) + primitiveBytes(item);
+      } else {
+        for (const key of Object.keys(value)) size += 24 + primitiveBytes(key) + primitiveBytes(value[key]);
+      }
+      return size;
+    };
+    return {
+      has: key => values.has(key),
+      get(key) {
+        const entry = values.get(key);
+        if (entry && ++reads % 256 === 0) catalogMemoryBudget.touch(budgetKey);
+        return entry?.value;
+      },
+      set(key, value) {
+        const prior = values.get(key), size = 96 + valueBytes(value);
+        if (!prior) entries++;
+        bytes += size - (prior?.bytes || 0);
+        values.set(key, { value, bytes: size }); scheduleCatalogMemorySync();
+        return this;
+      },
+      delete(key) {
+        const entry = values.get(key); if (!entry) return false;
+        entries--; bytes -= entry.bytes; values.delete(key); scheduleCatalogMemorySync(); return true;
+      },
+      clear() { values = new WeakMap(); entries = bytes = 0; },
+      stats: () => ({ entries, estimatedBytes: bytes })
+    };
+  }
+  function trackCatalogMemory(key, owner, bytes, entries, evict, isPinned = null) {
+    if (!owner || !bytes) { catalogMemoryOwners.delete(key); catalogMemoryBudget.remove(key); return; }
+    const previous = catalogMemoryOwners.get(key);
+    if (previous?.owner === owner && previous.bytes === bytes && previous.entries === entries) return;
+    catalogMemoryOwners.set(key, { owner, bytes, entries });
+    catalogMemoryBudget.track(key, { bytes, entries, isPinned, evict: () => {
+      if (catalogMemoryOwners.get(key)?.owner !== owner) return;
+      catalogMemoryOwners.delete(key); evict();
+    } });
+  }
+  function catalogRowsMemoryBytes(rows, sourceCount = rows?.length || 0, viewKey = '') {
+    // Reference arrays and row shells, not a duplicate of catalogue book text.
+    return rows ? 256 + rows.length * 8 + (String(viewKey).endsWith('|flat') ? 0 : rows.length * 768 + sourceCount * 8) : 0;
+  }
+  function syncCatalogMemoryBudget() {
+    catalogMemorySyncPending = false;
+    const text = searchCache.stats(), fields = searchFieldCache.stats();
+    trackCatalogMemory('text:document', searchCache, text.estimatedBytes, text.entries, () => searchCache.clear());
+    trackCatalogMemory('text:fields', searchFieldCache, fields.estimatedBytes, fields.entries, () => searchFieldCache.clear());
+    for (const [key, memo] of [['memo:sort', sortCache], ['memo:author-title', authorTitleSetCache], ['memo:edition', editionGroupKeyCache]]) {
+      const stats = memo.stats();
+      trackCatalogMemory(key, memo, stats.estimatedBytes, stats.entries, () => memo.clear());
+    }
+    const owner = searchIndexCache, index = owner.index;
+    trackCatalogMemory('index:search', index, index?.estimateMemoryBytes || 0, index ? 1 : 0,
+      () => { if (searchIndexCache === owner && owner.index === index) owner.index = null; },
+      () => Boolean(owner.promise) || searchInProgress);
+    const liveFieldKeys = new Set();
+    for (const [field, fieldOwner] of fieldSearchIndexCaches) {
+      const key = `index:field:${field}`, fieldIndex = fieldOwner.index; liveFieldKeys.add(key);
+      trackCatalogMemory(key, fieldIndex, fieldIndex?.estimateMemoryBytes || 0, fieldIndex ? 1 : 0,
+        () => { if (fieldSearchIndexCaches.get(field) === fieldOwner) fieldSearchIndexCaches.delete(field); },
+        () => Boolean(fieldOwner.promise) || searchInProgress);
+    }
+    for (const key of catalogMemoryOwners.keys()) if (key.startsWith('index:field:') && !liveFieldKeys.has(key)) { catalogMemoryOwners.delete(key); catalogMemoryBudget.remove(key); }
+    for (const kind of ['topic', 'author', 'repository']) {
+      const map = catalogDerivedCache[`${kind}Index`], key = `index:${kind}`;
+      trackCatalogMemory(key, map, map?.estimateMemoryBytes || 0, map ? 1 : 0,
+        () => { if (catalogDerivedCache[`${kind}Index`] === map) catalogDerivedCache[`${kind}Index`] = null; },
+        () => derivedIndexBuilds.has(kind === 'repository' ? kind : `${kind}s`));
+    }
+    const base = unfilteredViewCache;
+    trackCatalogMemory('view:base', base.books && base, base.books ? catalogRowsMemoryBytes(base.books, base.source?.length, base.key) : 0, base.books ? 1 : 0,
+      () => { if (unfilteredViewCache === base) unfilteredViewCache = { source: null, key: '', books: null }; if (numericQueryViewCache?.rows === base.books) { numericQueryViewCache = null; catalogMemoryOwners.delete('view:numeric'); catalogMemoryBudget.remove('view:numeric'); } },
+      () => searchInProgress || Boolean(shortQueryBasePreparation) || base.books === renderedBooks);
+    const lookup = numericQueryViewCache;
+    trackCatalogMemory('view:numeric', lookup, lookup?.estimateMemoryBytes || 0, lookup ? 1 : 0,
+      () => { if (numericQueryViewCache === lookup) numericQueryViewCache = null; }, () => searchInProgress);
+    for (const [key, cached, clear] of [
+      ['query:exact', exactSearchResultCache, () => { exactSearchResultCache = null; }],
+      ['query:sync', queryResultCache, () => { queryResultCache = null; }]
+    ]) trackCatalogMemory(key, cached, cached ? catalogRowsMemoryBytes(cached.rows, cached.rows.length, cached.viewKey) : 0, cached ? 1 : 0,
+      clear, () => searchInProgress || cached?.rows === renderedBooks);
+    for (const [key, record, clear] of [
+      ['stored:search', persistedSearchIndexRecord, () => { persistedSearchIndexRecord = null; persistedSearchIndexLoaded = false; }],
+      ['stored:short', persistedShortSearchIndexRecord, () => { persistedShortSearchIndexRecord = null; persistedShortSearchIndexLoaded = false; }]
+    ]) trackCatalogMemory(key, record, record?.estimateMemoryBytes || 0, record ? 1 : 0, clear,
+      () => searchIndexRestoreInProgress || searchInProgress || Boolean(searchIndexCache.promise));
+    const packedView = persistedUnfilteredView;
+    const viewBytes = packedView ? 256 + (packedView.sortedPositions?.byteLength || 0) +
+      (packedView.grouped?.positions?.byteLength || 0) + (packedView.grouped?.offsets?.byteLength || 0) +
+      (packedView.grouped?.representatives?.byteLength || 0) : 0;
+    trackCatalogMemory('stored:view', packedView, viewBytes, packedView ? 1 : 0,
+      () => { if (persistedUnfilteredView === packedView) persistedUnfilteredView = null; });
+    trackCatalogMemory('related:filtered', relatedFilterCache, relatedFilterCacheBytes, relatedFilterCache.size,
+      () => { relatedFilterCache.clear(); relatedFilterCacheBytes = 0; relatedFilterCacheSnapshot = null; });
+    trackCatalogMemory('related:biographies', authorBiographyCache, authorBiographyCacheBytes, authorBiographyCache.size,
+      () => { authorBiographyCache.clear(); authorBiographyCacheSizes.clear(); authorBiographyCacheBytes = 0; });
+    trackCatalogMemory('view:visible', visibleColumnCache, visibleColumnCacheBytes, visibleColumnCache.size, clearVisibleColumnValues);
+    const scratch = queryScratchPool.stats();
+    trackCatalogMemory('query:scratch', queryScratchPool, scratch.retainedBytes + scratch.activeBytes,
+      scratch.retainedBuffers + scratch.activeBuffers, () => queryScratchPool.trim(), () => queryScratchPool.stats().activeBytes > 0);
+    catalogMemoryBudget.trim();
+  }
+  function scheduleCatalogMemorySync() {
+    if (catalogMemorySyncPending) return;
+    catalogMemorySyncPending = true;
+    Promise.resolve().then(() => { if (catalogMemorySyncPending) syncCatalogMemoryBudget(); });
+  }
+  async function catalogTaskCheckpoint(task, force = true) {
+    syncCatalogMemoryBudget();
+    if (task) return task.checkpoint(force);
+    return yieldCatalogThread();
+  }
+  function catalogTaskOptions(options = {}) {
+    return { ...options, optional: options.optional ?? (!searchInProgress && !catalogExportRunning && !manualFieldIndexBuildRunning && !catalogRefreshInProgress),
+      priority: options.priority ?? (catalogExportRunning || manualFieldIndexBuildRunning || catalogRefreshInProgress ? 0 : searchInProgress ? 10 : 100) };
+  }
+  function catalogSnapshotTaskKey(prefix, books) { return `${prefix}:${JSON.stringify(indexSnapshotMetadata(books).snapshot)}`; }
+  function runCatalogHeavyTask(key, work, options = {}) {
+    if (options.task) return options.task.run(key, work);
+    return catalogHeavyScheduler.run(key, async task => {
+      const memoryKey = `work:${key}`, releaseMemory = catalogMemoryBudget.pin(memoryKey);
+      const pins = (options.memoryPins || []).map(key => catalogMemoryBudget.pin(key));
+      let peakWorkBytes = 0;
+      task.accountMemory = bytes => {
+        const value = peakWorkBytes = Math.max(peakWorkBytes, Number(bytes?.peakTrackedBufferBytes ?? bytes) || 0);
+        trackCatalogMemory(memoryKey, task, value, 1, () => {}); return value;
+      };
+      try { return await work(task); }
+      finally { catalogMemoryOwners.delete(memoryKey); catalogMemoryBudget.remove(memoryKey); releaseMemory(); for (const release of pins) release(); syncCatalogMemoryBudget(); }
+    }, catalogTaskOptions(options));
+  }
+  function accountStoredIndexMemory(record, options = {}) {
+    if (!record || record.estimateMemoryBytes) return Promise.resolve(record);
+    const key = JSON.stringify([record.key, record.version, record.savedAt, record.indexSchemaVersion,
+      record.normalizationVersion, record.snapshot]);
+    return runCatalogHeavyTask(`memory:stored:${key}`, async task => {
+      record.estimateMemoryBytes = await BookCatalogRuntime.work.estimateBytes(record, { checkpoint: () => catalogTaskCheckpoint(task) });
+      return record;
+    }, options);
+  }
+  function runIndexStorageCodecTask(key, work, options = {}) {
+    return runCatalogHeavyTask(`codec:${key}`, work, options);
+  }
+  function acquireCatalogHeavyOperation(key, { signal, priority = 0 } = {}) {
+    const ownedKey = `operation:${key}:${++catalogHeavySequence}`;
+    let readyResolve, readyReject, finishResolve, finishReject, lease, released = false;
+    const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
+    const finished = new Promise((resolve, reject) => { finishResolve = resolve; finishReject = reject; });
+    // Suppress a pre-admission abort rejection until the admitted job consumes it.
+    finished.catch(() => {});
+    const abort = () => { catalogHeavyScheduler.cancel(ownedKey); if (!released) { released = true; finishReject(BookCatalogRuntime.work.abortError()); } };
+    if (signal?.aborted) { readyReject(BookCatalogRuntime.work.abortError()); return ready; }
+    signal?.addEventListener('abort', abort, { once: true });
+    const pending = runCatalogHeavyTask(ownedKey, async task => {
+      lease = { task, signal: task.signal, checkpoint: () => catalogTaskCheckpoint(task), wait: promise => task.wait(promise),
+        accountMemory: bytes => task.accountMemory(bytes),
+        release() { if (released) return; released = true; finishResolve(); } };
+      const stop = () => { if (!released) { released = true; finishReject(BookCatalogRuntime.work.abortError()); } };
+      task.signal.addEventListener('abort', stop, { once: true });
+      try { readyResolve(lease); await finished; }
+      finally { task.signal.removeEventListener('abort', stop); }
+    }, { priority, optional: false, isCurrent: () => !signal?.aborted });
+    pending.catch(readyReject).finally(() => signal?.removeEventListener('abort', abort));
+    return ready;
+  }
+
   const metadataRequestGate = BookCatalogRuntime.createRequestGate({ name: 'פרטי ספרים', limit: 12, timeoutMs: 12000 });
   const databaseRequestGate = BookCatalogRuntime.createRequestGate({ name: 'מסד הנתונים', limit: 4, timeoutMs: 120000 });
   const responsaRequestGate = BookCatalogRuntime.createRequestGate({ name: 'בר אילן', limit: 3, timeoutMs: 0 });
@@ -252,7 +556,7 @@
   // Scroll/pointer handlers call this before repainting the virtual window.
   // Keep it defined in every build: an undefined callback here aborts the scroll
   // handler and leaves only the first materialized rows visible.
-  function markCatalogInteraction() { lastCatalogInteractionAt = searchDiagNow(); }
+  function markCatalogInteraction() { lastCatalogInteractionAt = searchDiagNow(); catalogHeavyScheduler.interact(); }
   let pinchStartDistance = 0;
   let pinchStartZoom = 1;
   let zoomPersistTimer = null;
@@ -302,6 +606,8 @@
   let catalogRestoreDialogObserver = null;
   const catalogRestoreEventDisposers = [];
   const CATALOG_RESTORE_MAX_BYTES = 64 * 1024;
+  const catalogUiDisposers = [];
+  let catalogUiBound = false;
   const el = {};
   let sdkReady = false;
   let hebrewBooksPluginInstalled = false;
@@ -339,11 +645,12 @@
     window.Otzaria.on('theme.changed', applyTheme);
     window.Otzaria.on('settings.changed', handleSettingsChanged);
     window.Otzaria.on('plugin.suspended', () => {
-      pluginSuspended = true;
+      pluginSuspended = true; catalogHeavyScheduler.suspend(true);
       if (typeof flushCatalogRestoreState === 'function') void flushCatalogRestoreState();
     });
     window.Otzaria.on('plugin.resumed', () => {
-      pluginSuspended = false;
+      pluginSuspended = false; catalogHeavyScheduler.suspend(false);
+      void reloadSharedCatalogSnapshot();
       if (appRunMode !== 'background') {
         scheduleShortSearchWarmup();
         scheduleIndexReleaseMaintenance('plugin-resumed');
@@ -352,6 +659,8 @@
   }
 
   registerLifecycleListeners();
+  Promise.resolve().then(registerCatalogSnapshotUpdates);
+  window.addEventListener('pageshow', () => { catalogHeavyScheduler.suspend(false); });
   if (window.__bookCatalogBackgroundBoot) {
     const bootstrap = window.__bookCatalogBackgroundBoot;
     appBootSeen = true; appRunMode = 'background'; sdkReady = true;
@@ -362,8 +671,8 @@
   }
   if (document.readyState === 'interactive' || document.readyState === 'complete') Promise.resolve().then(init);
   else document.addEventListener('DOMContentLoaded', init);
-  window.addEventListener('resize', positionActionTooltip, { passive: true });
-  window.addEventListener('scroll', positionActionTooltip, { passive: true, capture: true });
+  listenCatalogUi(window, 'resize', positionActionTooltip, { passive: true });
+  listenCatalogUi(window, 'scroll', positionActionTooltip, { passive: true, capture: true });
 
   async function loadStartupPreferences() {
     const startedAt = searchDiagNow();
@@ -383,7 +692,7 @@
         await Promise.all([pluginBootEvent, sdkReadyEvent]);
         await Promise.all([loadCachedHostBooks(), loadManualBooks(), loadPersonalFolderSettings()]);
         state.loading = false;
-        if ((!state.hostBooks.length || state.refreshSettings.auto) && state.refreshSettings.sources.otzaria) {
+        if (((!state.hostBooks.length && !hostBooksCacheIsComplete) || state.refreshSettings.auto) && state.refreshSettings.sources.otzaria) {
           await loadHostBooks({ deferCommit: true, silent: true });
         }
         await startCatalogBackgroundQueue({ onlyMissing: !state.refreshSettings.auto });
@@ -442,7 +751,7 @@
       } else {
         setCatalogLoadingStatus(true);
       }
-      if (!state.hostBooks.length) {
+      if (!state.hostBooks.length && !hostBooksCacheIsComplete) {
         const loaded = await loadHostBooks({ deferCommit: true, silent: true });
         if (!loaded) {
           setCatalogLoadingStatus(false);
@@ -604,29 +913,32 @@
   }
 
   function bindEvents() {
+    if (catalogUiBound) return;
+    catalogUiBound = true;
+    catalogRestoreDisposed = false;
     bindCatalogRestoreEvents();
     // Use an app-owned tooltip for author/topic hover labels. Native title bubbles
     // can be misplaced by the embedded Otzaria webview (often at the screen corner).
-    document.addEventListener('pointerover', event => {
+    listenCatalogUi(document, 'pointerover', event => {
       if (event.pointerType === 'touch') return;
-      const target = event.target?.closest?.('.author-link[data-hover-tooltip], .topic-link[data-hover-tooltip]');
+      const target = catalogEventTarget(event)?.closest?.('.author-link[data-hover-tooltip], .topic-link[data-hover-tooltip]');
       if (!target || target === hoverInfoTarget) return;
       showBookHoverTooltip(target, event.clientX, event.clientY);
     });
-    document.addEventListener('focusin', event => {
-      const target = event.target?.closest?.('.author-link[data-hover-tooltip], .topic-link[data-hover-tooltip]');
+    listenCatalogUi(document, 'focusin', event => {
+      const target = catalogEventTarget(event)?.closest?.('.author-link[data-hover-tooltip], .topic-link[data-hover-tooltip]');
       if (!target) return;
       const rect = target.getBoundingClientRect();
       showBookHoverTooltip(target, rect.left + rect.width / 2, rect.bottom, 0);
     });
-    document.addEventListener('focusout', event => {
+    listenCatalogUi(document, 'focusout', event => {
       if (event.target === hoverInfoTarget) hideHoverInfoTooltip();
     });
-    document.addEventListener('pointermove', event => {
+    listenCatalogUi(document, 'pointermove', event => {
       if (hoverInfoTooltip) positionHoverInfoTooltip(event.clientX, event.clientY);
     }, { passive: true });
-    document.addEventListener('pointerout', event => {
-      const target = event.target?.closest?.('.author-link[data-hover-tooltip], .topic-link[data-hover-tooltip]');
+    listenCatalogUi(document, 'pointerout', event => {
+      const target = catalogEventTarget(event)?.closest?.('.author-link[data-hover-tooltip], .topic-link[data-hover-tooltip]');
       if (target && !target.contains(event.relatedTarget)) hideHoverInfoTooltip();
     });
     // Search mode is applied after settings are loaded and whenever the preference changes.
@@ -658,7 +970,7 @@
     if (el.runSearch) {
       el.runSearch.onclick = submitSearch;
     }
-    el.query.addEventListener('input', () => {
+    listenCatalogUi(el.query, 'input', () => {
       const previousInput = lastQueryInputValue;
       lastQueryInputValue = el.query.value;
       // Hide the lazy-render notice as soon as the user starts typing, before
@@ -696,28 +1008,28 @@
       if (state.refreshSettings.searchImmediate === false) return;
       searchDebounceTimer = setTimeout(runLiveSearch, 300);
     });
-    el.query.addEventListener('keydown', event => {
+    listenCatalogUi(el.query, 'keydown', event => {
       if (event.key === 'Enter') { event.preventDefault(); submitSearch(); }
     });
     bindTypeFilterEvents();
-    el.clearFilters.addEventListener('click', () => {
+    listenCatalogUi(el.clearFilters, 'click', () => {
       clearSelectedBookTypes();
       void saveSelectedBookTypesPreference();
       resetAndRender();
     });
-    el.deleteSelected.addEventListener('click', deleteSelectedBooks);
-    el.clearSelection.addEventListener('click', clearBookSelection);
-    el.zoomOut.addEventListener('click', () => setCatalogZoom(nextPageZoom(state.pageZoom, 1), true));
-    el.zoomIn.addEventListener('click', () => setCatalogZoom(nextPageZoom(state.pageZoom, -1), true));
-    el.zoomReset.addEventListener('click', () => setCatalogZoom(1, true));
-    el.zoomValue.addEventListener('focus', () => el.zoomValue.select());
-    el.zoomValue.addEventListener('change', applyTypedCatalogZoom);
-    el.zoomValue.addEventListener('blur', applyTypedCatalogZoom);
-    el.zoomValue.addEventListener('keydown', event => {
+    listenCatalogUi(el.deleteSelected, 'click', deleteSelectedBooks);
+    listenCatalogUi(el.clearSelection, 'click', clearBookSelection);
+    listenCatalogUi(el.zoomOut, 'click', () => setCatalogZoom(nextPageZoom(state.pageZoom, 1), true));
+    listenCatalogUi(el.zoomIn, 'click', () => setCatalogZoom(nextPageZoom(state.pageZoom, -1), true));
+    listenCatalogUi(el.zoomReset, 'click', () => setCatalogZoom(1, true));
+    listenCatalogUi(el.zoomValue, 'focus', () => el.zoomValue.select());
+    listenCatalogUi(el.zoomValue, 'change', applyTypedCatalogZoom);
+    listenCatalogUi(el.zoomValue, 'blur', applyTypedCatalogZoom);
+    listenCatalogUi(el.zoomValue, 'keydown', event => {
       if (event.key === 'Enter') { event.preventDefault(); applyTypedCatalogZoom(); el.zoomValue.blur(); }
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); applyPageZoom(); el.zoomValue.blur(); }
     });
-    document.addEventListener('keydown', event => {
+    listenCatalogUi(document, 'keydown', event => {
       if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.key === 'F12') {
         event.preventDefault(); event.stopPropagation(); toggleSearchDiagnostics(); return;
       }
@@ -734,8 +1046,8 @@
         clearTimeout(searchDebounceTimer); searchUndoQuery = ''; appliedSearchQuery = ''; lastQueryInputValue = ''; searchInProgress = false; searchRunGeneration += 1;
         el.query.value = ''; resetAndRender(); el.query.focus(); return;
       }
-      if (document.querySelector('dialog[open]') || isTypingTarget(event.target)) return;
-      const row = event.target.closest?.('.book-row');
+      if (document.querySelector('dialog[open]') || isTypingTarget(catalogEventTarget(event))) return;
+      const row = catalogEventTarget(event)?.closest?.('.book-row');
       if (!row) return;
       const index = Number(row.dataset.renderedIndex);
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
@@ -748,36 +1060,36 @@
       if (event.ctrlKey && event.key.toLowerCase() === 'e') { event.preventDefault(); openEditor(book._editionGroup?.[0] || book); return; }
       if (event.key === 'Delete') { const ids = deletableRecordIds(book); if (ids.length) { event.preventDefault(); setCatalogSelection(ids, true); deleteSelectedBooks(); } }
     });
-    document.addEventListener('wheel', changePageZoomWithWheel, { passive: false });
-    document.querySelectorAll('[data-sort-key]').forEach(button => button.addEventListener('click', () => changeSort(button.dataset.sortKey)));
+    listenCatalogUi(document, 'wheel', changePageZoomWithWheel, { passive: false });
+    document.querySelectorAll('[data-sort-key]').forEach(button => listenCatalogUi(button, 'click', () => changeSort(button.dataset.sortKey)));
     applySearchMode();
     el.showMore.classList.add('hidden');
-    el.addBook.addEventListener('click', () => openEditor());
-    el.importExcel.addEventListener('click', () => el.excelFile.click());
-    el.refreshLibraries.addEventListener('click', refreshLibraries);
-    el.settingsButton.addEventListener('click', openSettingsDialog);
-    el.refreshSettingsRow.addEventListener('click', () => showSettingsView('refresh'));
-    el.displaySettingsRow?.addEventListener('click', () => showSettingsView('display'));
-    el.repositoryVisibility.addEventListener('click', () => showSettingsView('repository'));
-    el.settingsBackFromDisplay?.addEventListener('click', () => showSettingsView('main'));
-    el.columnVisibility.addEventListener('click', () => showSettingsView('column'));
-    el.settingsBackFromRefresh.addEventListener('click', () => showSettingsView('main'));
-    el.settingsBackFromRepository.addEventListener('click', () => showSettingsView('display'));
-    el.settingsBackFromColumn.addEventListener('click', () => showSettingsView('display'));
-    el.personalFoldersRow?.addEventListener('click', () => showSettingsView('personalFolders'));
-    el.settingsBackFromPersonalFolders?.addEventListener('click', () => showSettingsView('display'));
-    el.addPersonalFolder?.addEventListener('click', openPersonalFolderPicker);
-    el.closePersonalFolderPicker?.addEventListener('click', () => el.personalFolderPicker?.classList.add('hidden'));
-    el.closeSettingsDialog.addEventListener('click', closeSettingsDialog);
-    el.settingsDialog.addEventListener('click', event => { if (event.target === el.settingsDialog) closeSettingsDialog(); });
-    el.autoRefreshEnabled.addEventListener('change', () => { el.autoRefreshEnabled.checked = el.autoRefreshEnabled.checked; });
-    el.indexesEnabled?.addEventListener('change', () => { rebuildRefreshIndexList(); });
-    el.searchImmediateEnabled?.addEventListener('change', () => {
+    listenCatalogUi(el.addBook, 'click', () => openEditor());
+    listenCatalogUi(el.importExcel, 'click', () => el.excelFile.click());
+    listenCatalogUi(el.refreshLibraries, 'click', refreshLibraries);
+    listenCatalogUi(el.settingsButton, 'click', openSettingsDialog);
+    listenCatalogUi(el.refreshSettingsRow, 'click', () => showSettingsView('refresh'));
+    listenCatalogUi(el.displaySettingsRow, 'click', () => showSettingsView('display'));
+    listenCatalogUi(el.repositoryVisibility, 'click', () => showSettingsView('repository'));
+    listenCatalogUi(el.settingsBackFromDisplay, 'click', () => showSettingsView('main'));
+    listenCatalogUi(el.columnVisibility, 'click', () => showSettingsView('column'));
+    listenCatalogUi(el.settingsBackFromRefresh, 'click', () => showSettingsView('main'));
+    listenCatalogUi(el.settingsBackFromRepository, 'click', () => showSettingsView('display'));
+    listenCatalogUi(el.settingsBackFromColumn, 'click', () => showSettingsView('display'));
+    listenCatalogUi(el.personalFoldersRow, 'click', () => showSettingsView('personalFolders'));
+    listenCatalogUi(el.settingsBackFromPersonalFolders, 'click', () => showSettingsView('display'));
+    listenCatalogUi(el.addPersonalFolder, 'click', openPersonalFolderPicker);
+    listenCatalogUi(el.closePersonalFolderPicker, 'click', () => el.personalFolderPicker?.classList.add('hidden'));
+    listenCatalogUi(el.closeSettingsDialog, 'click', closeSettingsDialog);
+    listenCatalogUi(el.settingsDialog, 'click', event => { if (event.target === el.settingsDialog) closeSettingsDialog(); });
+    listenCatalogUi(el.autoRefreshEnabled, 'change', () => { el.autoRefreshEnabled.checked = el.autoRefreshEnabled.checked; });
+    listenCatalogUi(el.indexesEnabled, 'change', () => { rebuildRefreshIndexList(); });
+    listenCatalogUi(el.searchImmediateEnabled, 'change', () => {
       state.refreshSettings.searchImmediate = el.searchImmediateEnabled.checked;
       applySearchMode();
       void persistRefreshSettings().catch(error => { console.warn('[book-catalog] search setting save failed', error); showNotice('שמירת הגדרת החיפוש נכשלה.', true); });
     });
-    el.showEditionsEnabled?.addEventListener('change', () => {
+    listenCatalogUi(el.showEditionsEnabled, 'change', () => {
       state.refreshSettings.showEditions = el.showEditionsEnabled.checked;
       searchRunGeneration += 1;
       searchInProgress = false;
@@ -792,48 +1104,48 @@
       else resetAndRender();
       void persistRefreshSettings().catch(error => { console.warn('[book-catalog] editions setting save failed', error); showNotice('שמירת הגדרת המהדורות נכשלה.', true); });
     });
-    el.saveRefreshSettings.addEventListener('click', saveRefreshSettings);
-    el.clearCatalogCache.addEventListener('click', clearCatalogCache);
-    el.verifyIndexSizes?.addEventListener('click', verifyIndexSizes);
-    el.excelFile.addEventListener('change', importExcelFile);
-    el.exportExcel.addEventListener('click', openExportDialog);
-    el.exportSearchExcel.addEventListener('click', () => {
+    listenCatalogUi(el.saveRefreshSettings, 'click', saveRefreshSettings);
+    listenCatalogUi(el.clearCatalogCache, 'click', clearCatalogCache);
+    listenCatalogUi(el.verifyIndexSizes, 'click', verifyIndexSizes);
+    listenCatalogUi(el.excelFile, 'change', importExcelFile);
+    listenCatalogUi(el.exportExcel, 'click', openExportDialog);
+    listenCatalogUi(el.exportSearchExcel, 'click', () => {
       if (!el.query.value.trim() || !renderedBooks.length) return;
       void exportExcel([...renderedBooks], 'תוצאות החיפוש.xlsx');
     });
-    el.closeExportDialog.addEventListener('click', closeExportDialog);
-    el.exportDialog.addEventListener('click', event => { if (event.target === el.exportDialog) closeExportDialog(); });
-    el.selectAllRepositories.addEventListener('change', () => { exportCheckboxes().forEach(box => { box.checked = el.selectAllRepositories.checked; }); updateSelectAllState(); });
-    el.exportSelected.addEventListener('click', exportSelectedRepositories);
-    el.selectAllVisibleRepositories.addEventListener('change', () => { visibleRepositoryCheckboxes().forEach(box => { box.checked = el.selectAllVisibleRepositories.checked; }); updateVisibleSelectAllState(); });
-    el.saveRepositoryVisibility.addEventListener('click', saveRepositoryVisibility);
-    el.selectAllVisibleColumns.addEventListener('change', () => { visibleColumnCheckboxes().forEach(box => { box.checked = el.selectAllVisibleColumns.checked; }); updateColumnSelectAllState(); });
-    el.saveColumnVisibility.addEventListener('click', saveColumnVisibility);
-    el.closeDetailsDialog.addEventListener('click', closeBookDetails);
-    el.detailsDialog.addEventListener('click', event => { if (event.target === el.detailsDialog) closeBookDetails(); });
-    el.closeAuthorDialog.addEventListener('click', closeAuthorDialog);
-    el.authorDialog.addEventListener('click', event => { if (event.target === el.authorDialog) closeAuthorDialog(); });
-    el.closeTopicDialog.addEventListener('click', closeTopicDialog);
-    el.topicDialog.addEventListener('click', event => { if (event.target === el.topicDialog) closeTopicDialog(); });
-    el.authorBookList.addEventListener('click', event => {
-      const authorButton = event.target.closest?.('.author-link');
-      const topicButton = event.target.closest?.('.topic-link');
+    listenCatalogUi(el.closeExportDialog, 'click', closeExportDialog);
+    listenCatalogUi(el.exportDialog, 'click', event => { if (event.target === el.exportDialog) closeExportDialog(); });
+    listenCatalogUi(el.selectAllRepositories, 'change', () => { exportCheckboxes().forEach(box => { box.checked = el.selectAllRepositories.checked; }); updateSelectAllState(); });
+    listenCatalogUi(el.exportSelected, 'click', exportSelectedRepositories);
+    listenCatalogUi(el.selectAllVisibleRepositories, 'change', () => { visibleRepositoryCheckboxes().forEach(box => { box.checked = el.selectAllVisibleRepositories.checked; }); updateVisibleSelectAllState(); });
+    listenCatalogUi(el.saveRepositoryVisibility, 'click', saveRepositoryVisibility);
+    listenCatalogUi(el.selectAllVisibleColumns, 'change', () => { visibleColumnCheckboxes().forEach(box => { box.checked = el.selectAllVisibleColumns.checked; }); updateColumnSelectAllState(); });
+    listenCatalogUi(el.saveColumnVisibility, 'click', saveColumnVisibility);
+    listenCatalogUi(el.closeDetailsDialog, 'click', closeBookDetails);
+    listenCatalogUi(el.detailsDialog, 'click', event => { if (event.target === el.detailsDialog) closeBookDetails(); });
+    listenCatalogUi(el.closeAuthorDialog, 'click', closeAuthorDialog);
+    listenCatalogUi(el.authorDialog, 'click', event => { if (event.target === el.authorDialog) closeAuthorDialog(); });
+    listenCatalogUi(el.closeTopicDialog, 'click', closeTopicDialog);
+    listenCatalogUi(el.topicDialog, 'click', event => { if (event.target === el.topicDialog) closeTopicDialog(); });
+    listenCatalogUi(el.authorBookList, 'click', event => {
+      const authorButton = catalogEventTarget(event)?.closest?.('.author-link');
+      const topicButton = catalogEventTarget(event)?.closest?.('.topic-link');
       if (authorButton) { event.stopPropagation(); openAuthorDialog(authorButton.dataset.author); return; }
       if (topicButton) { event.stopPropagation(); openTopicDialog(topicButton.dataset.topic); return; }
       activateRelatedBook(event, authorDialogBooks, closeAuthorDialog);
     });
-    el.topicBookList.addEventListener('click', event => {
-      const authorButton = event.target.closest?.('.author-link');
-      const topicButton = event.target.closest?.('.topic-link');
+    listenCatalogUi(el.topicBookList, 'click', event => {
+      const authorButton = catalogEventTarget(event)?.closest?.('.author-link');
+      const topicButton = catalogEventTarget(event)?.closest?.('.topic-link');
       if (authorButton) { event.stopPropagation(); openAuthorDialog(authorButton.dataset.author); return; }
       if (topicButton) { event.stopPropagation(); openTopicDialog(topicButton.dataset.topic); return; }
       activateRelatedBook(event, topicDialogBooks, closeTopicDialog);
     });
-    el.closeEditionDialog.addEventListener('click', closeEditionDialog);
-    el.editionDialog.addEventListener('click', event => { if (event.target === el.editionDialog) closeEditionDialog(); });
-    el.editionBookList.addEventListener('click', event => {
-      const authorButton = event.target.closest?.('.author-link');
-      const topicButton = event.target.closest?.('.topic-link');
+    listenCatalogUi(el.closeEditionDialog, 'click', closeEditionDialog);
+    listenCatalogUi(el.editionDialog, 'click', event => { if (event.target === el.editionDialog) closeEditionDialog(); });
+    listenCatalogUi(el.editionBookList, 'click', event => {
+      const authorButton = catalogEventTarget(event)?.closest?.('.author-link');
+      const topicButton = catalogEventTarget(event)?.closest?.('.topic-link');
       if (authorButton) { event.stopPropagation(); openAuthorDialog(authorButton.dataset.author); return; }
       if (topicButton) { event.stopPropagation(); openTopicDialog(topicButton.dataset.topic); return; }
       activateRelatedBook(event, editionDialogBooks, closeEditionDialog);
@@ -841,15 +1153,15 @@
     // Native Escape/cancel and programmatic close must release the same rows,
     // pending frames and snapshots as the explicit close buttons.
     [[el.authorDialog, clearAuthorDialog], [el.topicDialog, clearTopicDialog], [el.editionDialog, clearEditionDialog]].forEach(([dialog, clear]) => {
-      dialog.addEventListener('cancel', clear);
-      dialog.addEventListener('close', () => { if (!dialog.open) clear(); });
+      listenCatalogUi(dialog, 'cancel', clear);
+      listenCatalogUi(dialog, 'close', () => { if (!dialog.open) clear(); });
     });
-    el.closeDialog.addEventListener('click', closeEditor);
-    el.cancelDialog.addEventListener('click', closeEditor);
-    el.bookForm.addEventListener('submit', saveManualBook);
-    el.bookForm.addEventListener('input', markEditorDirty);
-    el.bookDialog.addEventListener('click', (event) => { if (event.target === el.bookDialog) closeEditor(); });
-    el.catalogScroll.addEventListener('scroll', () => {
+    listenCatalogUi(el.closeDialog, 'click', closeEditor);
+    listenCatalogUi(el.cancelDialog, 'click', closeEditor);
+    listenCatalogUi(el.bookForm, 'submit', saveManualBook);
+    listenCatalogUi(el.bookForm, 'input', markEditorDirty);
+    listenCatalogUi(el.bookDialog, 'click', (event) => { if (event.target === el.bookDialog) closeEditor(); });
+    listenCatalogUi(el.catalogScroll, 'scroll', () => {
       markCatalogInteraction();
       syncCatalogHeader();
       // .catalog-scroll becomes vertically scrollable because overflow-x:auto
@@ -858,66 +1170,32 @@
       paintCatalogWindow();
       scheduleStickyHeader();
     }, { passive: true });
-    el.bookList.addEventListener('click', event => {
-      const authorButton = event.target.closest?.('.author-link');
-      const topicButton = event.target.closest?.('.topic-link');
+    listenCatalogUi(el.bookList, 'click', event => {
+      const authorButton = catalogEventTarget(event)?.closest?.('.author-link');
+      const topicButton = catalogEventTarget(event)?.closest?.('.topic-link');
       const link = authorButton || topicButton;
       if (!link || !el.bookList.contains(link)) return;
       event.preventDefault(); event.stopPropagation();
       if (authorButton) openAuthorDialog(authorButton.dataset.author);
       else openTopicDialog(topicButton.dataset.topic);
     }, true);
-    el.catalogScroll.addEventListener('scroll', hideActionTooltip, { passive: true });
-    el.catalogScroll.addEventListener('pointerdown', event => { markCatalogInteraction(); beginCatalogPinch(event); });
-    el.catalogScroll.addEventListener('pointermove', moveCatalogPinch, { passive: false });
-    el.catalogScroll.addEventListener('pointerup', endCatalogPinch);
-    el.catalogScroll.addEventListener('pointercancel', endCatalogPinch);
-    el.catalogScroll.addEventListener('gesturestart', beginGestureZoom, { passive: false });
-    el.catalogScroll.addEventListener('gesturechange', changeGestureZoom, { passive: false });
-    el.catalogScroll.addEventListener('gestureend', endGestureZoom, { passive: false });
-    el.catalogHeaderViewport.addEventListener('scroll', () => { el.catalogScroll.scrollLeft = el.catalogHeaderViewport.scrollLeft; hideActionTooltip(); }, { passive: true });
+    listenCatalogUi(el.catalogScroll, 'scroll', hideActionTooltip, { passive: true });
+    listenCatalogUi(el.catalogScroll, 'pointerdown', event => { markCatalogInteraction(); beginCatalogPinch(event); });
+    listenCatalogUi(el.catalogScroll, 'pointermove', moveCatalogPinch, { passive: false });
+    listenCatalogUi(el.catalogScroll, 'pointerup', endCatalogPinch);
+    listenCatalogUi(el.catalogScroll, 'pointercancel', endCatalogPinch);
+    listenCatalogUi(el.catalogScroll, 'gesturestart', beginGestureZoom, { passive: false });
+    listenCatalogUi(el.catalogScroll, 'gesturechange', changeGestureZoom, { passive: false });
+    listenCatalogUi(el.catalogScroll, 'gestureend', endGestureZoom, { passive: false });
+    listenCatalogUi(el.catalogHeaderViewport, 'scroll', () => { catalogHorizontalSource = el.catalogHeaderViewport; requestCatalogLayout({ sync: true }); hideActionTooltip(); }, { passive: true });
     [el.catalogScroll, el.catalogHeaderViewport].forEach(scroller => {
-      scroller.addEventListener('wheel', containHorizontalWheel, { passive: false });
-      scroller.addEventListener('pointerdown', beginHorizontalDrag);
-      scroller.addEventListener('pointermove', moveHorizontalDrag, { passive: false });
-      scroller.addEventListener('pointerup', endHorizontalDrag);
-      scroller.addEventListener('pointercancel', endHorizontalDrag);
+      listenCatalogUi(scroller, 'wheel', containHorizontalWheel, { passive: false });
+      listenCatalogUi(scroller, 'pointerdown', beginHorizontalDrag);
+      listenCatalogUi(scroller, 'pointermove', moveHorizontalDrag, { passive: false });
+      listenCatalogUi(scroller, 'pointerup', endHorizontalDrag);
+      listenCatalogUi(scroller, 'pointercancel', endHorizontalDrag);
     });
-    window.addEventListener('scroll', () => { markCatalogInteraction(); paintCatalogWindow(); scheduleStickyHeader(); }, { passive: true });
-    // Otzaria can host the plugin inside nested panes and Shadow DOM. Scroll
-    // events do not reliably cross a shadow boundary, so listen directly on
-    // every composed ancestor of the catalogue as well as on document capture.
-    const handleCatalogueAncestorScroll = event => {
-      const target = event.target;
-      if (target instanceof Element) lastCatalogScrollTarget = target;
-      markCatalogInteraction(); paintCatalogWindow(); scheduleStickyHeader();
-    };
-    for (let parent = composedParentElement(el.catalogScroll); parent; parent = composedParentElement(parent)) {
-      parent.addEventListener('scroll', handleCatalogueAncestorScroll, { passive: true, capture: true });
-    }
-    document.addEventListener('scroll', event => {
-      const target = event.target;
-      if (target === document || target === document.documentElement || target === document.body) return;
-      if (target instanceof Element && (target === el.catalogScroll || target.contains?.(el.bookList) || el.bookList.contains(target))) {
-        lastCatalogScrollTarget = target;
-        markCatalogInteraction(); paintCatalogWindow(); scheduleStickyHeader();
-      }
-    }, { passive: true, capture: true });
-    window.addEventListener('resize', paintCatalogWindow, { passive: true });
-    const updateTopbarHeight = () => {
-      document.documentElement.style.setProperty('--topbar-height', `${document.querySelector('.topbar')?.getBoundingClientRect().height || 0}px`);
-      document.documentElement.style.setProperty('--filters-height', `${document.querySelector('.filters')?.getBoundingClientRect().height || 0}px`);
-      scheduleStickyHeader();
-    };
-    updateTopbarHeight();
-    if (window.ResizeObserver) {
-      const observer = new ResizeObserver(updateTopbarHeight);
-      observer.observe(document.querySelector('.topbar'));
-      observer.observe(document.querySelector('.filters'));
-      new ResizeObserver(() => { applyCatalogGridTemplate(renderedColumns); scheduleStickyHeader(); }).observe(el.catalogScroll);
-    }
-    else window.addEventListener('resize', updateTopbarHeight);
-    window.addEventListener('resize', () => { applyCatalogGridTemplate(renderedColumns); scheduleStickyHeader(); }, { passive: true });
+    bindCatalogLayout();
   }
 
   function showSearchPendingView() {
@@ -929,6 +1207,7 @@
     catalogTopSpacer = null; catalogBottomSpacer = null;
     catalogWindowStart = -1; catalogWindowEnd = -1;
     catalogRowNodes.clear();
+    clearVisibleColumnValues();
     pendingCatalogFocusIndex = null;
     renderedBooks = []; renderedCount = 0;
     prepareCatalogSelection(); updateCatalogSelectionHeader();
@@ -1119,16 +1398,8 @@
   function indexReleaseReceiptIsCurrent(key, receipt, books) {
     if (!receipt || receipt.indexKey !== key || receipt.bookCount !== books.length ||
         !indexRecordMatchesRelease(receipt, key, { log: false })) return false;
-    const mismatch = indexReleaseMismatches.get(key);
-    if (!mismatch) return true;
-    const time = value => value == null ? NaN : (Number.isFinite(Number(value)) ? Number(value) : Date.parse(value));
-    // A late loader can report the old snapshot after a newer writer committed.
-    // Only an explicitly newer receipt can dismiss that observed mismatch.
-    if (Number.isFinite(time(mismatch.savedAt)) && time(receipt.savedAt) > time(mismatch.savedAt)) {
-      indexReleaseMismatches.delete(key);
-      return true;
-    }
-    return false;
+    indexReleaseMismatches.delete(key);
+    return true;
   }
 
   async function readIndexReleaseAudit(books, requestedKeys = null) {
@@ -1231,7 +1502,7 @@
       owner = fieldSearchIndexCaches.get(task.field);
       let index = owner?.index;
       if (!index || index.bookCount !== books.length || !indexRecordMatchesRelease(index, task.keys[0], { log: false }) || indexNeedsTitleRepair(index, task.field)) {
-        owner = { books, bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, index: null, promise: null };
+        owner = { ...indexSnapshotMetadata(books), books, bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, index: null, promise: null };
         fieldSearchIndexCaches.set(task.field, owner);
         owner.promise = (async () => {
           const built = await buildFieldSearchIndex(task.field, books, searchRunGeneration, { pauseForOrdinarySearch: true, skipIdlePersist: true });
@@ -1618,7 +1889,7 @@
       const restored = await restorePersistedUnfilteredViewAsync(books, viewKey, null);
       if (!stillCurrent()) return false;
       if (restored) {
-        unfilteredViewCache = { source: books, key: viewKey, books: restored };
+        unfilteredViewCache = { source: books, key: viewKey, books: restored }; scheduleCatalogMemorySync();
         diagLog('short_query_base_ready', { source: 'persisted-view', rows: restored.length, elapsedMs: +(searchDiagNow() - restoreStartedAt).toFixed(3) });
         return true;
       }
@@ -1645,7 +1916,7 @@
         ? sorted.map(flatCatalogRow)
         : await groupCatalogEditionsAsync(sorted, null, stillCurrent);
       if (!displayRows || !stillCurrent()) return false;
-      unfilteredViewCache = { source: books, key: viewKey, books: displayRows };
+      unfilteredViewCache = { source: books, key: viewKey, books: displayRows }; scheduleCatalogMemorySync();
       persistUnfilteredView(books, viewKey, displayRows, sorted);
       diagLog('short_query_base_ready', { source: 'rebuilt-view', mode: state.refreshSettings.showEditions === false ? 'flat' : 'grouped', rows: displayRows.length, elapsedMs: +(searchDiagNow() - restoreStartedAt).toFixed(3) });
       return true;
@@ -1895,9 +2166,13 @@
     return fieldBinaryCodec({ mode: 'decode', binaryData, field: message.field, bookCount: message.bookCount }, pause);
   }
 
-  async function runFieldBinaryStorageTask(message, pause = null) {
+  async function runFieldBinaryStorageTask(message, pause = null, options = {}) {
+    if (!options.task) return runIndexStorageCodecTask(`field:${message.mode}:${message.field || message.record?.field || message.stored?.field}`,
+      task => runFieldBinaryStorageTask(message, pause, { ...options, task }), options);
+    const task = options.task;
+    const cooperate = async () => { if (pause) await task.wait(pause()); await catalogTaskCheckpoint(task); };
     if (typeof Worker === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob === 'function') {
-      let worker, objectUrl;
+      let worker, objectUrl, workerTimer;
       try {
         const source = `${fieldBinaryCodec.toString()}\n${fieldBinaryStorageTask.toString()}\nself.onmessage = async event => {
           try {
@@ -1908,26 +2183,28 @@
         };`;
         objectUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
         worker = new Worker(objectUrl);
-        const result = await new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error('field binary worker timeout')), 120000);
+        const result = await task.wait(new Promise((resolve, reject) => {
+          const timeout = workerTimer = setTimeout(() => reject(new Error('field binary worker timeout')), 120000);
           worker.onmessage = event => { clearTimeout(timeout); event.data?.ok ? resolve(event.data.result) : reject(new Error(event.data?.error || 'field binary worker failed')); };
           worker.onerror = error => { clearTimeout(timeout); reject(error instanceof Error ? error : new Error('field binary worker unavailable')); };
           // Clone the compact input once; never transfer/detach live search buffers.
           try { worker.postMessage(message); } catch (error) { clearTimeout(timeout); reject(error); }
-        });
+        }));
         if (message.mode === 'encode' && result.storageFormat === 'field-binary-v1' && typeof CompressionStream === 'function') {
           const compressedData = await new Response(new Blob([result.binaryData]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
           return { ...result, binaryData: undefined, compressedData, storageFormat: 'gzip-field-binary-v1', execution: 'worker-main-compression' };
         }
         return { ...result, execution: 'worker' };
       } catch (error) {
+        if (error?.name === 'AbortError') throw error;
         diagLog('field_index_worker_fallback', { field: message.field || message.record?.field, operation: message.mode, reason: String(error?.message || error) });
       } finally {
+        clearTimeout(workerTimer);
         try { worker?.terminate(); } catch (_) {}
         try { if (objectUrl) URL.revokeObjectURL(objectUrl); } catch (_) {}
       }
     }
-    return { ...await fieldBinaryStorageTask(message, pause || (() => delay(0))), execution: 'cooperative-fallback' };
+    return { ...await fieldBinaryStorageTask(message, cooperate), execution: 'cooperative-fallback' };
   }
 
   // Exact persisted payload bytes (IndexedDB page/object metadata is not exposed).
@@ -1939,14 +2216,14 @@
   }
 
   function fieldIndexStorageSnapshot(record) {
-    return { key: record.key, version: record.version, bookCount: record.bookCount, savedAt: record.savedAt, storageFormat: record.storageFormat, sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion, payloadBytes: fieldIndexStoredBytes(record) };
+    return { ...storedIndexSnapshotMetadata(record), key: record.key, version: record.version, bookCount: record.bookCount, savedAt: record.savedAt, storageFormat: record.storageFormat, sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion, payloadBytes: fieldIndexStoredBytes(record) };
   }
 
   function sameFieldIndexSnapshot(current, expected) {
-    return Boolean(current && expected && current.key === expected.key && current.version === expected.version && current.bookCount === expected.bookCount && current.savedAt === expected.savedAt && current.storageFormat === expected.storageFormat && current.sourceTitleLayout === expected.sourceTitleLayout && current.pluginReleaseVersion === expected.pluginReleaseVersion && fieldIndexStoredBytes(current) === (expected.payloadBytes ?? fieldIndexStoredBytes(expected)));
+    return Boolean(current && expected && sameCatalogSnapshot(current.snapshot, expected.snapshot) && current.indexSchemaVersion === expected.indexSchemaVersion && current.normalizationVersion === expected.normalizationVersion && current.key === expected.key && current.version === expected.version && current.bookCount === expected.bookCount && current.savedAt === expected.savedAt && current.storageFormat === expected.storageFormat && current.sourceTitleLayout === expected.sourceTitleLayout && current.pluginReleaseVersion === expected.pluginReleaseVersion && fieldIndexStoredBytes(current) === (expected.payloadBytes ?? fieldIndexStoredBytes(expected)));
   }
 
-  async function decodeFieldPostingsInWorker(stored, field) {
+  async function decodeFieldPostingsInWorker(stored, field, { task = null } = {}) {
     if (typeof Worker !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof Blob !== 'function') return null;
     const workerSource = `self.onmessage = function(event) {
       try {
@@ -1968,39 +2245,49 @@
         self.postMessage({ ok: true, postings: output }, transfer);
       } catch (error) { self.postMessage({ ok: false, error: String(error && error.message || error) }); }
     };`;
-    let worker, objectUrl;
+    let worker, objectUrl, workerTimer;
     try {
       objectUrl = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
       worker = new Worker(objectUrl);
       const postings = stored.data.postings.map(([gram, bytes]) => [gram, bytes instanceof Uint8Array ? bytes.slice() : Uint8Array.from(bytes || [])]);
       const transfer = Array.from(new Set(postings.map(item => item[1].buffer)));
-      const result = await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('field index worker timeout')), 60000);
+      const pending = new Promise((resolve, reject) => {
+        const timeout = workerTimer = setTimeout(() => reject(new Error('field index worker timeout')), 60000);
         worker.onmessage = event => { clearTimeout(timeout); event.data?.ok ? resolve(event.data.postings) : reject(new Error(event.data?.error || 'field index worker failed')); };
         worker.onerror = error => { clearTimeout(timeout); reject(error instanceof Error ? error : new Error('field index worker unavailable')); };
         worker.postMessage({ postings }, transfer);
       });
+      const result = await (task ? task.wait(pending) : pending);
       return new Map(result.map(([gram, buffer]) => [gram, new Uint32Array(buffer)]));
     } catch (error) {
+      if (error?.name === 'AbortError') throw error;
       diagLog('field_index_worker_fallback', { field, reason: String(error?.message || error) });
       return null;
     } finally {
+      clearTimeout(workerTimer);
       try { worker?.terminate(); } catch (_) {}
       try { if (objectUrl) URL.revokeObjectURL(objectUrl); } catch (_) {}
     }
   }
 
-  async function loadFieldSearchIndex(field, books) {
+  async function loadFieldSearchIndex(field, books, options = {}) {
+    if (!options.task) {
+      const key = catalogSnapshotTaskKey(`restore:field:${field}`, books);
+      const owner = fieldSearchIndexCaches.get(field); if (owner) owner.taskKey = key;
+      return runCatalogHeavyTask(key, task => loadFieldSearchIndex(field, books, { ...options, task }),
+        { ...options, isCurrent: () => books === combinedBooks() });
+    }
+    const task = options.task;
     const key = `searchFieldIndex:${field}`;
     let db;
     try {
-      db = await openCatalogCache();
-      const stored = await new Promise((resolve, reject) => {
+      db = await task.wait(openCatalogCache());
+      const stored = await task.wait(new Promise((resolve, reject) => {
         const request = db.transaction('catalogs', 'readonly').objectStore('catalogs').get(key);
         request.onsuccess = () => resolve(request.result || null);
         request.onerror = () => reject(request.error || new Error('field index read failed'));
-      });
-      if (!indexRecordMatchesRelease(stored, key)) return null;
+      }));
+      if (!indexRecordMatchesRelease(stored, key, { books })) return null;
       if (!stored || stored.version !== FIELD_INDEX_VERSION || stored.bookCount !== books.length) return null;
       if (indexNeedsTitleRepair(stored, field)) {
         diagLog('field_index_restore_skip', { field, reason: 'legacy-source-title-repair', catalogueBooks: books.length });
@@ -2011,14 +2298,14 @@
       let postings, decoded = null;
       if (binary) {
         if (stored.field !== field) return null;
-        decoded = await runFieldBinaryStorageTask({ mode: 'decode', stored, field, bookCount: books.length });
+        decoded = await runFieldBinaryStorageTask({ mode: 'decode', stored, field, bookCount: books.length }, null, { task });
         postings = new Map(decoded.postings);
       } else {
         // Keep v3 gzip-JSON and uncompressed delta-varint records readable.
-        const record = stored.storageFormat === 'gzip-json-v1' ? await decompressIndexRecord(stored) : stored;
-        if (!indexRecordMatchesRelease(record, key)) return null;
+        const record = stored.storageFormat === 'gzip-json-v1' ? await decompressIndexRecord(stored, '', { task }) : stored;
+        if (!indexRecordMatchesRelease(record, key, { books })) return null;
         if (record?.version !== FIELD_INDEX_VERSION || record.bookCount !== books.length || record.field !== field || record.data?.format !== 'delta-varint-v1' || !Array.isArray(record.data?.postings)) return null;
-        postings = await decodeFieldPostingsInWorker(record, field);
+        postings = await decodeFieldPostingsInWorker(record, field, { task });
         if (!postings) {
           postings = new Map();
           const entries = record.data.postings;
@@ -2028,12 +2315,12 @@
               const [gram, bytes] = entries[i];
               postings.set(gram, decodeFieldPostingList(bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes || [])));
             }
-            if (stop < entries.length) await delay(0);
+            if (stop < entries.length) await catalogTaskCheckpoint(task);
           }
         }
       }
       diagLog('field_index_restore_complete', { field, catalogueBooks: books.length, grams: postings.size, storedBytes: fieldIndexStoredBytes(stored), storageFormat: stored.storageFormat || 'delta-varint-v1', binaryBytes: decoded?.binaryBytes ?? null, sharedPostingLists: decoded?.sharedPostingLists ?? 0, decodeMs: +(searchDiagNow() - decodeStartedAt).toFixed(3), decoder: decoded?.execution || (typeof Worker === 'function' ? 'worker-or-cooperative-fallback' : 'cooperative-fallback') });
-      const restoredIndex = { field, bookCount: books.length, postings, partial: true, pluginReleaseVersion: stored.pluginReleaseVersion, sourceTitleLayout: stored.sourceTitleLayout, shortPostingsComplete: stored.shortPostingsComplete === true };
+      const restoredIndex = { ...storedIndexSnapshotMetadata(stored), field, bookCount: books.length, postings, partial: true, pluginReleaseVersion: stored.pluginReleaseVersion, sourceTitleLayout: stored.sourceTitleLayout, shortPostingsComplete: stored.shortPostingsComplete === true };
       // Migrate while idle, without rebuilding or changing any live posting.
       // The old snapshot is kept unless the new payload is actually smaller.
       if (!binary || (stored.storageFormat === 'field-binary-v1' && typeof CompressionStream === 'function')) {
@@ -2047,7 +2334,7 @@
         if (typeof requestIdleCallback === 'function') requestIdleCallback(migrate, { timeout: 15000 });
         else setTimeout(migrate, 8000);
       }
-      return restoredIndex;
+      return accountSearchIndexMemory(restoredIndex, { task });
     } catch (error) {
       diagLog('field_index_restore_failed', { field, message: String(error?.message || error) });
       return null;
@@ -2055,11 +2342,15 @@
   }
 
   async function persistFieldSearchIndexNow(index, options = {}) {
+    if (!options.task) return runCatalogHeavyTask(`persist:field:${index.field}:${index.snapshot?.catalogRevision}:${index.snapshot?.overlayRevision}`,
+      task => persistFieldSearchIndexNow(index, { ...options, task }), { ...options, optional: true,
+        isCurrent: () => fieldSearchIndexCaches.get(index.field)?.index === index && recordMatchesCatalogSnapshot(index) })
+      .catch(error => { if (error?.name === 'AbortError') return false; throw error; });
+    const task = options.task, releaseIndex = catalogMemoryBudget.pin(`index:field:${index.field}`);
     let db;
     const isCurrent = () => indexRecordMatchesRelease(index, `searchFieldIndex:${index.field}`, { log: false }) && fieldSearchIndexCaches.get(index.field)?.index === index && index.bookCount === combinedBooks().length && state.refreshSettings.indexesEnabled !== false && state.refreshSettings.indexes?.fieldSearch !== false && !indexNeedsTitleRepair(index, index.field) && (!options.previousRecord || !catalogRefreshInProgress);
     const cooperate = async () => {
-      await delay(0);
-      while (searchInProgress && isCurrent()) await delay(80);
+      await catalogTaskCheckpoint(task);
       if (!isCurrent()) { const error = new Error('field index snapshot changed'); error.name = 'AbortError'; throw error; }
     };
     try {
@@ -2073,10 +2364,10 @@
         if (work >= 65536 || encodedCount % 128 === 0) { await cooperate(); work = 0; }
       }
       if (!isCurrent()) return false;
-      const record = { key: `searchFieldIndex:${index.field}`, version: FIELD_INDEX_VERSION, field: index.field, savedAt: Date.now(), bookCount: index.bookCount, sourceTitleLayout: index.sourceTitleLayout, pluginReleaseVersion: index.pluginReleaseVersion, data: { format: 'delta-varint-v1', postings } };
-      const result = await runFieldBinaryStorageTask({ mode: 'encode', record }, cooperate);
+      const record = { ...storedIndexSnapshotMetadata(index), key: `searchFieldIndex:${index.field}`, version: FIELD_INDEX_VERSION, field: index.field, savedAt: Date.now(), bookCount: index.bookCount, sourceTitleLayout: index.sourceTitleLayout, pluginReleaseVersion: index.pluginReleaseVersion, data: { format: 'delta-varint-v1', postings } };
+      const result = await runFieldBinaryStorageTask({ mode: 'encode', record }, null, { task });
       if (!isCurrent()) return false;
-      const packedRecord = { key: record.key, version: record.version, field: record.field, savedAt: record.savedAt, bookCount: record.bookCount, sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion, storageFormat: result.storageFormat, shortPostingsComplete: index.shortPostingsComplete === true, binaryBytes: result.binaryBytes, uniquePostingLists: result.uniquePostingLists, sharedPostingLists: result.sharedPostingLists };
+      const packedRecord = { ...storedIndexSnapshotMetadata(record), key: record.key, version: record.version, field: record.field, savedAt: record.savedAt, bookCount: record.bookCount, sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion, storageFormat: result.storageFormat, shortPostingsComplete: index.shortPostingsComplete === true, binaryBytes: result.binaryBytes, uniquePostingLists: result.uniquePostingLists, sharedPostingLists: result.sharedPostingLists };
       if (result.compressedData) packedRecord.compressedData = result.compressedData;
       else packedRecord.binaryData = result.binaryData;
       const actualStoredBytes = fieldIndexStoredBytes(packedRecord);
@@ -2111,14 +2402,18 @@
     } catch (error) {
       diagLog(error?.name === 'AbortError' ? 'field_index_persist_skipped' : 'field_index_persist_failed', { field: index.field, message: String(error?.message || error) });
       return false;
-    } finally { try { db?.close(); } catch (_) {} }
+    } finally { try { db?.close(); } catch (_) {} releaseIndex(); syncCatalogMemoryBudget(); }
   }
 
   async function persistFieldSearchIndex(index, options = {}) {
-    // Serialize background work so the twelve fields never compress together.
-    const task = fieldIndexPersistQueue.then(() => persistFieldSearchIndexNow(index, options));
-    fieldIndexPersistQueue = task.catch(() => {});
-    return task;
+    // Pin queued output until its one writer finishes; otherwise warmup could
+    // evict a completed field before the persistence queue receives its turn.
+    if (index.persistencePromise) return index.persistencePromise;
+    const release = catalogMemoryBudget.pin(`index:field:${index.field}`);
+    const pending = fieldIndexPersistQueue.then(() => persistFieldSearchIndexNow(index, options));
+    fieldIndexPersistQueue = pending.catch(() => {});
+    index.persistencePromise = pending.finally(() => { index.persistencePromise = null; release(); syncCatalogMemoryBudget(); });
+    return index.persistencePromise;
   }
 
   function createFieldValueGramCache(field) {
@@ -2174,14 +2469,21 @@
   }
 
   async function buildFieldSearchIndex(field, books, generation, options = {}) {
+    if (!options.task) {
+      const key = catalogSnapshotTaskKey(`build:field:${field}`, books);
+      const owner = fieldSearchIndexCaches.get(field); if (owner) owner.taskKey = key;
+      return runCatalogHeavyTask(key, task => buildFieldSearchIndex(field, books, generation, { ...options, task }),
+        { ...options, isCurrent: () => books === combinedBooks() });
+    }
+    const task = options.task;
     const startedAt = searchDiagNow();
     const mutable = new Map();
     const gramCache = createFieldValueGramCache(field);
     const CHUNK = 1200;
     let processingMs = 0, yieldMs = 0, pauseMs = 0, packingMs = 0;
     let yieldCount = 0, pauseCount = 0;
-    let postings;
-    diagLog('field_index_build_start', { field, catalogueBooks: books.length, validation: 'plugin-release-and-bookCount', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
+    let postings, mutableBytes = 256;
+    diagLog('field_index_build_start', { field, catalogueBooks: books.length, validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
     try {
       for (let start = 0; start < books.length; start += CHUNK) {
         const processingStartedAt = searchDiagNow();
@@ -2194,34 +2496,35 @@
           const grams = gramCache ? gramCache.getGrams(value) : fieldIndexAllGrams(value, true);
           for (const gram of grams) {
             let positions = mutable.get(gram);
-            if (!positions) { positions = []; mutable.set(gram, positions); }
-            positions.push(position);
+            if (!positions) { positions = []; mutable.set(gram, positions); mutableBytes += 128 + gram.length * 2; }
+            positions.push(position); mutableBytes += 8;
           }
           if ((position - start) % 16 === 15 && searchDiagNow() >= deadline) {
             const yieldStartedAt = searchDiagNow();
-            await yieldCatalogThread();
+            await catalogTaskCheckpoint(task);
             const elapsed = searchDiagNow() - yieldStartedAt;
             sliceYieldMs += elapsed; yieldMs += elapsed; yieldCount += 1;
             deadline = searchDiagNow() + 8;
           }
         }
+        task.accountMemory?.(mutableBytes);
         processingMs += searchDiagNow() - processingStartedAt - sliceYieldMs;
         if (catalogRefreshInProgress && !options.allowDuringRefresh) return null;
         if (end < books.length) {
           if (options.pauseForOrdinarySearch) {
             while (searchInProgress && !isFieldIndexOnlyQuery(appliedSearchQuery) && !isMixedFieldTextIndexQuery(appliedSearchQuery)) {
               const pauseStartedAt = searchDiagNow();
-              await delay(180);
+              await task.wait(delay(180));
               pauseMs += searchDiagNow() - pauseStartedAt;
               pauseCount += 1;
             }
           }
           const yieldStartedAt = searchDiagNow();
-          await delay(options.pauseForOrdinarySearch ? 12 : 0);
+          await catalogTaskCheckpoint(task);
           yieldMs += searchDiagNow() - yieldStartedAt;
           yieldCount += 1;
         }
-        if (books.length !== combinedBooks().length) return null;
+        if (books !== combinedBooks()) return null;
       }
       const packingStartedAt = searchDiagNow();
       postings = new Map();
@@ -2230,7 +2533,7 @@
         postings.set(gram, Uint32Array.from(positions));
         mutable.delete(gram);
         if (++packed % 256 === 0) {
-          const yieldStartedAt = searchDiagNow(); await yieldCatalogThread();
+          const yieldStartedAt = searchDiagNow(); await catalogTaskCheckpoint(task);
           const elapsed = searchDiagNow() - yieldStartedAt;
           packingYieldMs += elapsed; yieldMs += elapsed; yieldCount += 1;
         }
@@ -2242,13 +2545,13 @@
       gramCache?.clear();
       mutable.clear();
     }
-    const index = { field, bookCount: books.length, postings, partial: true, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, sourceTitleLayout: SOURCE_TITLE_LAYOUT, shortPostingsComplete: true };
+    const index = { ...indexSnapshotMetadata(books), field, bookCount: books.length, postings, partial: true, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, sourceTitleLayout: SOURCE_TITLE_LAYOUT, shortPostingsComplete: true };
     diagLog('field_index_build_complete', { field, catalogueBooks: books.length, grams: postings.size,
       elapsedMs: +(searchDiagNow() - startedAt).toFixed(3), processingMs: +processingMs.toFixed(3),
       yieldMs: +yieldMs.toFixed(3), pauseMs: +pauseMs.toFixed(3), packingMs: +packingMs.toFixed(3),
       yieldCount, pauseCount, gramCache: gramCache?.summary() || { enabled: false } });
     const persistWhenIdle = () => {
-      if (options.skipIdlePersist) return;
+      if (options.skipIdlePersist || index.persistenceScheduled) return;
       if (fieldSearchIndexCaches.get(index.field)?.index !== index) return;
       if (index.bookCount !== combinedBooks().length) return;
       if (searchInProgress) { setTimeout(persistWhenIdle, 3500); return; }
@@ -2256,7 +2559,7 @@
     };
     if (typeof requestIdleCallback === 'function') requestIdleCallback(persistWhenIdle, { timeout: 12000 });
     else setTimeout(persistWhenIdle, 5000);
-    return index;
+    return accountSearchIndexMemory(index, { task });
   }
 
   async function ensureFieldShortQuery(field, books, index, rawValue, generation) {
@@ -2284,7 +2587,7 @@
         if (advancedFieldValue(books[position], field).includes(query)) positions.push(position);
       }
       if (end < books.length) await delay(0);
-      if (generation !== searchRunGeneration || books.length !== combinedBooks().length) return false;
+      if (generation !== searchRunGeneration || books !== combinedBooks()) return false;
     }
     const result = Uint32Array.from(positions);
     index.shortQueries.set(query, result);
@@ -2295,18 +2598,18 @@
   async function ensureFieldSearchIndex(field, books, generation) {
     if (!state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.fieldSearch === false) return null;
     let owner = fieldSearchIndexCaches.get(field);
-    if (owner?.invalidForBooks && owner.bookCount === books.length) { owner.invalidForBooks = books; owner.books = books; return null; }
-    if (owner?.promise && owner.bookCount === books.length && indexRecordMatchesRelease(owner, `searchFieldIndex:${field}`, { log: false })) {
+    if (owner?.promise && owner.bookCount === books.length && indexRecordMatchesRelease(owner, `searchFieldIndex:${field}`, { log: false, books })) {
+      if (searchInProgress && owner.taskKey) catalogHeavyScheduler.promote(owner.taskKey);
       await owner.promise;
       return owner.books === books ? owner.index : ensureFieldSearchIndex(field, books, generation);
     }
     const previous = owner;
-    if (owner?.index?.bookCount === books.length && indexRecordMatchesRelease(owner.index, `searchFieldIndex:${field}`, { log: false }) && !indexNeedsTitleRepair(owner.index, field) && owner.books === books) return owner.index;
-    owner = { books, bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, index: null, promise: null };
+    if (owner?.index?.bookCount === books.length && indexRecordMatchesRelease(owner.index, `searchFieldIndex:${field}`, { log: false, books }) && !indexNeedsTitleRepair(owner.index, field) && owner.books === books) { catalogMemoryBudget.touch(`index:field:${field}`); return owner.index; }
+    owner = { ...indexSnapshotMetadata(books), books, bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, index: null, promise: null };
     fieldSearchIndexCaches.set(field, owner);
     const work = async () => {
       if (fieldSearchIndexCaches.get(field) !== owner) return null;
-      if (previous?.index?.bookCount === books.length && indexRecordMatchesRelease(previous.index, `searchFieldIndex:${field}`, { log: false }) && !indexNeedsTitleRepair(previous.index, field)) {
+      if (previous?.index?.bookCount === books.length && indexRecordMatchesRelease(previous.index, `searchFieldIndex:${field}`, { log: false, books }) && !indexNeedsTitleRepair(previous.index, field)) {
         const remapping = await searchPositionRemapping(previous.books, books);
         if (!remapping) { owner.invalidForBooks = books; return null; }
         const postings = await remapSearchPostingMap(previous.index.postings, remapping, previous.books, null, true);
@@ -2321,6 +2624,8 @@
       owner.index = restored && !indexNeedsTitleRepair(restored, field) ? restored : await buildFieldSearchIndex(field, books, generation);
       if (!owner.index) return null;
       owner.bookCount = owner.index.bookCount;
+      if (!restored) { owner.index.persistenceScheduled = true; void persistFieldSearchIndex(owner.index); }
+      syncCatalogMemoryBudget();
       return owner.index;
     };
     // A compound query can request twelve fields; serialize real restore/build
@@ -2422,90 +2727,266 @@
     return positions === null ? null : searchCandidatesFromPostings(books, [positions]);
   }
 
+  const queryScratchPool = BookCatalogQuery.createScratchPool();
+  let numericQueryViewCache = null;
+
+  function* numericWordPositions(index, word, field, books, scratch) {
+    if (!field && Array.from(word).length <= 2) return index.shortAnyBooks.get(word) || EMPTY_SEARCH_POSITIONS;
+    const maps = field ? [index.fields.get(field)] : [...index.fields.values()];
+    const gramMaps = field ? [index.grams.get(field)] : [...index.grams.values()];
+    const shortMaps = field ? [index.shortGrams.get(field)] : [...index.shortGrams.values()];
+    const chars = Array.from(word), width = Math.min(3, chars.length), grams = [];
+    for (let i = 0; i <= chars.length - width; i++) grams.push(chars.slice(i, i + width).join(''));
+    const postingLists = []; let work = 0;
+    for (let m = 0; m < maps.length; m++) {
+      const map = maps[m], byGram = width === 3 ? gramMaps[m] : shortMaps[m];
+      if (!map || !byGram || !Array.isArray(index.tokenDictionary)) {
+        // Old in-memory token sets can only narrow through their numeric
+        // sidecar. Exact verification still handles field and phrase grammar.
+        const lists = shortSearchPostingLists({ clauses: [{ kind: 'text', value: word }] }, index);
+        return lists ? yield* BookCatalogQuery.intersect(lists, scratch) : null;
+      }
+      const tokenLists = grams.map(gram => byGram.get(gram) || EMPTY_SEARCH_POSITIONS);
+      const tokens = yield* BookCatalogQuery.intersect(tokenLists, scratch);
+      for (let i = 0; i < tokens.length; i++) {
+        const token = index.tokenDictionary[tokens[i]];
+        if (token?.includes(word)) {
+          const posting = map.get(token);
+          if (posting?.length) postingLists.push(posting);
+        }
+        if (++work % 512 === 0) yield;
+        // Bound temporary posting references as well as typed scratch. For a
+        // very broad substring the compact sidecar is a correct superset.
+        if (postingLists.length >= 8192) {
+          scratch.release(tokens);
+          const lists = shortSearchPostingLists({ clauses: [{ kind: 'text', value: word }] }, index);
+          return lists ? yield* BookCatalogQuery.intersect(lists, scratch) : null;
+        }
+      }
+      scratch.release(tokens);
+    }
+    return yield* BookCatalogQuery.union(postingLists, books.length, scratch);
+  }
+
+  function* numericSearchCandidatePositions(books, query, scratch, useIndexes = true, providedIndex = undefined) {
+    if (!useIndexes || !state.refreshSettings.indexesEnabled) return null;
+    const index = providedIndex !== undefined ? providedIndex : state.refreshSettings.indexes?.search !== false && searchIndexCache.books === books &&
+      recordMatchesCatalogSnapshot(searchIndexCache.index, books) ? searchIndexCache.index : null;
+    const plans = [];
+    for (const clause of query.clauses) {
+      if (clause.kind === 'not' || clause.kind === 'missing' ||
+          (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) continue;
+      const fieldOwner = clause.kind === 'field' && state.refreshSettings.indexes?.fieldSearch !== false ? fieldSearchIndexCaches.get(clause.field) : null;
+      if (fieldOwner?.books === books && recordMatchesCatalogSnapshot(fieldOwner.index, books)) {
+        const fieldIndex = fieldOwner.index, normalized = normalizeText(clause.value);
+        let lists;
+        if (Array.from(normalized).length < 3) {
+          const saved = fieldIndex.shortQueries?.get(normalized);
+          lists = saved ? [saved] : fieldIndex.shortPostingsComplete ? [fieldIndex.postings.get(normalized) || EMPTY_SEARCH_POSITIONS] : null;
+        } else lists = fieldIndexGrams(normalized).map(gram => fieldIndex.postings.get(gram) || EMPTY_SEARCH_POSITIONS);
+        if (lists?.length) { plans.push({ lists, estimate: lists.reduce((minimum, list) => Math.min(minimum, list.length), Infinity) }); continue; }
+      }
+      if (!index) continue;
+      if (index.partial) {
+        const lists = shortSearchPostingLists({ clauses: [clause] }, index);
+        if (lists?.length) plans.push({ lists, estimate: lists.reduce((minimum, list) => Math.min(minimum, list.length), Infinity) });
+      } else for (const word of normalizeText(clause.value).split(' ').filter(Boolean)) {
+        const direct = index.shortAnyBooks.get(Array.from(word).slice(0, Math.min(2, Array.from(word).length)).join(''));
+        plans.push({ word, field: clause.kind === 'field' ? clause.field : null, estimate: direct?.length ?? books.length });
+      }
+    }
+    plans.sort((a, b) => a.estimate - b.estimate);
+    let positions = null;
+    for (const plan of plans) {
+      const next = plan.lists ? yield* BookCatalogQuery.intersect(plan.lists, scratch)
+        : yield* numericWordPositions(index, plan.word, plan.field, books, scratch);
+      if (next === null) continue;
+      if (positions === null) positions = next;
+      else {
+        const joined = yield* BookCatalogQuery.intersect([positions, next], scratch);
+        if (joined !== positions) scratch.release(positions);
+        if (joined !== next) scratch.release(next);
+        positions = joined;
+      }
+      if (!positions.length) return positions;
+    }
+    return positions;
+  }
+
+  function* numericQueryViewLookup(books, viewKey, rows) {
+    const cached = numericQueryViewCache;
+    if (cached?.source === books && cached.viewKey === viewKey && cached.rows === rows) return cached;
+    const positionToRow = new Int32Array(books.length); positionToRow.fill(-1);
+    const offsets = new Uint32Array(rows.length + 1), members = new Uint32Array(books.length);
+    const loadedOrder = searchIndexCache.books === books ? searchIndexCache.index?.order : null;
+    const order = loadedOrder || new Map(); let work = 0;
+    if (!loadedOrder) for (let i = 0; i < books.length; i++) { order.set(books[i], i); if (++work % 768 === 0) yield; }
+    let offset = 0;
+    for (let rowId = 0; rowId < rows.length; rowId++) {
+      offsets[rowId] = offset;
+      const row = rows[rowId], group = row?._editionGroup?.length ? row._editionGroup : [row];
+      for (const book of group) {
+        const position = order.get(book);
+        if (!Number.isInteger(position) || offset >= members.length) throw new Error('Prepared row does not belong to the catalogue snapshot');
+        positionToRow[position] = rowId; members[offset++] = position;
+        if (++work % 768 === 0) yield;
+      }
+    }
+    offsets[rows.length] = offset;
+    const result = { source: books, viewKey, rows, positionToRow, offsets, members: members.subarray(0, offset),
+      estimateMemoryBytes: 256 + positionToRow.byteLength + offsets.byteLength + members.byteLength };
+    numericQueryViewCache = result; scheduleCatalogMemorySync();
+    return result;
+  }
+
+  function* collectNumericSearchRows(books, query, viewKey, scratch, useIndexes) {
+    const selectedTypes = getSelectedBookTypesSet(), hiddenRepositories = ensureHiddenRepositoriesSet();
+    const eligible = book => (!hiddenRepositories.size || repositoryIsVisible(book, hiddenRepositories)) && (!selectedTypes.size || selectedTypes.has(book.type));
+    const strictGroups = query.clauses.some(clause => clause.kind === 'field' && ['repository', 'type'].includes(clause.field));
+    const candidates = yield* numericSearchCandidatePositions(books, query, scratch, useIndexes);
+    const directShortProof = useIndexes && candidates !== null && query.clauses.length === 1 && query.clauses[0].kind === 'text' &&
+      !query.clauses[0].value.includes(' ') && Array.from(query.clauses[0].value).length <= 2 &&
+      state.refreshSettings.indexes?.search !== false && searchIndexCache.books === books &&
+      recordMatchesCatalogSnapshot(searchIndexCache.index, books) && searchIndexCache.index.shortAnyBooks.has(query.clauses[0].value);
+    const count = candidates?.length ?? books.length, found = scratch.take(count);
+    let matched = 0, deadline = searchDiagNow() + 8;
+    for (let i = 0; i < count; i++) {
+      const position = candidates ? candidates[i] : i, book = books[position];
+      if (eligible(book) && (directShortProof || matchesAdvancedQuery(book, query))) found[matched++] = position;
+      if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
+    }
+    const matches = found.subarray(0, matched);
+    if (candidates !== matches) scratch.release(candidates);
+    const baseRows = unfilteredViewCache.source === books && unfilteredViewCache.key === viewKey ? unfilteredViewCache.books : null;
+    if (baseRows) {
+      const lookup = yield* numericQueryViewLookup(books, viewKey, baseRows), mapped = scratch.take(matched);
+      let mappedCount = 0;
+      for (let i = 0; i < matched; i++) { const rowId = lookup.positionToRow[matches[i]]; if (rowId >= 0) mapped[mappedCount++] = rowId; if ((i + 1) % 768 === 0) yield; }
+      const rowIds = yield* BookCatalogQuery.unique(mapped.subarray(0, mappedCount), baseRows.length, scratch);
+      scratch.release(mapped);
+      const membership = strictGroups ? yield* BookCatalogQuery.membership(matches, books.length, scratch) : null;
+      const rows = []; let work = 0;
+      for (const rowId of rowIds) {
+        const row = baseRows[rowId];
+        if (!strictGroups) rows.push(row);
+        else {
+          const selected = [], labels = new Set();
+          for (let p = lookup.offsets[rowId]; p < lookup.offsets[rowId + 1]; p++) {
+            const position = lookup.members[p];
+            if (membership.has(position)) { const book = books[position]; selected.push(book); const label = repositoryKey(book); if (label) labels.add(label); }
+            if (++work % 768 === 0) yield;
+          }
+          if (selected.length === lookup.offsets[rowId + 1] - lookup.offsets[rowId]) rows.push(row);
+          else if (selected.length) rows.push({ ...row, ...selected[0], _editionGroup: selected, _repositoryLabels: [...labels] });
+        }
+        if (++work % 768 === 0 || searchDiagNow() >= deadline) { yield; deadline = searchDiagNow() + 8; }
+      }
+      return { rows, grouped: true, candidateCount: count, matchCount: matched, membership: membership?.kind || 'row-ids' };
+    }
+    const physical = [];
+    if (!strictGroups && state.refreshSettings.showEditions !== false && matched) {
+      const groups = new Set();
+      for (let i = 0; i < matched; i++) { const key = editionGroupKey(books[matches[i]]); if (key) groups.add(key); if ((i + 1) % 768 === 0) yield; }
+      const membership = yield* BookCatalogQuery.membership(matches, books.length, scratch);
+      for (let i = 0; i < books.length; i++) {
+        const book = books[i];
+        if (eligible(book) && (membership.has(i) || groups.has(editionGroupKey(book)))) physical.push(book);
+        if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
+      }
+    } else for (let i = 0; i < matched; i++) { physical.push(books[matches[i]]); if ((i + 1) % 768 === 0) yield; }
+    return { rows: physical, grouped: false, candidateCount: count, matchCount: matched };
+  }
+
+  function* collectStreamingSearchRows(books, query, viewKey) {
+    // A catalogue larger than the configured scratch cap remains searchable.
+    // This fallback retains only the result and edition keys, with no match
+    // bitmap/object-Set allocation proportional to the entire catalogue.
+    const selectedTypes = getSelectedBookTypesSet(), hidden = ensureHiddenRepositoriesSet();
+    const eligible = book => (!hidden.size || repositoryIsVisible(book, hidden)) && (!selectedTypes.size || selectedTypes.has(book.type));
+    const strict = query.clauses.some(clause => clause.kind === 'field' && ['repository', 'type'].includes(clause.field));
+    const base = unfilteredViewCache.source === books && unfilteredViewCache.key === viewKey ? unfilteredViewCache.books : null;
+    const rows = [], groups = new Set(); let work = 0, deadline = searchDiagNow() + 8;
+    for (const row of base || books) {
+      const members = base && row?._editionGroup?.length ? row._editionGroup : [row];
+      const selected = [];
+      for (const book of members) {
+        if (eligible(book) && matchesAdvancedQuery(book, query)) selected.push(book);
+        if (++work % 768 === 0 || searchDiagNow() >= deadline) { yield; deadline = searchDiagNow() + 8; }
+      }
+      if (!selected.length) continue;
+      if (base) rows.push(!strict || selected.length === members.length ? row : { ...row, ...selected[0], _editionGroup: selected, _repositoryLabels: uniqueRepositoryLabels(selected) });
+      else { rows.push(row); const key = editionGroupKey(row); if (key) groups.add(key); }
+    }
+    if (!base && !strict && state.refreshSettings.showEditions !== false && groups.size) {
+      rows.length = 0;
+      for (const book of books) {
+        if (eligible(book) && (groups.has(editionGroupKey(book)) || matchesAdvancedQuery(book, query))) rows.push(book);
+        if (++work % 768 === 0 || searchDiagNow() >= deadline) { yield; deadline = searchDiagNow() + 8; }
+      }
+    }
+    return { rows, grouped: Boolean(base), candidateCount: books.length, matchCount: rows.length, membership: 'streaming-budget-fallback' };
+  }
+
+  function* prioritizeNumericSearchRows(rows, query) {
+    if (query.clauses.length !== 1 || query.clauses[0].kind !== 'text') return rows;
+    const prefix = normalizeText(query.clauses[0].value), leading = [], remaining = [];
+    for (let i = 0; i < rows.length; i++) {
+      (normalizedSearchValue(bookDisplayTitle(rows[i])).startsWith(prefix) ? leading : remaining).push(rows[i]);
+      if ((i + 1) % 768 === 0) yield;
+    }
+    return leading.concat(remaining);
+  }
+
+  function filteredNumericBooks(books, query, viewKey) {
+    const scratch = queryScratchPool.session(); let collected;
+    try { collected = BookCatalogQuery.runSync(collectNumericSearchRows(books, query, viewKey, scratch, true)); }
+    catch (error) { if (!(error instanceof BookCatalogQuery.ScratchLimitError)) throw error; scratch.close(); collected = BookCatalogQuery.runSync(collectStreamingSearchRows(books, query, viewKey)); }
+    finally { scratch.close(); scheduleCatalogMemorySync(); }
+    let rows = collected.grouped ? collected.rows : sortBookList(collected.rows, state.sortKey, state.sortDirection);
+    rows = BookCatalogQuery.runSync(prioritizeNumericSearchRows(rows, query));
+    return collected.grouped ? rows : groupCatalogEditions(rows);
+  }
+
   function exactSearchRows(books, query, viewKey = unfilteredViewKey()) {
     const cached = exactSearchResultCache;
     return cached && cached.source === books && cached.query === query && cached.viewKey === viewKey ? cached.rows : null;
   }
 
-  async function prepareExactSearchResults(books, queryText, generation) {
-    const viewKey = unfilteredViewKey();
-    const cached = exactSearchRows(books, queryText, viewKey);
+  async function prepareExactSearchResults(books, queryText, generation, { useIndexes = false, task = null } = {}) {
+    if (!task) {
+      const cached = exactSearchRows(books, queryText); if (cached) { catalogMemoryBudget.touch('query:exact'); return cached; }
+      return runCatalogHeavyTask(`query:${generation}`, owned => prepareExactSearchResults(books, queryText, generation, { useIndexes, task: owned }),
+        { optional: false, priority: 10, memoryPins: ['index:search', 'view:base', 'view:numeric', 'query:scratch', ...[...fieldSearchIndexCaches.keys()].map(field => `index:field:${field}`)], isCurrent: () => generation === searchRunGeneration && books === combinedBooks() && queryText === appliedSearchQuery })
+        .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
+    }
+    const viewKey = unfilteredViewKey(), cached = exactSearchRows(books, queryText, viewKey);
     if (cached) return cached;
     const stillCurrent = () => generation === searchRunGeneration && queryText === appliedSearchQuery &&
       books === combinedBooks() && viewKey === unfilteredViewKey();
-    const query = parseAdvancedQuery(queryText), selectedTypes = getSelectedBookTypesSet();
-    const strictGroups = query.clauses.some(clause => clause.kind === 'field' && ['repository', 'type'].includes(clause.field));
-    const hiddenRepositories = ensureHiddenRepositoriesSet();
-    const eligible = book => (!hiddenRepositories.size || repositoryIsVisible(book, hiddenRepositories)) &&
-      (!selectedTypes.size || selectedTypes.has(book.type));
-    const matches = [], matchSet = new Set();
-    let deadline = searchDiagNow() + 8;
-    for (let i = 0; i < books.length; i += 1) {
-      const book = books[i];
-      if (eligible(book) && matchesAdvancedQuery(book, query)) { matches.push(book); matchSet.add(book); }
-      if ((i + 1) % CATALOG_PREPARE_CHUNK === 0 || searchDiagNow() >= deadline) {
-        await yieldCatalogThread();
-        if (!stillCurrent()) return null;
-        deadline = searchDiagNow() + 8;
-      }
-    }
+    const query = parseAdvancedQuery(queryText), scratch = queryScratchPool.session();
+    const options = { pause: () => catalogTaskCheckpoint(task), isCurrent: stillCurrent };
+    let collected;
+    try { collected = await BookCatalogQuery.run(collectNumericSearchRows(books, query, viewKey, scratch, useIndexes), options); }
+    catch (error) {
+      if (error?.name === 'AbortError') return null;
+      if (!(error instanceof BookCatalogQuery.ScratchLimitError)) throw error;
+      scratch.close();
+      try { collected = await BookCatalogQuery.run(collectStreamingSearchRows(books, query, viewKey), options); }
+      catch (fallbackError) { if (fallbackError?.name === 'AbortError') return null; throw fallbackError; }
+    } finally { scratch.close(); scheduleCatalogMemorySync(); }
     if (!stillCurrent()) return null;
-    const baseRows = unfilteredViewCache.source === books && unfilteredViewCache.key === viewKey ? unfilteredViewCache.books : null;
-    let rows;
-    if (baseRows) {
-      rows = [];
-      for (let i = 0; i < baseRows.length; i += 1) {
-        const row = baseRows[i], members = row?._editionGroup?.length ? row._editionGroup : [row];
-        if (members.some(book => matchSet.has(book))) {
-          const matching = strictGroups ? members.filter(book => matchSet.has(book)) : members;
-          if (matching.length === members.length) rows.push(row);
-          else {
-            const representative = matching.find(book => book === row) || matching[0];
-            rows.push({ ...row, ...representative, _editionGroup: matching, _repositoryLabels: uniqueRepositoryLabels(matching) });
-          }
-        }
-        if ((i + 1) % CATALOG_PREPARE_CHUNK === 0 || searchDiagNow() >= deadline) {
-          await yieldCatalogThread(); if (!stillCurrent()) return null; deadline = searchDiagNow() + 8;
-        }
-      }
-    } else {
-      let physical = matches;
-      if (!strictGroups && state.refreshSettings.showEditions !== false && matches.length) {
-        const groups = new Set();
-        for (let i = 0; i < matches.length; i += 1) {
-          const key = editionGroupKey(matches[i]); if (key) groups.add(key);
-          if ((i + 1) % CATALOG_PREPARE_CHUNK === 0 || searchDiagNow() >= deadline) {
-            await yieldCatalogThread(); if (!stillCurrent()) return null; deadline = searchDiagNow() + 8;
-          }
-        }
-        if (groups.size) {
-          physical = [];
-          for (let i = 0; i < books.length; i += 1) {
-            const book = books[i];
-            if (eligible(book) && (matchSet.has(book) || groups.has(editionGroupKey(book)))) physical.push(book);
-            if ((i + 1) % CATALOG_PREPARE_CHUNK === 0 || searchDiagNow() >= deadline) {
-              await yieldCatalogThread(); if (!stillCurrent()) return null; deadline = searchDiagNow() + 8;
-            }
-          }
-        }
-      }
-      const sorted = await sortCatalogAsync(physical, state.sortKey, state.sortDirection, null, stillCurrent);
-      if (!sorted || !stillCurrent()) return null;
-      rows = sorted;
-    }
-    if (query.clauses.length === 1 && query.clauses[0].kind === 'text') {
-      const prefix = normalizeText(query.clauses[0].value), leading = [], remaining = [];
-      for (let i = 0; i < rows.length; i += 1) {
-        const row = rows[i];
-        (normalizeText(bookDisplayTitle(row)).startsWith(prefix) ? leading : remaining).push(row);
-        if ((i + 1) % CATALOG_PREPARE_CHUNK === 0) { await yieldCatalogThread(); if (!stillCurrent()) return null; }
-      }
-      rows = leading.concat(remaining);
-    }
-    if (!baseRows) rows = await groupCatalogEditionsAsync(rows, null, stillCurrent);
-    if (!rows) return null;
-    if (!stillCurrent()) return null;
+    let rows = collected.rows;
+    if (!collected.grouped) rows = await sortCatalogAsync(rows, state.sortKey, state.sortDirection, null, stillCurrent, task);
+    if (!rows || !stillCurrent()) return null;
+    try { rows = await BookCatalogQuery.run(prioritizeNumericSearchRows(rows, query), options); }
+    catch (error) { if (error?.name === 'AbortError') return null; throw error; }
+    if (!collected.grouped) rows = await groupCatalogEditionsAsync(rows, null, stillCurrent, task);
+    if (!rows || !stillCurrent()) return null;
     exactSearchResultCache = { source: books, query: queryText, viewKey, rows };
+    syncCatalogMemoryBudget();
+    diagLog('search_numeric_complete', { catalogueBooks: books.length, candidateBooks: collected.candidateCount,
+      matchedBooks: collected.matchCount, resultRows: rows.length, indexed: useIndexes,
+      membership: collected.membership || 'numeric-positions', scratch: queryScratchPool.stats() });
     return rows;
   }
 
@@ -2550,6 +3031,16 @@
     }
   }
 
+  async function completeIndexedSearch(books, generation) {
+    const startedAt = searchDiagNow();
+    const rows = await prepareExactSearchResults(books, appliedSearchQuery, generation, { useIndexes: true });
+    if (!rows || generation !== searchRunGeneration || books !== combinedBooks()) return false;
+    searchDiagnostics.filterMs = searchDiagNow() - startedAt;
+    searchInProgress = false;
+    setCatalogLoadingStatus(false); hideNotice(); resetAndRender();
+    return true;
+  }
+
   async function ensureIndexedSearchForSearch(generation) {
     if (generation !== searchRunGeneration) return;
     // An unfinished prefix such as "מאגר:" has no active filter. It must use
@@ -2570,6 +3061,8 @@
       resetAndRender();
       return;
     }
+    const cachedBooks = combinedBooks();
+    if (exactSearchRows(cachedBooks, appliedSearchQuery)) { await completeIndexedSearch(cachedBooks, generation); return; }
     if (!state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.search === false) return runExactSearch(generation);
     // Catalogue refreshes can replace the books array while an index is being
     // restored/built. In that case the previous promise legitimately returns null;
@@ -2609,11 +3102,8 @@
         searchDiagnostics.indexMs = searchDiagNow() - fieldStartedAt;
         if (activeSearchLog) { activeSearchLog.indexWaitMs = searchDiagnostics.indexMs; activeSearchLog.indexReady = true; activeSearchLog.indexBookCount = books.length; }
         diagLog('field_index_wait_complete', { fields: fieldQuery.fields, searchId: activeSearchLog?.id, elapsedMs: +searchDiagnostics.indexMs.toFixed(3), catalogueBooks: books.length });
-        searchInProgress = false;
-        setCatalogLoadingStatus(false);
-        hideNotice();
-        resetAndRender();
-        return;
+        if (await completeIndexedSearch(books, generation)) return;
+        continue;
       }
       const mixedQuery = state.refreshSettings.indexes?.fieldSearch !== false && isMixedFieldTextIndexQuery(appliedSearchQuery);
       if (mixedQuery) {
@@ -2642,11 +3132,8 @@
           elapsedMs: +searchDiagnostics.indexMs.toFixed(3),
           catalogueBooks: books.length, fullTextIndexRequired: false
         });
-        searchInProgress = false;
-        setCatalogLoadingStatus(false);
-        hideNotice();
-        resetAndRender();
-        return;
+        if (await completeIndexedSearch(books, generation)) return;
+        continue;
       }
       let ensuredIndex = null;
       try {
@@ -2691,11 +3178,7 @@
         if (!baseReady) { await delay(50); continue; }
       }
       if (searchIndexCache.books === currentBooks && searchIndexCache.index) {
-        searchInProgress = false;
-        setCatalogLoadingStatus(false);
-        hideNotice();
-        resetAndRender();
-        return;
+        if (await completeIndexedSearch(currentBooks, generation)) return;
       }
       // Snapshot changed while restoring/building. Retry automatically against
       // the latest catalogue snapshot; the previous build is allowed to finish
@@ -2708,37 +3191,9 @@
     if (generation === searchRunGeneration && appliedSearchQuery) return runExactSearch(generation);
   }
 
-  function syncCatalogHeader() {
-    // Both elements inherit the same RTL direction, so copying scrollLeft also
-    // handles the browser's RTL scroll-coordinate convention correctly.
-    el.catalogHeaderViewport.scrollLeft = el.catalogScroll.scrollLeft;
-  }
-  function scheduleStickyHeader() {
-    if (stickyFrame) return;
-    stickyFrame = requestAnimationFrame(() => { stickyFrame = 0; updateStickyHeader(); });
-  }
-  function updateStickyHeader() {
-    if (!el.catalogHeaderAnchor || !el.catalogHeaderViewport) return;
-    const anchor = el.catalogHeaderAnchor.getBoundingClientRect();
-    const topbarHeight = document.querySelector('.topbar')?.getBoundingClientRect().height || 0;
-    const filtersHeight = document.querySelector('.filters')?.getBoundingClientRect().height || 0;
-    const stickyTop = topbarHeight + filtersHeight;
-    document.documentElement.style.setProperty('--filters-height', `${filtersHeight}px`);
-    const headerHeight = el.catalogHeaderViewport.getBoundingClientRect().height;
-    if (headerHeight) document.documentElement.style.setProperty('--catalog-header-height', `${headerHeight}px`);
-    const catalogBottom = el.catalogScroll?.getBoundingClientRect().bottom ?? Number.POSITIVE_INFINITY;
-    const shouldPin = anchor.top <= stickyTop && catalogBottom > stickyTop + Math.max(headerHeight, 1);
-    el.catalogHeaderViewport.classList.toggle('pinned', shouldPin);
-    if (shouldPin) {
-      el.catalogHeaderViewport.style.top = `${stickyTop}px`;
-      el.catalogHeaderViewport.style.left = `${anchor.left}px`;
-      el.catalogHeaderViewport.style.width = `${anchor.width}px`;
-    } else {
-      el.catalogHeaderViewport.style.removeProperty('top');
-      el.catalogHeaderViewport.style.removeProperty('left');
-      el.catalogHeaderViewport.style.removeProperty('width');
-    }
-  }
+  function syncCatalogHeader() { requestCatalogLayout({ sync: true }); }
+  function scheduleStickyHeader() { requestCatalogLayout({ sticky: true }); }
+  function updateStickyHeader() { scheduleStickyHeader(); }
 
   function containHorizontalWheel(event) {
     const scroller = event.currentTarget;
@@ -2780,173 +3235,238 @@
       request.onerror = () => reject(request.error || new Error('cache open failed'));
     });
   }
-  async function loadCachedHostBooks() {
-    const cacheStartedAt = searchDiagNow();
-    let db, cacheKey = 'completeCatalog', fallbackRead = false, completeRecordState = 'not-read';
-    let openMs = null, readMs = null, loaded = false, status = 'pending', errorMessage = null;
-    let readStartedAt = null;
-    let selectedSummary = null;
-    try {
-      completeCatalogSourceBooks = null;
-      db = await openCatalogCache();
-      openMs = searchDiagNow() - cacheStartedAt;
-      readStartedAt = searchDiagNow();
-      const record = await new Promise((resolve, reject) => {
-        const tx = db.transaction('catalogs', 'readonly');
-        const store = tx.objectStore('catalogs');
-        let selectedRecord = null;
-        const summaryRequest = store.get('catalogSummary');
-        summaryRequest.onsuccess = () => { selectedSummary = summaryRequest.result || null; };
-        const completeRequest = store.get('completeCatalog');
-        completeRequest.onsuccess = () => {
-          const completeRecord = completeRequest.result || null;
-          const validComplete = completeRecord?.version === 1 && Array.isArray(completeRecord.books);
-          completeRecordState = validComplete ? 'valid' : completeRecord ? 'invalid' : 'missing';
-          if (validComplete) {
-            selectedRecord = completeRecord;
-            return;
-          }
-          // Enqueue the fallback while this transaction is still active. A valid
-          // complete snapshot (including an empty one) needs no second catalogue
-          // read or structured clone of the large host-only fallback record.
-          try {
-            cacheKey = 'hostBooks';
-            fallbackRead = true;
-            const fallbackRequest = store.get('hostBooks');
-            fallbackRequest.onsuccess = () => { selectedRecord = fallbackRequest.result || null; };
-            fallbackRequest.onerror = () => reject(fallbackRequest.error || tx.error || new Error('fallback cache read failed'));
-          } catch (error) { reject(error); }
-        };
-        completeRequest.onerror = () => {
-          completeRecordState = 'read-error';
-          reject(completeRequest.error || tx.error || new Error('complete cache read failed'));
-        };
-        tx.oncomplete = () => resolve(selectedRecord);
-        tx.onerror = () => reject(tx.error || new Error('cache read failed'));
-        tx.onabort = () => reject(tx.error || new Error('cache read aborted'));
-      });
-      readMs = searchDiagNow() - readStartedAt;
-      // The dedicated complete snapshot is never overwritten by an Otzaria-only
-      // refresh. It is the instant-start display source on every subsequent open.
-      hostBooksCacheIsComplete = cacheKey === 'completeCatalog' && completeRecordState === 'valid';
-      if (record?.version === 1 && Array.isArray(record.books)) {
-        catalogSummaryReady = hostBooksCacheIsComplete && selectedSummary?.version === 1 && selectedSummary.savedAt === record.savedAt;
-        hostBooksCacheStamp = record.savedAt || null;
-        // Keep the persisted display-view cache valid when a fresh Otzaria scan
-        // returns the same catalogue. External providers are part of this snapshot;
-        // needlessly changing the stamp forces a full sort/group of their large lists.
-        hostBooksCacheSignature = clean(record.signature) || null;
-        // Cache entries are already normalized by persistHostBooksCache. Avoid a
-        // second full-catalogue normalization pass on the UI thread at startup.
-        state.hostBooks = record.books;
-        cachedHostBooksNeedingViewCleanup = record.books;
-        completeCatalogSourceBooks = hostBooksCacheIsComplete ? record.books : null;
-        lastCatalogWrites[cacheKey] = { books: record.books, revision: 0 };
-        loaded = true;
-        status = 'loaded';
-        // Do not render a partial preview from raw cached records. Some cached
-        // records are not ready for createBookRow until the normal catalogue
-        // preparation path runs; a preview here can leave placeholder rows on
-        // screen. The regular render below remains the single source of truth.
-      } else status = record ? 'invalid-record' : 'missing';
-    } catch (error) {
-      status = 'error';
-      errorMessage = String(error?.message || error);
-      console.warn('[book-catalog] catalogue cache read failed', error);
-    } finally {
-      if (readMs === null && readStartedAt !== null) readMs = searchDiagNow() - readStartedAt;
-      try { db?.close(); } catch (_) { /* no-op */ }
-      try {
-        const elapsedMs = searchDiagNow() - cacheStartedAt;
-        // These wall-clock stages include IndexedDB delivery, structured cloning
-        // and event-loop waits; they are not separate CPU/deserialization timings.
-        diagLog('catalogue_cache_read_complete', { status, cacheKey, fallbackRead, completeRecordState,
-          loaded, hostBookCount: state.hostBooks?.length || 0, completeSnapshot: hostBooksCacheIsComplete,
-          openMs: openMs === null ? null : +openMs.toFixed(3), readMs: readMs === null ? null : +readMs.toFixed(3),
-          elapsedMs: +elapsedMs.toFixed(3), message: errorMessage });
-        console.info('[book-catalog perf] IndexedDB cache read + deserialize', elapsedMs.toFixed(1), 'ms', {
-          books: state.hostBooks?.length || 0, completeSnapshot: hostBooksCacheIsComplete, cacheKey, fallbackRead, status
-        });
-      } catch (_) { /* diagnostics must not prevent catalogue startup */ }
-    }
-  }
-
+  let catalogStorageBackend = null;
+  let catalogProviderStore = null;
+  let catalogSourceCoordinator = null;
+  let catalogStoreBooks = null;
+  let catalogSnapshotChannel = null;
+  let sharedCatalogReadPromise = null;
   const hostBooksDirtyRevisions = new WeakMap();
   const lastCatalogWrites = { hostBooks: null, completeCatalog: null };
   const catalogCacheWriter = BookCatalogRuntime.createLatestWriter(writeCatalogCacheSnapshot);
 
-  function markHostBooksDirty(books = state.hostBooks) {
+  function catalogProviderKey(book) {
+    return book?.source === 'external' ? clean(book?.external?.provider).toLowerCase() || 'external' : 'otzaria';
+  }
+
+  function catalogStorageServices() {
+    if (!catalogStorageBackend) catalogStorageBackend = BookCatalogRuntime.store.createIdbBackend(openCatalogCache);
+    if (!catalogSourceCoordinator) catalogSourceCoordinator = BookCatalogRuntime.store.createCoordinator({
+      backend: catalogStorageBackend, locks: typeof navigator !== 'undefined' ? navigator.locks : null,
+      onPending: () => Promise.all([metadataRequestGate.idle(), databaseRequestGate.idle(), responsaRequestGate.idle()])
+    });
+    if (!catalogProviderStore) catalogProviderStore = BookCatalogRuntime.store.createProviderStore({
+      backend: catalogStorageBackend, sourceKey: catalogProviderKey, identity: hostIdentityKey,
+      equals: BookCatalogRuntime.sameStoredValue, checkpoint: () => yieldCatalogThread(),
+      onCommitted: manifest => { if (manifest.key !== 'completeCatalog') return; try { catalogSnapshotChannel?.postMessage({ revision: manifest.snapshot?.revision, savedAt: manifest.savedAt }); } catch (_) {} }
+    });
+    return { backend: catalogStorageBackend, store: catalogProviderStore, coordinator: catalogSourceCoordinator };
+  }
+
+  function setCatalogStorageBackendForTests(backend) {
+    catalogSourceCoordinator?.dispose(); catalogStorageBackend = backend;
+    catalogProviderStore = catalogSourceCoordinator = catalogStoreBooks = null;
+  }
+
+  async function prepareCatalogProviderSources(books = state.hostBooks) {
+    const { store } = catalogStorageServices();
+    if (catalogStoreBooks === books) return store;
+    const groups = new Map();
+    for (let i = 0; i < books.length; i++) {
+      const book = books[i], key = catalogProviderKey(book);
+      if (!groups.has(key)) groups.set(key, []); groups.get(key).push(book);
+      if ((i + 1) % 2048 === 0) await yieldCatalogThread();
+    }
+    for (const [key, rows] of groups) await store.compareAndReplace(key, rows,
+      { complete: store.sources.get(key)?.complete ?? hostBooksCacheIsComplete });
+    catalogStoreBooks = books;
+    return store;
+  }
+
+  function adoptProviderBooks(store, { snapshot = null, committed = false } = {}) {
+    const books = store.books();
+    if (books === state.hostBooks || (books.length === state.hostBooks.length && books.every((book, i) => book === state.hostBooks[i]))) {
+      catalogStoreBooks = state.hostBooks; return false;
+    }
+    state.hostBooks = books; catalogStoreBooks = books;
+    if (committed && snapshot) adoptHostCatalogSnapshot(books, snapshot);
+    else commitHostCatalogSnapshot(books);
+    invalidateCatalogDerivedData();
+    return true;
+  }
+
+  async function loadCachedHostBooks() {
+    const startedAt = searchDiagNow();
+    let status = 'missing';
+    try {
+      const { store } = catalogStorageServices(), record = await store.read();
+      if (record && Array.isArray(record.books)) {
+        hostBooksCacheIsComplete = record.complete === true;
+        hostBooksCacheStamp = record.savedAt || null;
+        hostBooksCacheSignature = clean(record.signature) || null;
+        store.ingest(record.books, { descriptors: record.descriptors, complete: record.complete });
+        const books = store.books();
+        state.hostBooks = books; catalogStoreBooks = books;
+        if (!record.legacy) adoptHostCatalogSnapshot(books, record.snapshot);
+        else commitHostCatalogSnapshot(books);
+        cachedHostBooksNeedingViewCleanup = books;
+        completeCatalogSourceBooks = record.complete ? books : null;
+        catalogSummaryReady = !record.legacy && record.complete && record.summary?.savedAt === record.savedAt;
+        if (!record.legacy) lastCatalogWrites[record.complete ? 'completeCatalog' : 'hostBooks'] = { books, revision: 0 };
+        const sourceCompleteness = record.summary?.sourceCompleteness;
+        if (sourceCompleteness && 'otzar' in sourceCompleteness) otzarCatalogueComplete = sourceCompleteness.otzar === true;
+        status = 'loaded';
+      }
+    } catch (error) {
+      status = 'error'; console.warn('[book-catalog] catalogue cache read failed', error);
+    } finally {
+      diagLog('catalogue_cache_read_complete', { status, loaded: status === 'loaded', hostBookCount: state.hostBooks.length,
+        completeSnapshot: hostBooksCacheIsComplete, elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
+    }
+  }
+
+  function markHostBooksDirty(books = state.hostBooks, book = null) {
     if (!Array.isArray(books)) return;
     hostBooksDirtyRevisions.set(books, (hostBooksDirtyRevisions.get(books) || 0) + 1);
     unfilteredSignatureCache.delete(books);
+    if (catalogProviderStore && catalogStoreBooks === books) catalogProviderStore.dirty(book);
+  }
+
+  async function reconcileProviderSnapshots() {
+    const { backend, store } = catalogStorageServices();
+    const registry = await backend.transact(['catalogSourceRegistry'], values => ({ value: values.get('catalogSourceRegistry') }));
+    let changed = false;
+    for (const key of registry?.sources || []) {
+      const local = store.sources.get(key);
+      const pointerKey = BookCatalogRuntime.store.sourcePointerKey(key);
+      const latest = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey) }));
+      if (!latest || latest.revision === local?.baseRevision) continue;
+      if (local?.dirty) throw BookCatalogRuntime.store.staleError('A newer source is available; reload before refreshing again');
+      const saved = await store.read({ source: key });
+      if (saved) { store.replace(key, saved.books, { complete: saved.descriptor.complete, descriptor: saved.descriptor }); changed = true; }
+    }
+    if (changed) adoptProviderBooks(store);
+    return changed;
   }
 
   async function writeCatalogCacheSnapshot({ books, complete }) {
-    const recordKey = complete ? 'completeCatalog' : 'hostBooks';
-    const startedAt = searchDiagNow();
+    const recordKey = complete ? 'completeCatalog' : 'hostBooks', startedAt = searchDiagNow();
     let revision = hostBooksDirtyRevisions.get(books) || 0;
     const previous = lastCatalogWrites[recordKey];
-    if (previous?.books === books && previous.revision === revision && (!complete || catalogSummaryReady)) {
-      diagLog('catalogue_cache_write_skipped', { recordKey, reason: 'same-persisted-payload', bookCount: books.length });
-      return true;
-    }
-    // A display signature controls only the prepared view. Full-payload dirty
-    // tracking above also sees timestamps and metadata that the UI does not show.
-    let signature, unchangedView, savedAt;
-    const providerNames = new Set();
-    if (complete) for (let i = 0; i < books.length; i++) {
-      const book = books[i];
-      if (book?.source === 'external') { const provider = clean(book?.external?.provider).toLowerCase(); if (provider) providerNames.add(provider); }
-      if ((i + 1) % 2000 === 0) await delay(0);
-    }
-    const providers = [...providerNames];
-    let db;
+    if (previous?.books === books && previous.revision === revision && hostCatalogSnapshotCommitted(books) && (!complete || catalogSummaryReady)) return true;
     try {
-      db = await openCatalogCache();
-      revision = hostBooksDirtyRevisions.get(books) || 0;
-      signature = await unfilteredViewSignature(books, '__host_catalogue__');
-      while (revision !== (hostBooksDirtyRevisions.get(books) || 0)) {
+      const store = await prepareCatalogProviderSources(books), { coordinator } = catalogStorageServices();
+      return await coordinator.run('commit', async fence => {
+        if (state.hostBooks !== books) return false;
+        await reconcileProviderSnapshots();
+        // A concurrent provider commit can extend the union. Its fresh snapshot
+        // is committed together with this provider, never silently discarded.
+        books = state.hostBooks;
+        adoptProviderBooks(store); books = state.hostBooks;
         revision = hostBooksDirtyRevisions.get(books) || 0;
-        unfilteredSignatureCache.delete(books);
-        signature = await unfilteredViewSignature(books, '__host_catalogue__');
-      }
-      unchangedView = hostBooksCacheSignature === signature && hostBooksCacheStamp;
-      savedAt = unchangedView ? hostBooksCacheStamp : new Date().toISOString();
-      // No yield between validation above and IDB's synchronous structured clone.
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction('catalogs', 'readwrite');
-        const store = tx.objectStore('catalogs');
-        tx.oncomplete = resolve;
-        tx.onerror = () => reject(tx.error || new Error('catalogue cache write failed'));
-        tx.onabort = () => reject(tx.error || new Error('catalogue cache write aborted'));
-        // A complete payload is stored once. The small host pointer and summary
-        // switch atomically with it; an aborted transaction keeps the last good
-        // complete snapshot. Partial refreshes never overwrite completeCatalog.
-        store.put({ key: recordKey, version: 1, savedAt, signature, books });
-        if (complete) {
-          store.put({ key: 'hostBooks', version: 2, ref: 'completeCatalog', savedAt });
-          store.put({ key: 'catalogSummary', version: 1, complete: true, bookCount: books.length, providers, savedAt });
-        }
-      });
-      lastCatalogWrites[recordKey] = { books, revision };
-      if (state.hostBooks === books && revision === (hostBooksDirtyRevisions.get(books) || 0)) {
-        // Never publish a stamp for a failed write or an obsolete snapshot.
-        hostBooksCacheSignature = signature;
-        hostBooksCacheStamp = savedAt;
+        const snapshot = hostCatalogSnapshotMetadata(books);
+        const signature = await unfilteredViewSignature(books, '__host_catalogue__');
+        const savedAt = hostBooksCacheSignature === signature && hostBooksCacheStamp || new Date().toISOString();
+        const isCurrent = () => state.hostBooks === books && revision === (hostBooksDirtyRevisions.get(books) || 0);
+        const result = await runCatalogHeavyTask('storage:commit', task => store.save({ complete, snapshot, signature, savedAt, fence, isCurrent, task }),
+          { priority: 20, optional: false, isCurrent });
+        if (!isCurrent()) return false;
+        markHostCatalogSnapshotCommitted(books, snapshot);
+        lastCatalogWrites[recordKey] = { books, revision };
+        hostBooksCacheStamp = savedAt; hostBooksCacheSignature = signature;
         if (complete) { hostBooksCacheIsComplete = true; completeCatalogSourceBooks = books; catalogSummaryReady = true; }
-      }
-      diagLog('catalogue_cache_write_complete', { recordKey, bookCount: books.length, payloadWrites: 1, stampReused: Boolean(unchangedView), elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
-      return true;
+        diagLog('catalogue_cache_write_complete', { recordKey, bookCount: books.length, written: result.written,
+          storage: store.stats(), elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
+        if (result.written) scheduleCatalogGarbageCollection(store, coordinator);
+        return true;
+      }, { deduplicate: false });
     } catch (error) {
       diagLog('catalogue_cache_write_failed', { recordKey, bookCount: books.length, message: String(error?.message || error) });
       console.warn('[book-catalog] catalogue cache write failed', error);
       return false;
-    } finally { try { db?.close(); } catch (_) {} }
+    }
+  }
+
+  let catalogGarbageCollectionPromise = null;
+  function scheduleCatalogGarbageCollection(store, coordinator) {
+    if (catalogGarbageCollectionPromise) return;
+    // Admit optional maintenance first, then release the CPU before acquiring
+    // the cross-view lease. Holding CPU while waiting for a writer which itself
+    // needs CPU would deadlock. Once fenced, its short commit phase completes.
+    catalogGarbageCollectionPromise = runCatalogHeavyTask('storage:gc-admission', task => task.checkpoint(),
+      { priority: 100, optional: true, isCurrent: () => store === catalogProviderStore })
+      .then(() => coordinator.run('commit', () => {
+        if (pluginSuspended || store !== catalogProviderStore) return 0;
+        return runCatalogHeavyTask('storage:garbage', task => store.collectGarbage({ task }),
+          { priority: 40, optional: false, isCurrent: () => store === catalogProviderStore });
+      }, { deduplicate: false, waitMs: 0 }))
+      .catch(() => {}).finally(() => { catalogGarbageCollectionPromise = null; });
+  }
+
+  async function withCatalogSourceRefresh(key, loader, options = {}) {
+    const source = key === 'printing' ? 'otzaria' : key;
+    const store = await prepareCatalogProviderSources(), { backend, coordinator } = catalogStorageServices();
+    const pointerKey = BookCatalogRuntime.store.sourcePointerKey(source);
+    const before = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey)?.revision || null }));
+    return coordinator.run('source:' + source, async fence => {
+      const latest = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey)?.revision || null }));
+      if (latest && (latest !== before || latest !== store.sources.get(source)?.baseRevision)) {
+        const saved = await store.read({ source });
+        if (saved?.descriptor.complete) {
+          store.replace(source, saved.books, { complete: true, descriptor: saved.descriptor });
+          adoptProviderBooks(store); await persistHostBooksCache(state.hostBooks);
+          return { shared: true };
+        }
+      }
+      await fence.assert();
+      let result;
+      try { result = await loader(fence); } finally {
+        if ([metadataRequestGate, databaseRequestGate, responsaRequestGate].some(gate => gate.stats().timedOutActive > 0))
+          throw Object.assign(new Error('הבקשה הקודמת עדיין פעילה במארח'), { requestPending: true, code: 'catalog_request_pending' });
+      }
+      if (result === false || result?.cancelled) return result;
+      await fence.assert();
+      const savedSource = store.sources.get(source);
+      if (savedSource && !savedSource.complete) store.replace(source, savedSource.books, { complete: true });
+      if (!await persistHostBooksCache(state.hostBooks)) throw new Error('שמירת המאגר לא הושלמה; העותק הקודם נשמר');
+      return result;
+    }, options);
+  }
+
+  function registerCatalogSnapshotUpdates() {
+    if (catalogSnapshotChannel || typeof BroadcastChannel !== 'function') return;
+    catalogSnapshotChannel = new BroadcastChannel('book-catalog-snapshots-v1');
+    catalogSnapshotChannel.onmessage = () => { if (!pluginSuspended) void reloadSharedCatalogSnapshot(); };
+  }
+
+  function reloadSharedCatalogSnapshot() {
+    if (sharedCatalogReadPromise) return sharedCatalogReadPromise;
+    if (state.loading || catalogQueueRunning || catalogRefreshInProgress || catalogExportRunning || catalogSourceCoordinator?.stats().running ||
+        catalogProviderStore?.stats().dirtySources || (hostBooksCacheIsComplete && completeCatalogSourceBooks !== state.hostBooks)) return Promise.resolve(false);
+    sharedCatalogReadPromise = (async () => {
+      const { backend } = catalogStorageServices();
+      const summary = await backend.transact(['catalogSummary'], values => ({ value: values.get('catalogSummary') }));
+      if (summary?.resetRevision) {
+        catalogHeavyScheduler.cancelWhere(key => String(key).includes('index'));
+        catalogProviderStore = null; catalogStoreBooks = null; state.hostBooks = [];
+        hostBooksCacheIsComplete = false; catalogSummaryReady = false; completeCatalogSourceBooks = null;
+        lastCatalogWrites.hostBooks = lastCatalogWrites.completeCatalog = null;
+        invalidateCatalogDerivedData();
+        if (appRunMode !== 'background') { rebuildTypeFilter(); resetAndRender(); }
+        return true;
+      }
+      if (!summary?.snapshot || summary.snapshot.revision === hostCatalogSnapshotMetadata().revision) return false;
+      await loadCachedHostBooks(); invalidateCatalogDerivedData();
+      if (appRunMode !== 'background') { rebuildTypeFilter(); resetAndRender(); }
+      return true;
+    })().catch(error => { console.debug('[book-catalog] shared snapshot unavailable', error); return false; })
+      .finally(() => { sharedCatalogReadPromise = null; });
+    return sharedCatalogReadPromise;
   }
 
   function isCompleteCatalogCacheCurrent(books) {
     const saved = lastCatalogWrites.completeCatalog;
-    return hostBooksCacheIsComplete && completeCatalogSourceBooks === books && saved?.books === books && saved.revision === (hostBooksDirtyRevisions.get(books) || 0);
+    return hostBooksCacheIsComplete && hostCatalogSnapshotCommitted(books) && completeCatalogSourceBooks === books && saved?.books === books && saved.revision === (hostBooksDirtyRevisions.get(books) || 0);
   }
 
   function persistHostBooksCache(books) {
@@ -2964,32 +3484,20 @@
     detailsEnrichmentGeneration += 1;
     if (!options.silent) showNotice('טוען את רשימת הספרים מאוצריא ברקע…');
     try {
-      const previousBooks = state.hostBooks;
-      const cachedExternal = previousBooks.filter(book => book.source === 'external');
-      // Never publish individual Otzaria branches. A partial catalogue has no
-      // value here and causes a duplicate render. Fetch every branch concurrently,
-      // then commit the complete catalogue once.
-      const books = await fetchLibraryBooks();
-      const incoming = deduplicateBooks([...mergeCachedHostMetadata(books, previousBooks), ...cachedExternal]);
-      const nextHostBooks = await BookCatalogRuntime.reuseUnchangedBooks(previousBooks, incoming, () => delay(0), hostIdentityKey);
-      if (nextHostBooks === previousBooks) {
+      await withCatalogSourceRefresh('otzaria', async () => {
+        const store = await prepareCatalogProviderSources();
+        const previousBooks = store.sources.get('otzaria')?.books || [];
+        if (options.refresh === true) options.refreshResult = unwrap(await sdkCall('library.refreshUserBooks')) || {};
+        const books = await fetchLibraryBooks();
+        const incoming = deduplicateBooks(mergeCachedHostMetadata(books, previousBooks));
+        const changed = await store.compareAndReplace('otzaria', incoming, { complete: true });
+        if (changed) adoptProviderBooks(store);
         state.loading = false;
+        const showHostNow = !deferCommit || !['otzar', 'responsa', 'hebrewbooks'].some(key => state.refreshSettings.sources[key]);
+        if (showHostNow && appRunMode !== 'background' && changed) { setCatalogLoadingStatus(false); rebuildTypeFilter(); render(); }
         return true;
-      }
-      state.hostBooks = nextHostBooks;
-      state.loading = false;
-      invalidateCatalogDerivedData();
-
-      // Commit the host catalogue immediately. External providers must not delay
-      // this first useful view; their additions are committed together later.
-      if (!deferCommit && appRunMode !== 'background') {
-        rebuildTypeFilter();
-        render();
-        void scheduleCategoryPathEnrichment();
-      }
-      // Persist the refreshed snapshot in either mode. In background this is the
-      // hand-off that makes the new catalogue available to the visible tab.
-      void persistHostBooksCache(state.hostBooks);
+      });
+      if (!deferCommit && appRunMode !== 'background') void scheduleCategoryPathEnrichment();
       return true;
     } catch (error) {
       console.error('[book-catalog] loading failed', error);
@@ -3050,8 +3558,9 @@
       const before = fields.map(field => clean(book[field]));
       applyBookDetails(book, details, false, true);
       book._detailsFetchedAt = new Date().toISOString();
-      markHostBooksDirty(hostSnapshot);
+      markHostBooksDirty(hostSnapshot, book);
       if (fields.some((field, i) => clean(book[field]) !== before[i])) {
+        commitHostCatalogSnapshot(hostSnapshot, { orderChanged: false });
         changed = true;
         dirtyMetadata = true;
         editionGroupKeyCache.delete(book);
@@ -3230,6 +3739,7 @@
     const previous = state.hostBooks;
     const previousKeys = new Set(previous.map(hostIdentityKey));
     const previousCatalogueCount = combinedBooks().length;
+    const previousCatalogueSnapshot = indexSnapshotMetadata(combinedBooks()).snapshot;
     catalogRefreshInProgress = true;
     await flushCatalogRestoreState();
     el.refreshLibraries.disabled = true;
@@ -3240,9 +3750,10 @@
     try {
       const selected = state.refreshSettings.sources;
       if (selected.otzaria) {
-        const refreshResult = unwrap(await sdkCall('library.refreshUserBooks')) || {};
+        const refreshOptions = { refresh: true };
         el.refreshLibraries.textContent = '↻ טוען אוצריא…';
-        const loaded = await loadHostBooks();
+        const loaded = await loadHostBooks(refreshOptions);
+        const refreshResult = refreshOptions.refreshResult || {};
         if (!loaded) { state.hostBooks = previous; throw new Error('טעינת ספריית אוצריא נכשלה'); }
         invalidateCatalogDerivedData();
         rebuildTypeFilter(); render();
@@ -3254,10 +3765,10 @@
       if (selected.otzar || selected.responsa || selected.hebrewbooks || selected.printing) { await startCatalogBackgroundQueue(); const failed = [...catalogSourceStatus.values()].filter(item => item.state === 'error'); if (failed.length) showNotice(`הרענון הסתיים עם שגיאה: ${failed.map(item => `${item.label}: ${item.error}`).join(' · ')}`, true); }
       const refreshedCatalogueCount = combinedBooks().length;
       diagLog('manual_refresh_catalogue_counts', { previousHostBooks: previous.length, refreshedHostBooks: state.hostBooks.length, previousBookCount: previousCatalogueCount, refreshedBookCount: refreshedCatalogueCount });
-      const catalogueCountChanged = refreshedCatalogueCount !== previousCatalogueCount;
-      diagLog('manual_refresh_index_validation', { previousBookCount: previousCatalogueCount, refreshedBookCount: refreshedCatalogueCount, validation: 'plugin-release-and-bookCount', pluginReleaseVersion: PLUGIN_RELEASE_VERSION, rebuildRequired: catalogueCountChanged });
+      const catalogueCountChanged = !sameCatalogSnapshot(previousCatalogueSnapshot, indexSnapshotMetadata(combinedBooks()).snapshot);
+      diagLog('manual_refresh_index_validation', { previousBookCount: previousCatalogueCount, refreshedBookCount: refreshedCatalogueCount, validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION, rebuildRequired: catalogueCountChanged });
       if (state.refreshSettings.indexesEnabled && catalogueCountChanged) {
-        // A changed bookCount invalidates derived author/topic snapshots. Search
+        // Changed content or ordering invalidates author/topic snapshots. Search
         // and all configured field indexes are rebuilt once by the coordinated background
         // warm-up after this refresh releases its lock.
         for (const key of ['topics', 'authors']) {
@@ -3302,6 +3813,8 @@
   }
 
   function providerAlreadyDisplayed(provider) {
+    const source = catalogProviderStore?.sources.get(provider);
+    if (source?.descriptor) return source.complete === true;
     const hasRows = state.hostBooks.some(book => book?.source === 'external' && clean(book?.external?.provider).toLowerCase() === provider);
     if (provider === 'otzar') return hasRows && otzarCatalogueComplete === true;
     return hasRows;
@@ -3370,7 +3883,7 @@
       updateBackgroundStatusNotice();
       diagLog('catalogue_queue_source_start', { generation, source: key, hostBooks: sourceBefore.length });
       try {
-        const outcome = await loader();
+        const outcome = await withCatalogSourceRefresh(key, loader);
         if (!isCurrent() || outcome?.cancelled) { sourceStatus = 'cancelled'; return { ok: false, cancelled: true }; }
         if (outcome === false) {
           const error = new Error(`${label}: השלב לא הושלם`);
@@ -3571,24 +4084,13 @@
 
   async function mergeExternalProviderBooks(provider, books, options = {}) {
     const { renderNow = true, persist = true } = options;
-    const existingNonExternal = state.hostBooks.filter(book => book.source !== 'external');
-    const otherExternal = state.hostBooks.filter(book => book.source === 'external' && clean(book.external?.provider).toLowerCase() !== provider);
-    const incoming = Array.isArray(books) ? books : [];
-    const sameProvider = incoming.length
-      ? incoming
-      : state.hostBooks.filter(book => clean(book.external?.provider).toLowerCase() === provider);
-    const incomingSnapshot = deduplicateBooks([...existingNonExternal, ...otherExternal, ...sameProvider]);
-    const previousSnapshot = state.hostBooks;
-    const nextSnapshot = await BookCatalogRuntime.reuseUnchangedBooks(previousSnapshot, incomingSnapshot, () => delay(0), hostIdentityKey);
-    if (nextSnapshot === previousSnapshot) return false;
-    if (state.hostBooks !== previousSnapshot) return false;
-    state.hostBooks = nextSnapshot;
-    invalidateCatalogDerivedData();
-    if (renderNow) {
-      rebuildTypeFilter();
-      render();
-    }
-    if (persist) void persistHostBooksCache(state.hostBooks);
+    if (!Array.isArray(books)) return false;
+    const store = await prepareCatalogProviderSources();
+    const changed = await store.compareAndReplace(provider, deduplicateBooks(books), { complete: true });
+    if (changed) adoptProviderBooks(store);
+    if (changed && renderNow) { rebuildTypeFilter(); render(); }
+    if (persist) await persistHostBooksCache(state.hostBooks);
+    return changed;
   }
 
   function responsaRequest(baseUrl, method, path, body, timeoutMs = 0) {
@@ -3829,6 +4331,7 @@
       const key = `${normalizeText(book.title)}\u0000${normalizeAuthorKey(book.author)}`;
       if (key !== '\u0000') byIdentity.set(key, book);
     }
+    let changed = false;
     for (const book of state.hostBooks) {
       if (book.source === 'external') continue;
       const key = `${normalizeText(book.title)}\u0000${normalizeAuthorKey(book.author)}`;
@@ -3846,12 +4349,16 @@
       if (responsaMain) add(responsaMain);
       existing.forEach(add);
       (responsa._responsaTopics || []).forEach(add);
+      const nextTopics = combined.join(', ');
+      if (book.topics === nextTopics && book._responsaKey === responsa._responsaKey && book._responsaCategory === responsaMain &&
+          BookCatalogRuntime.sameStoredValue(book._responsaTopics, responsa._responsaTopics)) continue;
+      changed = true; markHostBooksDirty(state.hostBooks, book);
       book.topics = combined.join(', ');
       book._responsaKey = responsa._responsaKey;
       book._responsaCategory = responsaMain;
       book._responsaTopics = responsa._responsaTopics;
     }
-    markHostBooksDirty();
+    if (changed) commitHostCatalogSnapshot(state.hostBooks, { orderChanged: false });
   }
 
   async function safeStorageGet(key) {
@@ -4004,139 +4511,38 @@
     throw lastError || new Error(`${label}: query failed`);
   }
 
+  async function loadPagedExternalCatalogue(provider, label, table, idColumn, fields, columns, normalize) {
+    const generation = catalogQueueGeneration;
+    const previous = catalogProviderStore?.sources.get(provider)?.books || [];
+    return BookCatalogRuntime.pages.load({ provider, previous, normalize, identity: hostIdentityKey,
+      equals: BookCatalogRuntime.sameStoredValue, isTooLarge: isDatabaseQueryTooLarge,
+      isCurrent: () => generation === catalogQueueGeneration, checkpoint: () => yieldCatalogThread(),
+      onProgress: count => showNotice(`טוען את קטלוג ${label}… ${count.toLocaleString('he-IL')} ספרים`),
+      onPage: measurement => diagLog('catalogue_page', measurement),
+      queryPage: (cursor, limit) => queryCataloguePage(`${label} ${cursor}`, () => ({
+        sourceId: 'external_catalog', from: { table, alias: 'b' },
+        select: fields.filter(([column]) => columns.has(column)).map(([column, alias]) => ({ expr: `b.${column}`, as: alias })),
+        where: { op: '>', left: `b.${idColumn}`, value: cursor }, orderBy: [{ expr: `b.${idColumn}`, direction: 'asc' }], limit, rowFormat: 'object'
+      })),
+      queryMaximum: async () => unwrap(await sdkCall('database.query', {
+        sourceId: 'external_catalog', from: { table, alias: 'p' }, select: [{ expr: `p.${idColumn}`, as: 'id' }],
+        orderBy: [{ expr: `p.${idColumn}`, direction: 'desc' }], limit: 1, rowFormat: 'object'
+      }))
+    });
+  }
+
   async function loadHebrewBooksCatalogue(columns) {
-    const books = [];
-    let lastId = -1;
-    let pageSize = 250;
-    for (let batch = 0; ; batch += 1) {
-      if (batch % 10 === 0) showNotice(`טוען את קטלוג HebrewBooks… ${books.length.toLocaleString('he-IL')} ספרים`);
-      let payload;
-      try {
-        payload = await queryCataloguePage(`HebrewBooks ${lastId}`, () => ({
-          sourceId: 'external_catalog',
-          from: { table: 'hebrew_books', alias: 'b' },
-          select: [
-            ['id_book', 'id'], ['title', 'title'], ['author', 'author'],
-            ['printing_place', 'printing_place'], ['printing_year', 'printing_year'],
-            ['pub_date', 'pub_date'], ['tags', 'tags']
-          ].filter(([column]) => columns.has(column)).map(([column, alias]) => ({ expr: `b.${column}`, as: alias })),
-          where: { op: '>', left: 'b.id_book', value: lastId },
-          orderBy: [{ expr: 'b.id_book', direction: 'asc' }],
-          limit: pageSize,
-          rowFormat: 'object'
-        }));
-      } catch (error) {
-        if (pageSize > 25 && isDatabaseQueryTooLarge(error)) {
-          pageSize = Math.max(25, Math.floor(pageSize / 2));
-          batch -= 1;
-          continue;
-        }
-        throw error;
-      }
-      const rows = Array.isArray(payload?.rows) ? payload.rows : [];
-      rows.forEach(row => books.push(hebrewBooksRowToBook(row)));
-      await delay(0); // Yield between pages so long imports never monopolize the WebView.
-      if (!rows.length) break;
-      const nextId = numericId(rows[rows.length - 1]?.id);
-      if (nextId === null || nextId <= lastId) break;
-      lastId = nextId;
-      if (rows.length < pageSize) {
-        try {
-          const probe = unwrap(await sdkCall('database.query', {
-            sourceId: 'external_catalog',
-            from: { table: 'hebrew_books', alias: 'p' },
-            select: [{ expr: 'p.id_book', as: 'id' }],
-            orderBy: [{ expr: 'p.id_book', direction: 'desc' }],
-            limit: 1,
-            rowFormat: 'object'
-          }));
-          const maxId = numericId(probe?.rows?.[0]?.id);
-          if (maxId === null || maxId <= lastId) break;
-        } catch (_) { break; }
-      }
-    }
-    return books;
+    return loadPagedExternalCatalogue('hebrewbooks', 'HebrewBooks', 'hebrew_books', 'id_book', [
+      ['id_book', 'id'], ['title', 'title'], ['author', 'author'], ['printing_place', 'printing_place'],
+      ['printing_year', 'printing_year'], ['pub_date', 'pub_date'], ['tags', 'tags']
+    ], columns, hebrewBooksRowToBook);
   }
 
   async function loadOtzarCatalogue(columns) {
-    const books = [];
-    let lastId = -1;
-    let pageSize = 250;
-    let confirmedMaxId = null;
-    for (let batch = 0; ; batch += 1) {
-      if (batch % 10 === 0) showNotice(`טוען את קטלוג אוצר החכמה… ${books.length.toLocaleString('he-IL')} ספרים`);
-      let payload;
-      try {
-        payload = await queryCataloguePage(`אוצר החכמה ${lastId}`, () => ({
-          sourceId: 'external_catalog',
-          from: { table: 'otzar_hahochma', alias: 'o' },
-          select: [
-            ['book_id', 'id'], ['title', 'title'], ['volume', 'volume'], ['authors', 'authors'],
-            ['places', 'places'], ['from_year', 'from_year'], ['to_year', 'to_year'],
-            ['subjects', 'subjects']
-          ].filter(([column]) => columns.has(column)).map(([column, alias]) => ({ expr: `o.${column}`, as: alias })),
-          where: { op: '>', left: 'o.book_id', value: lastId },
-          orderBy: [{ expr: 'o.book_id', direction: 'asc' }],
-          limit: pageSize,
-          rowFormat: 'object'
-        }));
-      } catch (error) {
-        if (pageSize > 25 && isDatabaseQueryTooLarge(error)) {
-          pageSize = Math.max(25, Math.floor(pageSize / 2));
-          batch -= 1;
-          continue;
-        }
-        throw error;
-      }
-      const rows = Array.isArray(payload?.rows) ? payload.rows : [];
-      if (!rows.length) {
-        // An empty page is a valid end only if no earlier page proved that
-        // higher IDs still exist. Otherwise the catalogue was truncated.
-        if (confirmedMaxId !== null && confirmedMaxId > lastId) {
-          const error = new Error(`הטעינה נעצרה לפני מזהה ${confirmedMaxId}; התקבל עמוד ריק אחרי ${lastId}`);
-          error.code = 'otzar_incomplete_paging';
-          throw error;
-        }
-        break;
-      }
-      rows.forEach(row => books.push(otzarRowToBook(row)));
-      await delay(0); // Yield between pages so long imports never monopolize the WebView.
-      const nextId = numericId(rows[rows.length - 1]?.id);
-      if (nextId === null || nextId <= lastId) {
-        const error = new Error(`מזהי הספרים אינם מתקדמים באופן תקין אחרי ${lastId}; הטעינה לא הושלמה`);
-        error.code = 'otzar_invalid_page_cursor';
-        throw error;
-      }
-      lastId = nextId;
-      if (rows.length < pageSize) {
-        // A short page is not sufficient proof of completion. Confirm the
-        // table's maximum ID; a failed probe must fail the provider, not mark it done.
-        let probe;
-        try {
-          probe = unwrap(await sdkCall('database.query', {
-            sourceId: 'external_catalog',
-            from: { table: 'otzar_hahochma', alias: 'p' },
-            select: [{ expr: 'p.book_id', as: 'id' }],
-            orderBy: [{ expr: 'p.book_id', direction: 'desc' }],
-            limit: 1,
-            rowFormat: 'object'
-          }));
-        } catch (error) {
-          const wrapped = new Error(`לא ניתן לאמת את סוף קטלוג אוצר החכמה: ${clean(error?.message || error)}`);
-          wrapped.code = 'otzar_completion_check_failed';
-          throw wrapped;
-        }
-        const maxId = numericId(probe?.rows?.[0]?.id);
-        if (maxId === null) {
-          const error = new Error('בדיקת סוף קטלוג אוצר החכמה לא החזירה מזהה ספר תקין');
-          error.code = 'otzar_completion_check_invalid';
-          throw error;
-        }
-        confirmedMaxId = maxId;
-        if (maxId <= lastId) break;
-      }
-    }
-    return books;
+    return loadPagedExternalCatalogue('otzar', 'אוצר החכמה', 'otzar_hahochma', 'book_id', [
+      ['book_id', 'id'], ['title', 'title'], ['volume', 'volume'], ['authors', 'authors'], ['places', 'places'],
+      ['from_year', 'from_year'], ['to_year', 'to_year'], ['subjects', 'subjects']
+    ], columns, otzarRowToBook);
   }
 
   function parseCatalogList(value) {
@@ -4200,18 +4606,14 @@
 
   async function scheduleCategoryPathEnrichment() {
     const books = state.hostBooks;
-    if (!books.some(book => !book.path)) return;
+    if (!books.some(book => isOtzariaMetadataBook(book) && !book.path)) return;
     try {
-      await enrichCategoryPaths(books);
-      if (books !== state.hostBooks) return;
-      markHostBooksDirty(books);
-      // Do not replace the visible catalogue just to fill optional path metadata;
-      // update indexes and cache in the background, then repaint only if paths changed.
-      invalidateCatalogDerivedData();
-      void persistHostBooksCache(state.hostBooks);
-    } catch (error) {
-      console.warn('[book-catalog] deferred category path enrichment failed', error);
-    }
+      const changed = await enrichCategoryPaths(books);
+      if (books !== state.hostBooks || !changed.length) return;
+      for (const book of changed) markHostBooksDirty(books, book);
+      commitHostCatalogSnapshot(books, { orderChanged: false });
+      await persistHostBooksCache(books);
+    } catch (error) { console.warn('[book-catalog] deferred category path enrichment failed', error); }
   }
 
   async function fetchLibraryBooks() {
@@ -4374,19 +4776,32 @@
   }
 
   async function enrichCategoryPaths(books) {
-    const candidates = books.filter(book => !book.path && book.id != null).slice(0, 20000);
-    if (!candidates.length) return;
+    const candidates = books.filter(book => isOtzariaMetadataBook(book) && !book.path && book.id != null).slice(0, 20000);
+    if (!candidates.length) return [];
+    const changed = [];
     try {
       const paths = unwrap(await sdkCall('library.resolveCategoryPaths', { ids: candidates.map(book => book.id) }));
-      if (!Array.isArray(paths)) return;
-      paths.forEach((path, index) => { if (path) candidates[index].path = normalizePath(path); });
+      if (!Array.isArray(paths)) return [];
+      paths.forEach((path, index) => {
+        const book = candidates[index], normalized = normalizePath(path);
+        if (book && normalized && normalized !== book.path) { book.path = normalized; changed.push(book); }
+      });
     } catch (error) { console.warn('[book-catalog] category path resolution failed', error); }
+    return changed;
   }
 
   async function loadManualBooks() {
     try {
       const data = unwrap(await sdkCall('storage.get', { key: STORAGE_KEY }));
       state.manualBooks = normalizeArray(data).map(normalizeManualBook).filter(book => book.title || book.targetHostKey);
+      savedManualSnapshot = validCatalogSnapshotMetadata(data?.snapshot) ? Object.freeze({ ...data.snapshot }) : manualCatalogSnapshotMetadata(state.manualBooks);
+      manualCatalogSnapshots.set(state.manualBooks, savedManualSnapshot);
+      savedManualPayload = state.manualBooks.map(book => ({ ...book }));
+      // One migration write gives legacy manual arrays a stable restart identity.
+      if (!validCatalogSnapshotMetadata(data?.snapshot)) {
+        try { await persistManualBooks(state.manualBooks); }
+        catch (error) { console.warn('[book-catalog] manual snapshot migration deferred', error); }
+      }
     } catch (error) { console.warn('[book-catalog] manual storage read failed', error); state.manualBooks = []; }
   }
 
@@ -4476,6 +4891,7 @@
     if (el.zoomValue) el.zoomValue.value = `${Math.round(state.pageZoom * 100)}%`;
     if (el.zoomOut) el.zoomOut.disabled = state.pageZoom <= 0.6;
     if (el.zoomIn) el.zoomIn.disabled = state.pageZoom >= 1.6;
+    invalidateCatalogGeometry('zoom');
     applyCatalogGridTemplate(renderedColumns); scheduleStickyHeader();
     catalogWindowStart = -1; catalogWindowEnd = -1;
     paintCatalogWindow();
@@ -4542,9 +4958,24 @@
     catch (error) { console.warn('[book-catalog] sort preference save failed', error); }
   }
 
-  async function persistManualBooks(books = state.manualBooks) {
-    const response = await sdkCall('storage.set', { key: STORAGE_KEY, value: books });
-    if (response?.success === false) throw new Error(response?.error?.message || 'storage.set failed');
+  function persistManualBooks(books = state.manualBooks) {
+    const payload = books.map(book => ({ ...book }));
+    const write = async () => {
+      // Audit timestamps can be refreshed without changing a searchable field.
+      const unchanged = savedManualPayload.length === payload.length && savedManualPayload.every((book, i) =>
+        ['uid', 'targetHostKey', 'targetBookUid', ...editableFields].every(key => BookCatalogRuntime.sameStoredValue(book[key], payload[i]?.[key])));
+      const orderChanged = savedManualPayload.length !== payload.length || savedManualPayload.some((book, i) => book.uid !== payload[i]?.uid || book.targetHostKey !== payload[i]?.targetHostKey);
+      const snapshot = unchanged && savedManualSnapshot ? savedManualSnapshot : newSourceSnapshot(savedManualSnapshot, orderChanged);
+      const response = await sdkCall('storage.set', { key: STORAGE_KEY, value: { version: 2, snapshot, books: payload } });
+      if (response?.success === false) throw new Error(response?.error?.message || 'storage.set failed');
+      savedManualPayload = payload; savedManualSnapshot = snapshot;
+      manualCatalogSnapshots.set(books, snapshot);
+      if (books === state.manualBooks) invalidateCatalogDerivedData();
+      return snapshot;
+    };
+    const pending = manualCatalogWriteQueue.then(write);
+    manualCatalogWriteQueue = pending.catch(() => {});
+    return pending;
   }
 
   function normalizeHostBook(book, inheritedPath = []) {
@@ -4624,7 +5055,9 @@
     try {
       showNotice(`קורא את „${file.name}”…`);
       const session = await createExcelWorkerSession(operation);
-      const buffer = await readLocalFile(file, signal);
+      if (Number.isFinite(file.size)) operation.workLease?.accountMemory?.(file.size, { stage: 'excel-file-read', inputBytes: file.size });
+      const reading = readLocalFile(file, signal);
+      const buffer = await (operation.workLease?.wait ? operation.workLease.wait(reading) : reading);
       checkExcelAbort(signal);
       await session.request('import', { buffer }, [buffer]);
       const unknownHeaders = new Set();
@@ -4634,18 +5067,11 @@
         // entire worksheet on the UI thread, and transfer detaches the input.
         const batch = await session.request('import-next');
         if (batch.done) break;
-        batch.headers.map(clean).filter(Boolean).forEach(header => { if (!excelFieldName(header)) unknownHeaders.add(header); });
-        let started = performance.now();
-        for (let index = 0; index < batch.rows.length; index += 1) {
-          const record = excelRowToBook(batch.rows[index], batch.sheetName, batch.rowOffset + index);
-          if (record) imported.push(record);
-          if ((index + 1) % 16 === 0 && performance.now() - started >= 8) {
-            await delay(0);
-            checkExcelAbort(signal);
-            started = performance.now();
-          }
-        }
-        await delay(0);
+        for (const header of batch.unknownHeaders || []) unknownHeaders.add(header);
+        // Parsing, alias resolution and normalization have already completed in
+        // the worker. Only stage its bounded batch for the existing merge/UI.
+        for (const record of batch.records) imported.push(record);
+        if (operation.workLease?.checkpoint) await operation.workLease.checkpoint(); else await delay(0);
       }
       session.dispose();
       operation.session = null;
@@ -4983,25 +5409,26 @@
     return state.refreshSettings.indexes?.[category] !== false;
   }
 
-  function indexRecordMatchesRelease(record, indexKey, { log = true } = {}) {
+  function indexRecordMatchesRelease(record, indexKey, { log = true, books = combinedBooks() } = {}) {
     if (!isPersistedIndexKey(indexKey) || !record) return false;
-    const matches = typeof record.pluginReleaseVersion === 'string' && record.pluginReleaseVersion === PLUGIN_RELEASE_VERSION;
+    const matches = recordMatchesCatalogSnapshot(record, books);
     if (!matches && log) {
-      diagLog('index_restore_skip', { index: indexKey, reason: 'index-release-mismatch',
-        storedReleaseVersion: record.pluginReleaseVersion ?? null, currentReleaseVersion: PLUGIN_RELEASE_VERSION });
+      diagLog('index_restore_skip', { index: indexKey, reason: 'semantic-snapshot-mismatch',
+        storedSchema: record.indexSchemaVersion ?? null, storedNormalization: record.normalizationVersion ?? null });
       if (typeof noteIndexReleaseMismatch === 'function') noteIndexReleaseMismatch(indexKey, record.pluginReleaseVersion, record.savedAt);
     }
     return matches;
   }
 
   function putIndexRecordWithRelease(store, record) {
-    if (!indexRecordMatchesRelease(record, record?.key, { log: false })) {
-      throw new Error('Refusing an index record without the current plugin release: ' + String(record?.key || 'unknown'));
+    if (!hostCatalogSnapshotCommitted() || !indexRecordMatchesRelease(record, record?.key, { log: false })) {
+      throw new Error('Refusing an index record for an obsolete catalogue snapshot: ' + String(record?.key || 'unknown'));
     }
     // The receipt is committed atomically with the actual payload. It is only
     // a lightweight maintenance hint; readers always validate the payload too.
     store.put(record);
     store.put({ key: `indexRelease:${record.key}`, indexKey: record.key,
+      snapshot: record.snapshot, indexSchemaVersion: record.indexSchemaVersion, normalizationVersion: record.normalizationVersion,
       pluginReleaseVersion: record.pluginReleaseVersion, bookCount: record.bookCount, savedAt: record.savedAt });
     return true;
   }
@@ -5013,6 +5440,9 @@
 
   function recordLegacyTitleRepair(restoredPhysicalTitles) {
     if (!restoredPhysicalTitles) return;
+    markHostBooksDirty();
+    commitHostCatalogSnapshot(state.hostBooks, { orderChanged: false });
+    void persistHostBooksCache(state.hostBooks);
     legacyTitleRepairNeeded = true;
     try { localStorage.setItem(LEGACY_TITLE_REPAIR_KEY, '1'); } catch (_) { /* current session remains protected */ }
     // Warm-up can have begun before cached-host cleanup. Do not let a previously
@@ -5051,7 +5481,8 @@
   }
 
   function combinedBooks() {
-    if (catalogDerivedCache.hostBooks === state.hostBooks && catalogDerivedCache.manualBooks === state.manualBooks && catalogDerivedCache.books) return catalogDerivedCache.books;
+    if (catalogDerivedCache.hostBooks === state.hostBooks && catalogDerivedCache.manualBooks === state.manualBooks && catalogDerivedCache.books &&
+        sameCatalogSnapshot(catalogDerivedCache.snapshot, currentCatalogSnapshot())) return catalogDerivedCache.books;
     const overlays = new Map();
     state.manualBooks.filter(record => record.targetHostKey).forEach(record => overlays.set(record.targetHostKey, record));
     const personalFolderEntries = [];
@@ -5130,12 +5561,13 @@
     catalogDerivedCache.hostBooks = state.hostBooks;
     catalogDerivedCache.manualBooks = state.manualBooks;
     catalogDerivedCache.books = books;
-    // Related indexes from this release retain count-based source validity. Keep them across a new
-    // snapshot with the same count; invalidate them in O(1) only when count changes.
-    if (catalogDerivedCache.bookCount !== books.length) {
+    const snapshot = Object.freeze(currentCatalogSnapshot());
+    combinedCatalogSnapshots.set(books, snapshot);
+    if (!sameCatalogSnapshot(catalogDerivedCache.snapshot, snapshot)) {
       catalogDerivedCache.authorIndex = null;
       catalogDerivedCache.topicIndex = null;
     }
+    catalogDerivedCache.snapshot = snapshot;
     catalogDerivedCache.bookCount = books.length;
     catalogDerivedCache.repositoryIndex = null;
     // The large inverted search index is warmed once after the complete catalogue
@@ -5149,27 +5581,29 @@
     catalogDerivedCache.hostBooks = null;
     catalogDerivedCache.manualBooks = null;
     catalogDerivedCache.books = null;
-    // Do not discard topic/author indexes here. Their sole validity check is
-    // the book count, evaluated in combinedBooks() when the next snapshot is made.
+    // Retain related indexes only until combinedBooks checks the commit revision.
     catalogDerivedCache.repositoryIndex = null;
     if (activeColumnsCache.manualBooks !== state.manualBooks || activeColumnsCache.hostBooksRef === state.hostBooks) {
       activeColumnsCache = { source: null, sourceCount: -1, hostStamp: null, hostBooksRef: null, manualBooks: null, visibleKey: '', hiddenKey: '', columns: null };
     }
     // Metadata may be enriched in-place, so discard per-book normalized
-    // documents. Keep the inverted index alive and validate it only by bookCount,
-    // as explicitly requested; do not scan books or calculate fingerprints.
+    // documents. Inverted indexes are retained only while their O(1) snapshot
+    // descriptor still matches; no catalogue fingerprint is calculated here.
     searchCache.clear();
     searchFieldCache.clear();
+    sortCache.clear();
     queryResultCache = null;
     exactSearchResultCache = null;
     shortQueryResultCache = null;
     fieldQueryResultCache = null;
     shortQueryRowLookupCache = null;
-    authorTitleSetCache = new WeakMap();
-    editionGroupKeyCache = new WeakMap();
+    numericQueryViewCache = null;
+    authorTitleSetCache.clear();
+    editionGroupKeyCache.clear();
+    scheduleCatalogMemorySync();
   }
 
-  async function loadPersistedSearchIndexRecord() {
+  async function loadPersistedSearchIndexRecord(options = {}) {
     const loadStartedAt = searchDiagNow();
     let db; let dbReadMs = null; let decompressMs = null; let storedRecord = null;
     try {
@@ -5188,12 +5622,12 @@
         return;
       }
       const decompressStartedAt = searchDiagNow();
-      const decodedRecord = await decompressIndexRecord(storedRecord);
-      persistedSearchIndexRecord = indexRecordMatchesRelease(decodedRecord, 'searchIndex') ? decodedRecord : null;
+      const decodedRecord = await decompressIndexRecord(storedRecord, '', options);
+      persistedSearchIndexRecord = indexRecordMatchesRelease(decodedRecord, 'searchIndex') ? await accountStoredIndexMemory(decodedRecord, options) : null;
       decompressMs = searchDiagNow() - decompressStartedAt;
       if (persistedSearchIndexRecord?.version === 9 && Array.isArray(persistedSearchIndexRecord.data?.shortAnyBooks)) {
         scheduleSearchIndexCompaction(storedRecord, persistedSearchIndexRecord);
-      } else if (storedRecord && !storedRecord.storageFormat && persistedSearchIndexRecord) {
+      } else if (storedRecord && (!storedRecord.storageFormat || storedRecord.storageFormat === 'gzip-json-v1') && persistedSearchIndexRecord) {
         scheduleIndexRecordCompression('searchIndex', persistedSearchIndexRecord);
       }
     } catch (error) {
@@ -5271,7 +5705,7 @@
     } finally { try { db?.close(); } catch (_) {} }
   }
 
-  async function loadPersistedShortSearchIndexRecord() {
+  async function loadPersistedShortSearchIndexRecord(options = {}) {
     if (persistedShortSearchIndexLoaded && (!persistedShortSearchIndexRecord || indexRecordMatchesRelease(persistedShortSearchIndexRecord, 'searchIndexShort', { log: false }))) return persistedShortSearchIndexRecord;
     if (persistedShortSearchIndexRecord && !indexRecordMatchesRelease(persistedShortSearchIndexRecord, 'searchIndexShort', { log: false })) persistedShortSearchIndexRecord = null;
     if (persistedShortSearchIndexPromise) return persistedShortSearchIndexPromise;
@@ -5290,9 +5724,10 @@
             diagLog('index_restore_skip', { index: 'search-short', reason: 'legacy-source-title-repair', catalogueBooks: stored.bookCount });
             return null;
           }
-          const record = await decompressIndexRecord(stored);
+          const record = await decompressIndexRecord(stored, '', options);
           if (indexRecordMatchesRelease(record, 'searchIndexShort') && record?.version === 1 && record.bookCount >= 0 && Array.isArray(record.data?.shortAnyBooks)) {
-            persistedShortSearchIndexRecord = record;
+            persistedShortSearchIndexRecord = await accountStoredIndexMemory(record, options);
+            if (!stored.storageFormat || stored.storageFormat === 'gzip-json-v1') scheduleIndexRecordCompression('searchIndexShort', record);
             diagLog('short_index_record_load_complete', { stored: true, catalogueBooks: record.bookCount, elapsedMs: +(searchDiagNow() - startedAt).toFixed(3), compressedBytes: stored.compressedData?.byteLength ?? null, migrated: false });
             return record;
           }
@@ -5303,10 +5738,10 @@
 
       // One-time migration for installations that still have only the v9 monolithic
       // record. Future short searches read the independent compact sidecar instead.
-      await loadPersistedSearchIndexRecord();
+      await loadPersistedSearchIndexRecord(options);
       const full = persistedSearchIndexRecord;
       if (indexRecordMatchesRelease(full, 'searchIndex', { log: false }) && full?.version >= 9 && Array.isArray(full.data?.shortAnyBooks)) {
-        const sidecar = { key: 'searchIndexShort', version: 1, savedAt: full.savedAt || Date.now(), bookCount: full.bookCount, sourceTitleLayout: full.sourceTitleLayout, pluginReleaseVersion: full.pluginReleaseVersion, data: { shortAnyBooks: full.data.shortAnyBooks } };
+        const sidecar = { ...storedIndexSnapshotMetadata(full), key: 'searchIndexShort', version: 1, savedAt: full.savedAt || Date.now(), bookCount: full.bookCount, sourceTitleLayout: full.sourceTitleLayout, pluginReleaseVersion: full.pluginReleaseVersion, data: { shortAnyBooks: full.data.shortAnyBooks } };
         persistedShortSearchIndexRecord = sidecar;
         void saveShortSearchIndexRecord(sidecar);
         diagLog('short_index_record_load_complete', { stored: false, catalogueBooks: sidecar.bookCount, elapsedMs: +(searchDiagNow() - startedAt).toFixed(3), migrated: true });
@@ -5318,8 +5753,13 @@
     return persistedShortSearchIndexPromise;
   }
 
-  async function restoreShortSearchIndexRecord(books, record) {
-    if (!indexRecordMatchesRelease(record, 'searchIndexShort') || indexNeedsTitleRepair(record)) return null;
+  async function restoreShortSearchIndexRecord(books, record, options = {}) {
+    if (!options.task) {
+      const key = catalogSnapshotTaskKey('restore:short', books); if (searchIndexCache.books === books) searchIndexCache.taskKey = key;
+      return runCatalogHeavyTask(key, task => restoreShortSearchIndexRecord(books, record, { ...options, task }), { ...options, isCurrent: () => books === combinedBooks() });
+    }
+    const task = options.task;
+    if (!indexRecordMatchesRelease(record, 'searchIndexShort', { books }) || indexNeedsTitleRepair(record)) return null;
     if (!record || record.version !== 1 || record.bookCount !== books.length || !Array.isArray(record.data?.shortAnyBooks)) return null;
     // Do not materialize a potentially very large Map in one main-thread task.
     // Copy postings in small batches so scrolling and input remain responsive.
@@ -5329,14 +5769,14 @@
     for (let start = 0; start < entries.length; start += CHUNK) {
       const end = Math.min(entries.length, start + CHUNK);
       for (let i = start; i < end; i++) shortAnyBooks.set(entries[i][0], entries[i][1]);
-      if (end < entries.length) await delay(0);
+      if (end < entries.length) await catalogTaskCheckpoint(task);
     }
-    return {
+    return accountSearchIndexMemory({
       fields: new Map(), grams: new Map(), shortGrams: new Map(),
       shortAnyBooks, editionGroups: new Map(),
-      order: null, bookCount: books.length, partial: true, pluginReleaseVersion: record.pluginReleaseVersion, sourceTitleLayout: record.sourceTitleLayout,
+      ...storedIndexSnapshotMetadata(record), order: null, bookCount: books.length, partial: true, pluginReleaseVersion: record.pluginReleaseVersion, sourceTitleLayout: record.sourceTitleLayout,
       storedSavedAt: record.savedAt ?? null, numericPostings: true
-    };
+    }, { task });
   }
 
   function serializeSearchIndex(index, books) {
@@ -5373,7 +5813,11 @@
     return { fields, grams, shortGrams, tokenDictionary, shortAnyBooks, editionGroups };
   }
 
-  async function serializeSearchIndexCooperatively(index, books, isCurrent = () => true) {
+  async function serializeSearchIndexCooperatively(index, books, isCurrent = () => true, options = {}) {
+    if (!options.task) return runCatalogHeavyTask(catalogSnapshotTaskKey('serialize:search', books),
+      task => serializeSearchIndexCooperatively(index, books, isCurrent, { ...options, task }),
+      { ...options, optional: true, isCurrent }).catch(error => { if (error?.name === 'AbortError') return null; throw error; });
+    const task = options.task;
     // Pre-v9 records keep string token sets. Preserve their migration path;
     // current builds/restores share typed buffers and only need cheap wrappers.
     if (!Array.isArray(index.tokenDictionary)) return isCurrent() ? serializeSearchIndex(index, books) : null;
@@ -5383,7 +5827,7 @@
       for (const [key, positions] of map) {
         if (!(positions instanceof Uint32Array)) return null;
         entries.push([key, positions]);
-        if (++count % 256 === 0) { await yieldCatalogThread(); if (!isCurrent()) return null; }
+        if (++count % 256 === 0) { await catalogTaskCheckpoint(task); if (!isCurrent()) return null; }
       }
       return entries;
     };
@@ -5403,14 +5847,19 @@
   }
 
   async function restoreSearchIndexRecord(books, record, options = {}) {
-    if (!indexRecordMatchesRelease(record, 'searchIndex') || indexNeedsTitleRepair(record)) return null;
+    if (!options.task) {
+      const key = catalogSnapshotTaskKey('restore:search', books); if (searchIndexCache.books === books) searchIndexCache.taskKey = key;
+      return runCatalogHeavyTask(key, task => restoreSearchIndexRecord(books, record, { ...options, task }), { ...options, isCurrent: () => books === combinedBooks() });
+    }
+    const task = options.task;
+    if (!indexRecordMatchesRelease(record, 'searchIndex', { books }) || indexNeedsTitleRepair(record)) return null;
     // Release and book count are O(1) checks; no catalogue fingerprint scan.
     if (!record || ![5, 6, 7, 8, 9, 10].includes(record.version) || record.bookCount !== books.length || !record.data ||
         (record.version >= 9 && !Array.isArray(record.data.tokenDictionary))) return null;
     let shortEntries = record.data.shortAnyBooks;
     if (record.version >= 10 && !Array.isArray(shortEntries)) {
-      const shortRecord = await loadPersistedShortSearchIndexRecord();
-      if (!indexRecordMatchesRelease(shortRecord, 'searchIndexShort') || indexNeedsTitleRepair(shortRecord) || shortRecord.bookCount !== books.length || shortRecord.savedAt !== record.data.shortIndexSavedAt ||
+      const shortRecord = await loadPersistedShortSearchIndexRecord({ task });
+      if (!indexRecordMatchesRelease(shortRecord, 'searchIndexShort', { books }) || indexNeedsTitleRepair(shortRecord) || shortRecord.bookCount !== books.length || shortRecord.savedAt !== record.data.shortIndexSavedAt ||
           !Array.isArray(shortRecord.data?.shortAnyBooks)) {
         diagLog('index_restore_skip', { index: 'search', reason: 'short-sidecar-missing-or-stale', recordVersion: record.version });
         return null;
@@ -5422,20 +5871,20 @@
     // millions of JS objects and take tens of seconds. Keep numeric positions and
     // materialize only the one requested posting when the short query executes.
     if (options.shortOnly && record.version >= 9 && Array.isArray(shortEntries)) {
-      return {
+      return accountSearchIndexMemory({
         fields: new Map(), grams: new Map(), shortGrams: new Map(),
         shortAnyBooks: new Map(shortEntries), editionGroups: new Map(),
-        order: null, bookCount: books.length, partial: true, pluginReleaseVersion: record.pluginReleaseVersion, sourceTitleLayout: record.sourceTitleLayout,
+        ...storedIndexSnapshotMetadata(record), order: null, bookCount: books.length, partial: true, pluginReleaseVersion: record.pluginReleaseVersion, sourceTitleLayout: record.sourceTitleLayout,
         storedSavedAt: record.savedAt ?? null, numericPostings: true
-      };
+      }, { task });
     }
-    const index = { fields: new Map(), grams: new Map(), shortGrams: new Map(), shortAnyBooks: new Map(), editionGroups: new Map(), order: new Map(), tokenDictionary: record.data.tokenDictionary || null, bookCount: books.length, partial: false, pluginReleaseVersion: record.pluginReleaseVersion, sourceTitleLayout: record.sourceTitleLayout, storedSavedAt: record.savedAt ?? null, numericPostings: true };
+    const index = { ...storedIndexSnapshotMetadata(record), fields: new Map(), grams: new Map(), shortGrams: new Map(), shortAnyBooks: new Map(), editionGroups: new Map(), order: new Map(), tokenDictionary: record.data.tokenDictionary || null, bookCount: books.length, partial: false, pluginReleaseVersion: record.pluginReleaseVersion, sourceTitleLayout: record.sourceTitleLayout, storedSavedAt: record.savedAt ?? null, numericPostings: true };
     const CHUNK = 400;
     for (let start = 0; start < books.length; start += CHUNK) {
       if (catalogRefreshInProgress) return null;
       const end = Math.min(books.length, start + CHUNK);
       for (let i = start; i < end; i++) index.order.set(books[i], i);
-      if (end < books.length) await delay(0);
+      if (end < books.length) await catalogTaskCheckpoint(task);
     }
     // Persisted postings already contain sorted catalogue positions. Keep them
     // numeric on restore instead of expanding every position into a JS Set of
@@ -5451,7 +5900,7 @@
           const [key, positions] = source[i];
           result.set(key, positions instanceof Uint32Array ? positions : Uint32Array.from(positions || []));
         }
-        if (end < source.length) await delay(0);
+        if (end < source.length) await catalogTaskCheckpoint(task);
       }
       return result;
     };
@@ -5470,7 +5919,7 @@
           if (dictionary) result.set(source[i][0], values instanceof Uint32Array ? values : Uint32Array.from(values));
           else result.set(source[i][0], new Set(values));
         }
-        if (end < source.length) await delay(0);
+        if (end < source.length) await catalogTaskCheckpoint(task);
       }
       return result;
     };
@@ -5482,7 +5931,7 @@
     index.editionGroups = await restorePositionMap(record.data.editionGroups);
     if (catalogRefreshInProgress || !index.editionGroups) return null;
     if (SEARCH_INDEX_FIELDS.some(field => !index.fields.has(field) || !index.grams.has(field) || !index.shortGrams.has(field))) return null;
-    return index;
+    return accountSearchIndexMemory(index, { task });
   }
 
   // Exact index-payload bytes for persisted delta-varint column indexes.
@@ -5593,8 +6042,73 @@
     });
   }
 
-  async function compressIndexRecordInWorker(record) {
-    if (typeof Worker !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
+  function indexStorageAbortError() {
+    const error = new Error('index storage task cancelled');
+    error.name = 'AbortError';
+    return error;
+  }
+
+  function checkIndexStorageTaskCurrent(options = {}) {
+    if (options.signal?.aborted || options.task?.signal?.aborted ||
+        options.isCurrent?.() === false || options.task?.isCurrent?.() === false) throw indexStorageAbortError();
+  }
+
+  // One owner for the legacy related-index gzip workers. The scheduler yields
+  // its CPU slot while the worker runs; cancellation still owns and settles the
+  // pending message so no worker, timer or AbortSignal listener survives it.
+  async function runIndexRecordWorker(source, prepareMessage, timeoutMs, label, options = {}) {
+    checkIndexStorageTaskCurrent(options);
+    let worker, objectUrl, timer, settled = false, finish;
+    const signals = Array.from(new Set([options.signal, options.task?.signal].filter(Boolean)));
+    const onAbort = () => finish(indexStorageAbortError());
+    const cleanup = () => {
+      clearTimeout(timer); timer = undefined;
+      for (const signal of signals) signal.removeEventListener('abort', onAbort);
+      if (worker) {
+        worker.onmessage = worker.onerror = worker.onmessageerror = null;
+        try { worker.terminate(); } catch (_) {}
+        worker = null;
+      }
+      if (objectUrl) { try { URL.revokeObjectURL(objectUrl); } catch (_) {} objectUrl = null; }
+    };
+    const pending = new Promise((resolve, reject) => {
+      finish = (error, value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error); else resolve(value);
+      };
+      try {
+        for (const signal of signals) signal.addEventListener('abort', onAbort, { once: true });
+        checkIndexStorageTaskCurrent(options);
+        objectUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+        worker = new Worker(objectUrl);
+        checkIndexStorageTaskCurrent(options);
+        timer = setTimeout(() => finish(new Error(`index ${label} worker timeout`)), timeoutMs);
+        worker.onmessage = event => event.data?.ok ? finish(null, event.data) : finish(new Error(event.data?.error || `index ${label} worker failed`));
+        worker.onerror = error => finish(error instanceof Error ? error : new Error(error?.message || `index ${label} worker unavailable`));
+        worker.onmessageerror = () => finish(new Error(`index ${label} worker message could not be decoded`));
+        const message = prepareMessage();
+        checkIndexStorageTaskCurrent(options);
+        worker.postMessage(message.value, message.transfer || []);
+      } catch (error) { finish(error); }
+    });
+    // A scheduler may reject its wait before the message settles. The finally
+    // below settles that abandoned message, and this handler observes it too.
+    pending.catch(() => {});
+    try {
+      const result = await (options.task?.wait ? options.task.wait(pending) : pending);
+      checkIndexStorageTaskCurrent(options);
+      return result;
+    } finally {
+      if (!settled) finish(indexStorageAbortError());
+      cleanup();
+    }
+  }
+
+  async function compressIndexRecordInWorker(record, options = {}) {
+    checkIndexStorageTaskCurrent(options);
+    if (typeof Worker !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof Blob !== 'function') return null;
     const source = [uint8ToBase64.toString(), encodeSortedPositions.toString(), serializeIndexRecordJson.toString(),
       "self.onmessage = async function(event) { try {",
       "const record = event.data; const payload = new TextEncoder().encode(serializeIndexRecordJson(record));",
@@ -5602,33 +6116,49 @@
       "self.postMessage({ok:true, compressedData, rawPayloadBytes:payload.byteLength}, [compressedData]);",
       "} catch(error) { self.postMessage({ok:false,error:String(error && error.message || error)}); } };"
     ].join('\n');
-    let worker; let objectUrl;
     try {
-      objectUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
-      worker = new Worker(objectUrl);
-      return await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('index compression worker timeout')), 120000);
-        worker.onmessage = event => { clearTimeout(timeout); event.data?.ok ? resolve(event.data) : reject(new Error(event.data?.error || 'index compression worker failed')); };
-        worker.onerror = () => { clearTimeout(timeout); reject(new Error('index compression worker unavailable')); };
-        try { worker.postMessage(record); } catch (error) { clearTimeout(timeout); reject(error); }
-      });
+      // Never transfer live posting buffers into the compression worker.
+      return await runIndexRecordWorker(source, () => ({ value: record }), 120000, 'compression', options);
     } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      checkIndexStorageTaskCurrent(options);
       diagLog('index_compress_worker_fallback', { index: record?.key, reason: String(error?.message || error) });
       return null;
-    } finally {
-      try { worker?.terminate(); } catch (_) {}
-      try { if (objectUrl) URL.revokeObjectURL(objectUrl); } catch (_) {}
     }
   }
 
-  async function compressIndexRecord(record) {
+  async function runGeneralIndexStorageTask(record, operation, options = {}) {
+    if (typeof BookCatalogIndexCodec !== 'object') throw new Error('רכיב אחסון האינדקס אינו זמין');
+    const work = context => BookCatalogIndexCodec[operation](record, {
+      ...options, signal: context.signal || options.signal,
+      isCurrent: context.isCurrent || options.isCurrent,
+      pause: () => context.checkpoint ? context.checkpoint() : delay(0),
+      wait: promise => context.wait ? context.wait(promise) : promise,
+      onAllocation: (bytes, detail) => { context.accountMemory?.(bytes, detail); options.onAllocation?.(bytes, detail); },
+      onProfile: profile => { diagLog('index_binary_codec_profile', { index: record.key, ...profile }); options.onProfile?.(profile); },
+      onWorkerFallback: error => diagLog('index_binary_worker_fallback', { index: record.key, operation, message: String(error?.message || error) })
+    });
+    const taskKey = `${record.key}:${operation}:${record.version}:${record.savedAt}:${record.indexSchemaVersion}:${record.normalizationVersion}:${JSON.stringify(record.snapshot || null)}`;
+    return typeof runIndexStorageCodecTask === 'function'
+      ? runIndexStorageCodecTask(taskKey, work, options)
+      : work({ signal: options.signal, isCurrent: options.isCurrent });
+  }
+
+  async function compressIndexRecord(record, options = {}) {
+    checkIndexStorageTaskCurrent(options);
+    if (record?.key === 'searchIndex' || record?.key === 'searchIndexShort') {
+      if (record.storageFormat) return record;
+      return runGeneralIndexStorageTask(record, 'pack', options);
+    }
     if (typeof CompressionStream !== 'function' || typeof DecompressionStream !== 'function' ||
         typeof TextEncoder !== 'function' || typeof TextDecoder !== 'function' ||
         typeof Blob !== 'function' || typeof Response !== 'function' ||
         typeof btoa !== 'function' || typeof atob !== 'function') return record;
-    const workerResult = await compressIndexRecordInWorker(record);
+    const workerResult = await compressIndexRecordInWorker(record, options);
+    checkIndexStorageTaskCurrent(options);
     if (workerResult) return {
       key: record.key, version: record.version, bookCount: record.bookCount, savedAt: record.savedAt,
+      snapshot: record.snapshot, indexSchemaVersion: record.indexSchemaVersion, normalizationVersion: record.normalizationVersion,
       sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion, storageFormat: 'gzip-json-v1', compressedData: workerResult.compressedData,
       sizeBytes: workerResult.compressedData.byteLength, rawPayloadBytes: workerResult.rawPayloadBytes
     };
@@ -5637,6 +6167,7 @@
     const compressedData = await new Response(compressedStream).arrayBuffer();
     return {
       key: record.key, version: record.version, bookCount: record.bookCount, savedAt: record.savedAt,
+      snapshot: record.snapshot, indexSchemaVersion: record.indexSchemaVersion, normalizationVersion: record.normalizationVersion,
       sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion, storageFormat: 'gzip-json-v1', compressedData, sizeBytes: compressedData.byteLength, rawPayloadBytes: payload.byteLength
     };
   }
@@ -5683,10 +6214,12 @@
     // avoids invoking a reviver on the old duplicate metadata/fingerprints, and
     // this narrow result never clones that unused catalogue back to the UI.
     return { key: parsed.key, version: parsed.version, savedAt: parsed.savedAt,
+      snapshot: parsed.snapshot, indexSchemaVersion: parsed.indexSchemaVersion, normalizationVersion: parsed.normalizationVersion,
       bookCount: parsed.bookCount, pluginReleaseVersion: parsed.pluginReleaseVersion, format: parsed.format, entries: parsed.entries };
   }
 
-  async function decompressIndexRecordInWorker(record, relatedIndexKey = null) {
+  async function decompressIndexRecordInWorker(record, relatedIndexKey = null, options = {}) {
+    checkIndexStorageTaskCurrent(options);
     if (typeof Worker !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof Blob !== 'function') return null;
     const related = relatedIndexKey === 'topics' || relatedIndexKey === 'authors';
     const startedAt = searchDiagNow();
@@ -5725,45 +6258,49 @@
       "  } catch (error) { self.postMessage({ ok: false, error: String(error && error.message || error) }); }",
       "};"
     ].join('\n');
-    let worker; let objectUrl;
     try {
-      objectUrl = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
-      worker = new Worker(objectUrl);
-      const buffer = record.compressedData.slice(0);
-      return await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('index decompression worker timeout')), 60000);
-        worker.onmessage = event => {
-          clearTimeout(timeout);
-          if (event.data?.ok) {
-            if (related && event.data.profile) {
-              const profile = event.data.profile;
-              const roundTripMs = searchDiagNow() - startedAt;
-              diagLog('related_index_decode_profile', { index: relatedIndexKey, mode: 'worker', version: record.version,
-                compressedBytes: record.compressedData.byteLength, rawPayloadBytes: record.rawPayloadBytes ?? null,
-                inflateMs: +profile.inflateMs.toFixed(3), parseMs: +profile.parseMs.toFixed(3), prepareMs: +profile.prepareMs.toFixed(3),
-                processingMs: +profile.processingMs.toFixed(3), roundTripMs: +roundTripMs.toFixed(3),
-                overheadAndWaitMs: +Math.max(0, roundTripMs - profile.processingMs).toFixed(3),
-                legacyMetadataDropped: profile.legacyMetadataDropped, transferredBuffers: profile.transferredBuffers, transferredBytes: profile.transferredBytes });
-            }
-            resolve(event.data.value);
-          } else reject(new Error(event.data?.error || 'index decompression worker failed'));
-        };
-        worker.onerror = error => { clearTimeout(timeout); reject(error instanceof Error ? error : new Error('index decompression worker unavailable')); };
-        try { worker.postMessage(buffer, [buffer]); } catch (error) { clearTimeout(timeout); reject(error); }
-      });
+      const result = await runIndexRecordWorker(workerSource, () => {
+        // This owned copy can be transferred; the saved payload remains usable.
+        const buffer = record.compressedData.slice(0);
+        return { value: buffer, transfer: [buffer] };
+      }, 60000, 'decompression', options);
+      if (related && result.profile) {
+        const profile = result.profile;
+        const roundTripMs = searchDiagNow() - startedAt;
+        diagLog('related_index_decode_profile', { index: relatedIndexKey, mode: 'worker', version: record.version,
+          compressedBytes: record.compressedData.byteLength, rawPayloadBytes: record.rawPayloadBytes ?? null,
+          inflateMs: +profile.inflateMs.toFixed(3), parseMs: +profile.parseMs.toFixed(3), prepareMs: +profile.prepareMs.toFixed(3),
+          processingMs: +profile.processingMs.toFixed(3), roundTripMs: +roundTripMs.toFixed(3),
+          overheadAndWaitMs: +Math.max(0, roundTripMs - profile.processingMs).toFixed(3),
+          legacyMetadataDropped: profile.legacyMetadataDropped, transferredBuffers: profile.transferredBuffers, transferredBytes: profile.transferredBytes });
+      }
+      return result.value;
     } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      checkIndexStorageTaskCurrent(options);
       diagLog('index_decompress_worker_fallback', { reason: String(error?.message || error) });
       return null;
-    } finally {
-      try { worker?.terminate(); } catch (_) {}
-      try { if (objectUrl) URL.revokeObjectURL(objectUrl); } catch (_) {}
     }
   }
 
-  async function decompressIndexRecord(record, relatedIndexKey = null) {
+  async function decompressIndexRecord(record, relatedIndexKey = null, options = {}) {
+    checkIndexStorageTaskCurrent(options);
+    if (record?.storageFormat === 'binary-search-v1' || record?.storageFormat === 'gzip-binary-search-v1') {
+      return runGeneralIndexStorageTask(record, 'unpack', options);
+    }
+    if ((record?.key === 'searchIndex' || record?.key === 'searchIndexShort') && record.storageFormat === 'gzip-json-v1') {
+      return runGeneralIndexStorageTask(record, 'unpack', options);
+    }
     if (!record || record.storageFormat !== 'gzip-json-v1' || !record.compressedData) return record;
-    const workerResult = await decompressIndexRecordInWorker(record, relatedIndexKey);
+    const workerResult = await decompressIndexRecordInWorker(record, relatedIndexKey, options);
+    checkIndexStorageTaskCurrent(options);
     if (workerResult) return workerResult;
+    if (record.key === 'searchIndex' || record.key === 'searchIndexShort') {
+      // Legacy gzip/JSON can require one enormous JSON.parse task. If its
+      // worker is unavailable, discard only this derived cache and let the
+      // normal snapshot-aware build path regenerate it cooperatively.
+      throw Object.assign(new Error('יש לבנות מחדש את האינדקס הישן; פענוח ברקע אינו זמין'), { code: 'catalog_index_rebuild_required', rebuildRequired: true });
+    }
     const startedAt = searchDiagNow();
     const stream = new Blob([record.compressedData]).stream().pipeThrough(new DecompressionStream('gzip'));
     const json = await new Response(stream).text();
@@ -5810,7 +6347,8 @@
           request.onsuccess = () => {
             const current = request.result;
             // Never let a delayed migration overwrite a newer index build.
-            if (indexRecordPersistenceEnabled(key) && indexRecordMatchesRelease(current, key, { log: false }) && !current.storageFormat && current.savedAt === record.savedAt) {
+            const legacySearch = (key === 'searchIndex' || key === 'searchIndexShort') && current?.storageFormat === 'gzip-json-v1';
+            if (indexRecordPersistenceEnabled(key) && indexRecordMatchesRelease(current, key, { log: false }) && (!current.storageFormat || legacySearch) && current.savedAt === record.savedAt) {
               putIndexRecordWithRelease(store, packed); written = true;
             }
           };
@@ -5820,7 +6358,8 @@
           tx.onabort = () => reject(tx.error || new Error('index migration aborted'));
         });
         if (!written) return;
-        if (Number.isFinite(packed.sizeBytes)) saveIndexSize(key === 'searchIndex' ? 'search' : key.replace(/Index$/, ''), packed.compressedData.byteLength, true);
+        if (Number.isFinite(packed.sizeBytes)) saveIndexSize(key === 'searchIndex' ? 'search' : key === 'searchIndexShort' ? 'search-short' : key.replace(/Index$/, ''), packed.compressedData.byteLength, true);
+        if (key === 'searchIndexShort') clearIndexSize('search');
         void refreshIndexSizes();
       } catch (error) {
         console.debug('[book-catalog] index compression migration skipped', key, error);
@@ -5862,9 +6401,9 @@
   function splitSearchIndexRecord(record) {
     const { shortAnyBooks, ...data } = record.data;
     return {
-      main: { key: 'searchIndex', version: 10, savedAt: record.savedAt, bookCount: record.bookCount, sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion,
+      main: { ...storedIndexSnapshotMetadata(record), key: 'searchIndex', version: 10, savedAt: record.savedAt, bookCount: record.bookCount, sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion,
         data: { ...data, shortIndexSavedAt: record.savedAt } },
-      short: { key: 'searchIndexShort', version: 1, savedAt: record.savedAt, bookCount: record.bookCount, sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion,
+      short: { ...storedIndexSnapshotMetadata(record), key: 'searchIndexShort', version: 1, savedAt: record.savedAt, bookCount: record.bookCount, sourceTitleLayout: record.sourceTitleLayout, pluginReleaseVersion: record.pluginReleaseVersion,
         data: { shortAnyBooks } }
     };
   }
@@ -5904,7 +6443,8 @@
             const mainBytes = main.compressedData?.byteLength;
             const shortBytes = short?.compressedData?.byteLength || 0;
             previousBytes = Number.isFinite(mainBytes) ? mainBytes + shortBytes : null;
-            if (previousBytes !== null && nextBytes >= previousBytes) return;
+            const migratingBinary = !['binary-search-v1', 'gzip-binary-search-v1'].includes(main.storageFormat) || !['binary-search-v1', 'gzip-binary-search-v1'].includes(short?.storageFormat);
+            if (!migratingBinary && previousBytes !== null && nextBytes >= previousBytes) return;
             putIndexRecordWithRelease(store, packedMain); putIndexRecordWithRelease(store, packedShort); written = true;
           };
           mainRequest.onsuccess = () => { mainReady = true; write(); };
@@ -5922,7 +6462,7 @@
           bookCount: record.bookCount, previousCompressedBytes: previousBytes, compressedBytes: nextBytes,
           savedBytes: previousBytes === null ? null : previousBytes - nextBytes,
           mainCompressedBytes: packedMain.compressedData.byteLength, shortCompressedBytes: packedShort.compressedData.byteLength,
-          elapsedMs: +(searchDiagNow() - startedAt).toFixed(3), validation: 'plugin-release-and-bookCount', pluginReleaseVersion: PLUGIN_RELEASE_VERSION, duplicateShortPostingsRemoved: true });
+          elapsedMs: +(searchDiagNow() - startedAt).toFixed(3), validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION, duplicateShortPostingsRemoved: true });
         void refreshIndexSizes();
       } catch (error) { diagLog('index_compaction_failed', { index: 'search', message: String(error?.message || error) }); }
       finally { try { db?.close(); } catch (_) {} searchIndexCompactions.delete(migrationKey); }
@@ -5934,21 +6474,26 @@
   async function persistSearchIndex(index, books) {
     const diagPersistStarted = searchDiagNow(); const diagPersistWall = Date.now();
     const generation = ++searchIndexPersistenceGeneration;
-    // Serialize in the background after the index is ready; do not block search completion.
+    // The pending writer owns this index until its payload is committed.
+    const releaseIndex = catalogMemoryBudget.pin('index:search');
     await delay(0);
     let db;
     try {
       if (!indexRecordMatchesRelease(index, 'searchIndex', { log: false }) || indexNeedsTitleRepair(index)) return false;
-      const isCurrent = () => generation === searchIndexPersistenceGeneration && searchIndexCache.books === books && searchIndexCache.index === index;
+      const isCurrent = () => generation === searchIndexPersistenceGeneration && searchIndexCache.books === books && searchIndexCache.index === index && hostCatalogSnapshotCommitted() && recordMatchesCatalogSnapshot(index);
       const data = await serializeSearchIndexCooperatively(index, books, isCurrent);
       if (!data || !isCurrent()) return false;
       const serialized = {
-        key: 'searchIndex', version: 9, savedAt: Date.now(), bookCount: books.length, sourceTitleLayout: index.sourceTitleLayout, pluginReleaseVersion: index.pluginReleaseVersion,
+        ...storedIndexSnapshotMetadata(index), key: 'searchIndex', version: 9, savedAt: Date.now(), bookCount: books.length, sourceTitleLayout: index.sourceTitleLayout, pluginReleaseVersion: index.pluginReleaseVersion,
         data
       };
       const { main: record, short: shortRecord } = splitSearchIndexRecord(serialized);
-      const storedRecord = await compressIndexRecord(record);
-      const storedShortRecord = await compressIndexRecord(shortRecord);
+      await accountStoredIndexMemory(record, { optional: true, isCurrent });
+      await accountStoredIndexMemory(shortRecord, { optional: true, isCurrent });
+      if (!isCurrent()) return false;
+      const storedRecord = await compressIndexRecord(record, { isCurrent });
+      if (!isCurrent()) return false;
+      const storedShortRecord = await compressIndexRecord(shortRecord, { isCurrent });
       diagLog('index_persist_prepared', { index: 'search', catalogueBooks: books.length, recordVersion: record.version,
         rawBytes: storedRecord.rawPayloadBytes ?? null, rawBytesEncoding: 'serialized-payload', compressedBytes: storedRecord?.compressedData?.byteLength ?? null,
         shortRawPayloadBytes: storedShortRecord.rawPayloadBytes ?? null, shortCompressedBytes: storedShortRecord?.compressedData?.byteLength ?? null,
@@ -5982,7 +6527,7 @@
       void refreshIndexSizes();
       return true;
     } catch (error) { diagLog('error', { area: 'search-index-persist', message: String(error?.message || error) }); console.warn('[book-catalog] search index persistence failed', error); return false; }
-    finally { try { db?.close(); } catch (_) {} }
+    finally { try { db?.close(); } catch (_) {} releaseIndex(); syncCatalogMemoryBudget(); }
   }
 
   const SEARCH_INDEX_FIELDS = ['title', 'author', 'topics', 'printingYear', 'repository', 'type', 'publisher', 'printingPlace', 'path', 'note', 'extraTitles', 'serialNumber'];
@@ -6001,7 +6546,7 @@
       topics: normalizeText(clean(book?.topics)),
       printingYear: normalizeText(clean(book?.printingYear)),
       repository: normalizeText([book?.repository, repositoryLabel(book)].filter(Boolean).join(' ')),
-      type: normalizeText([book?.type, displayFileType(book)].filter(Boolean).join(' ')),
+      type: normalizeText([book?.type, displayFileType(book?.type)].filter(Boolean).join(' ')),
       publisher: normalizeText(clean(book?.publisher)),
       printingPlace: normalizeText(clean(book?.printingPlace)),
       path: normalizeText(clean(book?.path)),
@@ -6011,16 +6556,22 @@
     };
   }
 
-  async function buildSearchIndex(books, cacheOwner) {
+  async function buildSearchIndex(books, cacheOwner, options = {}) {
+    if (!options.task) {
+      const key = catalogSnapshotTaskKey('build:search', books); cacheOwner.taskKey = key;
+      return runCatalogHeavyTask(key, task => buildSearchIndex(books, cacheOwner, { ...options, task }),
+        { ...options, isCurrent: () => books === combinedBooks() && searchIndexCache === cacheOwner });
+    }
+    const task = options.task;
     const diagBuildStarted = searchDiagNow(); const diagBuildWall = Date.now();
     let diagIndexedFields = 0; let diagUniqueTokens = 0;
     diagLog('index_build_start', { index: 'search', catalogueBooks: books.length, batchSize: SEARCH_INDEX_BATCH_SIZE, fields: SEARCH_INDEX_FIELDS.slice(), reason: cacheOwner === searchIndexCache ? 'ensureSearchIndex' : 'owner-changed' });
     // Let the first render complete before doing any index work.
-    await delay(0);
+    await catalogTaskCheckpoint(task);
     if (searchIndexCache !== cacheOwner) return null;
     // Build positions from the outset, then compact each completed posting in
     // place. Persistence does not need a second graph of book-object postings.
-    const index = { fields: new Map(), grams: new Map(), shortGrams: new Map(), shortAnyBooks: new Map(), editionGroups: new Map(), order: new Map(), tokenDictionary: [], bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, sourceTitleLayout: SOURCE_TITLE_LAYOUT };
+    const index = { ...indexSnapshotMetadata(books), partial: false, fields: new Map(), grams: new Map(), shortGrams: new Map(), shortAnyBooks: new Map(), editionGroups: new Map(), order: new Map(), tokenDictionary: [], bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, sourceTitleLayout: SOURCE_TITLE_LAYOUT };
     const tokenIds = new Map();
     const tokenId = token => {
       let id = tokenIds.get(token);
@@ -6099,11 +6650,12 @@
           directBooks.push(i);
         }
         if ((i - start) % 16 === 15 && searchDiagNow() >= deadline) {
-          await yieldCatalogThread(); deadline = searchDiagNow() + 8;
+          await catalogTaskCheckpoint(task); deadline = searchDiagNow() + 8;
         }
       }
+      task.accountMemory?.(256 + end * 48 + diagIndexedFields * 128 + diagUniqueTokens * 24 + index.tokenDictionary.length * 96);
       // Small batches yield frequently so indexing cannot monopolize the UI thread.
-      await delay(0);
+      await catalogTaskCheckpoint(task);
     }
     let packed = 0;
     const compactMap = async (map, sort = false) => {
@@ -6111,7 +6663,7 @@
         const values = Uint32Array.from(posting);
         if (sort) values.sort();
         map.set(key, values);
-        if (++packed % 256 === 0) await yieldCatalogThread();
+        if (++packed % 256 === 0) await catalogTaskCheckpoint(task);
       }
     };
     for (const map of index.fields.values()) await compactMap(map);
@@ -6125,8 +6677,10 @@
     // cache moved on. The caller will compare the current snapshot before using
     // it; importantly, this completed build is no longer mistaken for a failed
     // build and thrown away mid-way through a long background refresh.
+    await accountSearchIndexMemory(index, { task });
     cacheOwner.index = index;
     cacheOwner.bookCount = books.length;
+    syncCatalogMemoryBudget();
     const diagBuildElapsed = searchDiagNow() - diagBuildStarted;
     diagLog('index_build_complete', { index: 'search', catalogueBooks: books.length, elapsedMs: +diagBuildElapsed.toFixed(3), wallMs: Date.now() - diagBuildWall, booksPerSecond: diagBuildElapsed > 0 ? Math.round(books.length / (diagBuildElapsed / 1000)) : null, indexedBookFields: diagIndexedFields, uniqueTokenCountByBookField: diagUniqueTokens, distinctTokensByField: Object.fromEntries([...index.fields].map(([field, map]) => [field, map.size])), trigramCountByField: Object.fromEntries([...index.grams].map(([field, map]) => [field, map.size])), shortGramCountByField: Object.fromEntries([...index.shortGrams].map(([field, map]) => [field, map.size])), editionGroups: index.editionGroups.size, persistScheduled: searchIndexCache === cacheOwner });
     if (searchIndexCache === cacheOwner) {
@@ -6134,74 +6688,6 @@
       void searchIndexPersistPromise;
     }
     return index;
-  }
-
-  function indexedBooksForWord(tokenIndex, queryWord, gramIndex, shortGramIndex, books, tokenDictionary = null) {
-    if (!tokenIndex || !queryWord) return null;
-    const maps = typeof tokenIndex.get === 'function' ? [tokenIndex] : [...tokenIndex];
-    const gramMaps = gramIndex ? (typeof gramIndex.get === 'function' ? [gramIndex] : [...gramIndex]) : [];
-    const shortMaps = shortGramIndex ? (typeof shortGramIndex.get === 'function' ? [shortGramIndex] : [...shortGramIndex]) : [];
-    const found = new Set();
-    const addPosting = postings => {
-      if (postings instanceof Uint32Array) {
-        for (let i = 0; i < postings.length; i++) { const book = books?.[postings[i]]; if (book) found.add(book); }
-      } else if (postings) { for (const book of postings) if (book) found.add(book); }
-    };
-    const addTokensForGrams = (mapIndex, byGram, grams) => {
-      const lists = grams.map(gram => byGram.get(gram));
-      if (lists.some(list => !list)) return;
-      const sizeOf = list => list instanceof Uint32Array ? list.length : list.size;
-      lists.sort((a, b) => sizeOf(a) - sizeOf(b));
-      const seed = lists[0];
-      const numericIds = seed instanceof Uint32Array;
-      let candidates = numericIds ? Array.from(seed) : new Set(seed);
-      const hasCandidates = () => numericIds ? candidates.length > 0 : candidates.size > 0;
-      for (let i = 1; i < lists.length && hasCandidates(); i++) {
-        const list = lists[i];
-        if (numericIds) candidates = candidates.filter(value => shortPostingContains(list, value));
-        else for (const value of candidates) if (!list.has(value)) candidates.delete(value);
-      }
-      for (const value of candidates) {
-        const token = typeof value === 'number' ? tokenDictionary?.[value] : value;
-        if (typeof token === 'string' && token.includes(queryWord)) addPosting(maps[mapIndex].get(token));
-      }
-    };
-    const chars = Array.from(queryWord);
-    if (chars.length >= 3 && gramMaps.length === maps.length) {
-      const grams = new Set();
-      for (let i = 0; i <= chars.length - 3; i += 1) grams.add(chars.slice(i, i + 3).join(''));
-      for (let mapIndex = 0; mapIndex < maps.length; mapIndex++) addTokensForGrams(mapIndex, gramMaps[mapIndex], [...grams]);
-      return found;
-    }
-    if (shortMaps.length === maps.length) {
-      const grams = chars.length === 1 ? [chars[0]] : Array.from({ length: chars.length - 1 }, (_, i) => chars[i] + chars[i + 1]);
-      for (let mapIndex = 0; mapIndex < maps.length; mapIndex++) addTokensForGrams(mapIndex, shortMaps[mapIndex], grams);
-      return found;
-    }
-    for (let mapIndex = 0; mapIndex < maps.length; mapIndex++) {
-      for (const [token, postings] of maps[mapIndex]) if (token.includes(queryWord)) addPosting(postings);
-    }
-    return found;
-  }
-
-  function indexedCandidatesForValue(tokenIndex, value, gramIndex, shortGramIndex, books, tokenDictionary = null) {
-    const words = normalizeText(value).split(' ').filter(Boolean);
-    if (!words.length) return null;
-    const postingSets = [];
-    for (const word of words) {
-      const matches = indexedBooksForWord(tokenIndex, word, gramIndex, shortGramIndex, books, tokenDictionary);
-      if (!matches) return null;
-      postingSets.push(matches);
-    }
-    // Intersect the rarest term first. This preserves exact AND semantics while
-    // avoiding repeated scans of a very common first word.
-    postingSets.sort((a, b) => a.size - b.size);
-    let candidates = new Set(postingSets[0]);
-    for (let i = 1; i < postingSets.length && candidates.size; i++) {
-      const matches = postingSets[i];
-      for (const book of candidates) if (!matches.has(book)) candidates.delete(book);
-    }
-    return candidates;
   }
 
   function shortPostingContains(postings, value) {
@@ -6245,66 +6731,15 @@
     return postings;
   }
 
-  function partialIndexCandidatesForWord(books, word, index) {
-    const lists = shortSearchPostingLists({ clauses: [{ kind: 'text', value: word }] }, index);
-    return lists ? searchCandidatesFromPostings(books, lists) : new Set();
-  }
-
-  function partialIndexSearchCandidates(books, query, index) {
-    if (!index?.partial || index.bookCount !== books.length || !query?.clauses?.length) return null;
-    const lists = shortSearchPostingLists(query, index);
-    // Intersect all positive clauses/words as numeric positions before making
-    // a single object Set. Long substrings still receive exact verification.
-    return lists ? searchCandidatesFromPostings(books, lists) : null;
-  }
-
-
   function indexedSearchCandidates(books, query, index) {
+    // Compatibility adapter for callers that explicitly request book records.
+    // Production query collection keeps the positions numeric through row lookup.
     if (!index || index.bookCount !== books.length || !query?.clauses?.length) return null;
-    if (index.partial) return partialIndexSearchCandidates(books, query, index);
-    const candidateSets = [];
-    for (const clause of query.clauses) {
-      // Negative/missing checks and year ranges need the complete set to retain
-      // their exact semantics; other clauses can safely narrow candidates.
-      if (clause.kind === 'not' || clause.kind === 'missing' ||
-          (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) continue;
-      const normalizedWords = normalizeText(clause.value).split(' ').filter(Boolean);
-      let clauseCandidates = null;
-      // Fast path for ordinary one/two-character searches: use precomputed
-      // direct book postings rather than expanding token postings each time.
-      if (clause.kind !== 'field' && normalizedWords.length === 1 && Array.from(normalizedWords[0]).length <= 2) {
-        const directPosting = index.shortAnyBooks.get(normalizedWords[0]);
-        if (index.partial && directPosting) {
-          const resolved = new Set();
-          for (let i = 0; i < directPosting.length; i += 1) {
-            const book = books[directPosting[i]];
-            if (book) resolved.add(book);
-          }
-          clauseCandidates = resolved;
-        } else if (directPosting instanceof Uint32Array) {
-          const resolved = new Set();
-          for (let i = 0; i < directPosting.length; i++) { const book = books[directPosting[i]]; if (book) resolved.add(book); }
-          clauseCandidates = resolved;
-        } else clauseCandidates = directPosting || new Set();
-      } else {
-        const tokenIndex = clause.kind === 'field' ? index.fields.get(clause.field) : [...index.fields.values()];
-        const gramIndex = clause.kind === 'field' ? index.grams.get(clause.field) : [...index.grams.values()];
-        const shortGramIndex = clause.kind === 'field' ? index.shortGrams.get(clause.field) : [...index.shortGrams.values()];
-        clauseCandidates = indexedCandidatesForValue(tokenIndex, clause.value, gramIndex, shortGramIndex, books, index.tokenDictionary);
-      }
-      if (clauseCandidates === null) continue;
-      // shortAnyBooks postings are shared index sets; never mutate the index
-      // while intersecting a query's candidate set.
-      candidateSets.push(clauseCandidates);
-    }
-    if (!candidateSets.length) return null;
-    candidateSets.sort((a, b) => a.size - b.size);
-    const candidates = new Set(candidateSets[0]);
-    for (let i = 1; i < candidateSets.length && candidates.size; i++) {
-      const matches = candidateSets[i];
-      for (const book of candidates) if (!matches.has(book)) candidates.delete(book);
-    }
-    return candidates;
+    const scratch = queryScratchPool.session();
+    try {
+      const positions = BookCatalogQuery.runSync(numericSearchCandidatePositions(books, query, scratch, true, index));
+      return positions === null ? null : new Set(Array.from(positions, position => books[position]));
+    } finally { scratch.close(); scheduleCatalogMemorySync(); }
   }
 
   let startupIndexBuildGeneration = 0;
@@ -6434,23 +6869,21 @@
     const existing = searchIndexCache;
     const currentCount = books.length;
 
-    if (!options.forceRebuild && existing.invalidForBooks && existing.bookCount === currentCount) {
-      existing.invalidForBooks = books; existing.books = books; return Promise.resolve(null);
-    }
     if (!options.forceRebuild && existing.promise && (existing.bookCount ?? existing.books?.length) === currentCount &&
-        indexRecordMatchesRelease(existing, 'searchIndex', { log: false }) && (!existing.shortOnly || options.shortOnly)) {
+        indexRecordMatchesRelease(existing, 'searchIndex', { log: false, books }) && (!existing.shortOnly || options.shortOnly)) {
       // Do not change a build's source array while it still produces positions.
+      if (searchInProgress && existing.taskKey) catalogHeavyScheduler.promote(existing.taskKey);
       return existing.promise.then(index => existing.books === books ? index : ensureSearchIndex(books, options));
     }
 
-    // Reuse only this plugin release and book count. These O(1) checks do not
-    // scan catalogue identities or add fingerprints to the persisted index.
-    if (!options.forceRebuild && existing.index && indexRecordMatchesRelease(existing.index, 'searchIndex', { log: false }) && !indexNeedsTitleRepair(existing.index) &&
+    // Reuse only the committed semantic snapshot. Release/CSS changes never
+    // affect this O(1) compatibility check.
+    if (!options.forceRebuild && existing.index && indexRecordMatchesRelease(existing.index, 'searchIndex', { log: false, books }) && !indexNeedsTitleRepair(existing.index) &&
         (existing.index.bookCount ?? existing.books?.length) === currentCount &&
         (!existing.index.partial || options.shortOnly)) {
       if (existing.books && existing.books !== books) {
         searchIndexPersistenceGeneration += 1;
-        const owner = { books, bookCount: currentCount, pluginReleaseVersion: PLUGIN_RELEASE_VERSION,
+        const owner = { ...indexSnapshotMetadata(books), books, bookCount: currentCount, pluginReleaseVersion: PLUGIN_RELEASE_VERSION,
           index: null, promise: null, shortOnly: Boolean(existing.index.partial) };
         searchIndexCache = owner;
         owner.promise = rebindSearchIndexBooks(existing.index, existing.books, books).then(rebound => {
@@ -6463,13 +6896,14 @@
         return owner.promise;
       }
       existing.books = books;
+      catalogMemoryBudget.touch('index:search');
       return Promise.resolve(existing.index);
     }
     if (!options.forceRebuild && existing.index?.partial && existing.books !== books &&
-        existing.index.bookCount === currentCount && !options.shortOnly) {
+        existing.index.bookCount === currentCount && recordMatchesCatalogSnapshot(existing.index, books) && !options.shortOnly) {
       return ensureSearchIndex(books, { ...options, shortOnly: true }).then(index => index ? ensureSearchIndex(books, options) : null);
     }
-    const owner = { books, bookCount: currentCount, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, index: null, promise: null, bookKeys: null, shortOnly: Boolean(options.shortOnly) };
+    const owner = { ...indexSnapshotMetadata(books), books, bookCount: currentCount, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, index: null, promise: null, bookKeys: null, shortOnly: Boolean(options.shortOnly) };
     searchIndexCache = owner;
     owner.promise = (async () => {
       if (!options.forceRebuild) {
@@ -6492,9 +6926,10 @@
           }
           const restoreElapsedMs = searchDiagNow() - restoreStartedAt;
           if (searchIndexCache !== owner) return null;
-          if (restored && indexRecordMatchesRelease(restored, 'searchIndex', { log: false }) && !indexNeedsTitleRepair(restored)) {
+          if (restored && indexRecordMatchesRelease(restored, 'searchIndex', { log: false, books }) && !indexNeedsTitleRepair(restored)) {
             owner.index = restored;
             owner.bookCount = restored.bookCount;
+            syncCatalogMemoryBudget();
             diagLog('index_restore_complete', { index: options.shortOnly ? 'search-short' : 'search', catalogueBooks: books.length, storedBookCount: restoreRecord?.bookCount ?? null, recordVersion: restoreRecord?.version ?? null, compressedBytes: restoreRecord?.compressedData?.byteLength ?? null, restored: true, partial: Boolean(restored.partial), elapsedMs: +restoreElapsedMs.toFixed(3), postingKeyCountByField: Object.fromEntries([...restored.fields].map(([field, map]) => [field, map.size])), distinctTokensByField: Object.fromEntries([...restored.fields].map(([field, map]) => [field, map.size])), trigramCountByField: Object.fromEntries([...restored.grams].map(([field, map]) => [field, map.size])), shortPostingKeys: restored.shortAnyBooks.size });
             if (!options.shortOnly && restoreRecord.version < 9) {
               const migrate = callback => {
@@ -6525,8 +6960,9 @@
   }
 
   function buildAuthorIndex(books) {
-    const index = new Map();
+    const index = new Map(); index.estimateMemoryBytes = 256;
     index.pluginReleaseVersion = PLUGIN_RELEASE_VERSION;
+    Object.assign(index, indexSnapshotMetadata(books));
     index.bookCount = books.length;
     for (const book of books) {
       const names = [clean(book?.author), ...parseCatalogList(book?.additionalAuthors)].filter(Boolean);
@@ -6536,8 +6972,8 @@
         if (!key || seenInBook.has(key)) continue;
         seenInBook.add(key);
         let entry = index.get(key);
-        if (!entry) { entry = { name, books: [] }; index.set(key, entry); }
-        entry.books.push(book);
+        if (!entry) { entry = { name, books: [] }; index.set(key, entry); index.estimateMemoryBytes += 160 + String(key).length * 2 + String(entry.name).length * 2; }
+        entry.books.push(book); index.estimateMemoryBytes += 8;
       }
     }
     // Keep each posting list in final display order. Opening an author then only
@@ -6553,16 +6989,17 @@
   }
 
   const derivedIndexRestorePromises = new Map();
-  async function ensureDerivedIndexesRestored(kind) {
+  async function ensureDerivedIndexesRestored(kind, options = {}) {
     // Restore only the requested related index. The catalogue warmup serializes
     // these large restores to avoid CPU contention with the renderer.
     if (kind !== 'topics' && kind !== 'authors') {
-      await Promise.all(['topics', 'authors'].map(indexKind => ensureDerivedIndexesRestored(indexKind)));
+      await Promise.all(['topics', 'authors'].map(indexKind => ensureDerivedIndexesRestored(indexKind, options)));
       return;
     }
     const key = kind;
+    if (options.optional === false) catalogHeavyScheduler.promote(catalogSnapshotTaskKey(`restore:related:${key}`, combinedBooks()));
     if (derivedIndexRestorePromises.has(key)) return derivedIndexRestorePromises.get(key);
-    const promise = restoreDerivedIndexes(key);
+    const promise = restoreDerivedIndexes(key, options);
     derivedIndexRestorePromises.set(key, promise);
     try { return await promise; }
     finally { if (derivedIndexRestorePromises.get(key) === promise) derivedIndexRestorePromises.delete(key); }
@@ -6582,7 +7019,7 @@
           ready?.bookCount === combinedBooks().length && indexRecordMatchesRelease(ready, `${kind}Index`, { log: false }) ? ready : null;
       }
     };
-    if (derivedIndexBuilds.has(kind)) return awaitBuildForDialog(derivedIndexBuilds.get(kind));
+    if (derivedIndexBuilds.has(kind)) { catalogHeavyScheduler.promote(catalogSnapshotTaskKey(`build:related:${kind}`, combinedBooks())); return awaitBuildForDialog(derivedIndexBuilds.get(kind)); }
     catalogDerivedCache[cacheKey] = null;
 
     // Do not run a 254k-book direct scan while the persisted positional index is
@@ -6590,12 +7027,12 @@
     // the first topic dialog take ~20 seconds even though its index was ready
     // after ~10 seconds. Wait for this one index only, then use it immediately.
     const restoreStartedAt = searchDiagNow();
-    await ensureDerivedIndexesRestored(kind);
+    await ensureDerivedIndexesRestored(kind, { optional: false, priority: 10 });
     let restored = catalogDerivedCache[cacheKey] || null;
     if (!restored && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.[kind] !== false) {
       // A release mismatch is rebuilt automatically; do not silently replace
       // the index with repeated full-catalogue scans on each dialog opening.
-      restored = await awaitBuildForDialog(buildAndPersistDerivedIndex(kind));
+      restored = await awaitBuildForDialog(buildAndPersistDerivedIndex(kind, { optional: false, priority: 10 }));
     }
     diagLog('related_index_ready_for_dialog', {
       index: kind,
@@ -6606,10 +7043,16 @@
     return restored;
   }
 
-  async function findBooksForAuthorDirect(author, generation) {
-    const startedAt = searchDiagNow();
+  async function findBooksForAuthorDirect(author, generation, task = null) {
     const books = combinedBooks();
     const key = normalizeAuthorKey(author);
+    if (!task) {
+      try { return await runCatalogHeavyTask(catalogSnapshotTaskKey(`lookup:author:direct:${generation}:${key}`, books),
+        task => findBooksForAuthorDirect(author, generation, task), { optional: false, priority: 10,
+          isCurrent: () => generation === authorDialogGeneration && books === combinedBooks() }); }
+      catch (error) { if (error?.name === 'AbortError') return []; throw error; }
+    }
+    const startedAt = searchDiagNow();
     const matches = [];
     for (let start = 0; start < books.length; start += 5000) {
       const stop = Math.min(start + 5000, books.length);
@@ -6618,9 +7061,10 @@
         if ([clean(book?.author), ...parseCatalogList(book?.additionalAuthors)].some(name => normalizeAuthorKey(name) === key)) matches.push(book);
       }
       if (generation !== authorDialogGeneration) return [];
-      if (stop < books.length) await new Promise(resolve => setTimeout(resolve, 0));
+      task.accountMemory?.(256 + matches.length * 8);
+      if (stop < books.length) await catalogTaskCheckpoint(task);
     }
-    const ordered = await sortBookListAsyncForIndex(matches);
+    const ordered = await sortBookListAsyncForIndex(matches, null, null, task);
     diagLog('related_direct_lookup', { index: 'authors', value: clean(author), scannedBooks: books.length, matchedBooks: ordered.length, elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
     return ordered;
   }
@@ -6631,8 +7075,9 @@
   }
 
   function buildTopicIndex(books) {
-    const index = new Map();
+    const index = new Map(); index.estimateMemoryBytes = 256;
     index.pluginReleaseVersion = PLUGIN_RELEASE_VERSION;
+    Object.assign(index, indexSnapshotMetadata(books));
     index.bookCount = books.length;
     for (const book of books) {
       const seenInBook = new Set();
@@ -6641,8 +7086,8 @@
         if (!key || seenInBook.has(key)) continue;
         seenInBook.add(key);
         let entry = index.get(key);
-        if (!entry) { entry = { name: topic, books: [] }; index.set(key, entry); }
-        entry.books.push(book);
+        if (!entry) { entry = { name: topic, books: [] }; index.set(key, entry); index.estimateMemoryBytes += 160 + String(key).length * 2 + String(entry.name).length * 2; }
+        entry.books.push(book); index.estimateMemoryBytes += 8;
       }
     }
     // Topic lists are pre-ordered once while building the index, including the
@@ -6657,10 +7102,16 @@
     return catalogDerivedCache.topicIndex;
   }
 
-  async function findBooksForTopicDirect(topic, generation) {
-    const startedAt = searchDiagNow();
+  async function findBooksForTopicDirect(topic, generation, task = null) {
     const books = combinedBooks();
     const key = canonicalTopicKey(topic);
+    if (!task) {
+      try { return await runCatalogHeavyTask(catalogSnapshotTaskKey(`lookup:topic:direct:${generation}:${key}`, books),
+        task => findBooksForTopicDirect(topic, generation, task), { optional: false, priority: 10,
+          isCurrent: () => generation === topicDialogGeneration && books === combinedBooks() }); }
+      catch (error) { if (error?.name === 'AbortError') return []; throw error; }
+    }
+    const startedAt = searchDiagNow();
     const matches = [];
     for (let start = 0; start < books.length; start += 5000) {
       const stop = Math.min(start + 5000, books.length);
@@ -6668,9 +7119,10 @@
         if (splitTopics(books[i]?.topics).some(value => canonicalTopicKey(value) === key)) matches.push(books[i]);
       }
       if (generation !== topicDialogGeneration) return [];
-      if (stop < books.length) await new Promise(resolve => setTimeout(resolve, 0));
+      task.accountMemory?.(256 + matches.length * 8);
+      if (stop < books.length) await catalogTaskCheckpoint(task);
     }
-    const ordered = await sortBookListAsyncForIndex(matches, topic);
+    const ordered = await sortBookListAsyncForIndex(matches, topic, null, task);
     diagLog('related_direct_lookup', { index: 'topics', value: clean(topic), scannedBooks: books.length, matchedBooks: ordered.length, elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
     return ordered;
   }
@@ -6682,12 +7134,12 @@
   // Repository postings are kept in memory beside topic/author postings. The key
   // matches the exact label used by repository visibility and the main catalogue.
   function buildRepositoryIndex(books) {
-    const index = new Map();
+    const index = new Map(); index.estimateMemoryBytes = 256;
     for (const book of books) {
       const name = repositoryKey(book);
       let entry = index.get(name);
-      if (!entry) { entry = { name, books: [] }; index.set(name, entry); }
-      entry.books.push(book);
+      if (!entry) { entry = { name, books: [] }; index.set(name, entry); index.estimateMemoryBytes += 160 + String(name).length * 4; }
+      entry.books.push(book); index.estimateMemoryBytes += 8;
     }
     return index;
   }
@@ -6704,8 +7156,9 @@
   // while a newer catalogue snapshot is indexed.
   const DERIVED_INDEX_CHUNK_SIZE = 1200;
   const yieldToUi = () => new Promise(resolve => setTimeout(resolve, 0));
-  async function sortBookListAsyncForIndex(books, topicName = null, sortKeys = null) {
+  async function sortBookListAsyncForIndex(books, topicName = null, sortKeys = null, task = null) {
     if (books.length < 2) return books.slice();
+    task?.accountMemory?.(256 + books.length * 768);
     const decorated = new Array(books.length);
     for (let index = 0; index < books.length; index += 1) {
       const book = books[index];
@@ -6715,7 +7168,7 @@
         sortKeys?.set(book, keys);
       }
       decorated[index] = { book, index, title: keys.title, identity: keys.identity, repositorySort: repositorySortInfo(book) };
-      if (index && index % 1200 === 0) await yieldToUi();
+      if (index && index % 1200 === 0) await catalogTaskCheckpoint(task);
     }
     const compare = (a, b) => {
       const primary = catalogCompare(a.title, b.title);
@@ -6731,7 +7184,7 @@
         let i = left, j = mid, out = left;
         while (i < mid && j < right) {
           target[out++] = compare(source[i], source[j]) <= 0 ? source[i++] : source[j++];
-          if (++operations % 5000 === 0) await yieldToUi();
+          if (++operations % 5000 === 0) await catalogTaskCheckpoint(task);
         }
         while (i < mid) target[out++] = source[i++];
         while (j < right) target[out++] = source[j++];
@@ -6744,16 +7197,20 @@
       const preferred = [], remainder = [];
       for (let i = 0; i < ordered.length; i += 1) {
         (key && normalizeText(ordered[i]?.title).startsWith(key) ? preferred : remainder).push(ordered[i]);
-        if (i && i % 5000 === 0) await yieldToUi();
+        if (i && i % 5000 === 0) await catalogTaskCheckpoint(task);
       }
       ordered = preferred.concat(remainder);
     }
     return ordered;
   }
 
-  async function buildDerivedIndexChunked(kind, books) {
-    const index = new Map();
+  async function buildDerivedIndexChunked(kind, books, options = {}) {
+    if (!options.task) return runCatalogHeavyTask(catalogSnapshotTaskKey(`build:related-map:${kind}`, books),
+      task => buildDerivedIndexChunked(kind, books, { ...options, task }), { ...options, isCurrent: () => books === combinedBooks() });
+    const task = options.task;
+    const index = new Map(); index.estimateMemoryBytes = 256;
     index.pluginReleaseVersion = PLUGIN_RELEASE_VERSION;
+    Object.assign(index, indexSnapshotMetadata(books));
     index.bookCount = books.length;
     // Catalogue labels repeat across many physical editions. These bounded,
     // build-only caches avoid repeating normalization and list parsing without
@@ -6783,21 +7240,23 @@
           if (!key || seen.has(key)) continue;
           seen.add(key);
           let entry = index.get(key);
-          if (!entry) { entry = { name: value, books: [] }; index.set(key, entry); }
-          entry.books.push(book);
+          if (!entry) { entry = { name: value, books: [] }; index.set(key, entry); index.estimateMemoryBytes += 160 + String(key).length * 2 + String(entry.name).length * 2; }
+          entry.books.push(book); index.estimateMemoryBytes += 8;
         }
       }
-      if (stop < books.length) await yieldToUi();
+      task.accountMemory?.(index.estimateMemoryBytes);
+      if (stop < books.length) await catalogTaskCheckpoint(task);
     }
     labels.clear(); lists.clear();
     const sortKeys = new WeakMap();
     let sliceStartedAt = searchDiagNow();
     for (const entry of index.values()) {
-      entry.books = await sortBookListAsyncForIndex(entry.books, kind === 'topics' ? entry.name : null, sortKeys);
+      task.accountMemory?.(index.estimateMemoryBytes + entry.books.length * 320);
+      entry.books = await sortBookListAsyncForIndex(entry.books, kind === 'topics' ? entry.name : null, sortKeys, task);
       // Hundreds of tiny lists fit in a single slice; large lists still yield
       // during decoration, comparison and the topic-prefix partition above.
       if (searchDiagNow() - sliceStartedAt >= 8) {
-        await yieldToUi();
+        await catalogTaskCheckpoint(task);
         sliceStartedAt = searchDiagNow();
       }
     }
@@ -6825,7 +7284,10 @@
   let relatedIndexCompactionQueue = Promise.resolve();
   const relatedIndexCompactions = new Set();
 
-  async function compactRelatedIndexRecord(key, record) {
+  async function compactRelatedIndexRecord(key, record, options = {}) {
+    if (!options.task) return runCatalogHeavyTask(`compact:related:${key}:${record.savedAt}`,
+      task => compactRelatedIndexRecord(key, record, { ...options, task }), { ...options, optional: true, isCurrent: () => recordMatchesCatalogSnapshot(record) });
+    const task = options.task;
     const entries = new Array(record.entries.length);
     for (let start = 0; start < entries.length; start += 800) {
       const end = Math.min(start + 800, entries.length);
@@ -6836,22 +7298,25 @@
         const normalized = item?.[2] || (key === 'topics' ? canonicalTopicKey(name) : normalizeAuthorKey(name));
         entries[i] = [name, positions instanceof Uint32Array ? positions : Uint32Array.from(positions), normalized];
       }
-      if (end < entries.length) await yieldToUi();
+      if (end < entries.length) await catalogTaskCheckpoint(task);
     }
     // Membership and display order are sufficient to restore a related index.
     // Per-book titles, authors, topics and JSON fingerprints duplicated most of
     // the catalogue in BOTH records, despite bookCount-only cache validation.
     return { key: `${key}Index`, version: DERIVED_INDEX_VERSION, savedAt: record.savedAt,
-      bookCount: record.bookCount, pluginReleaseVersion: record.pluginReleaseVersion, format: 'related-positions-v3', entries };
+      ...storedIndexSnapshotMetadata(record), bookCount: record.bookCount, pluginReleaseVersion: record.pluginReleaseVersion, format: 'related-positions-v3', entries };
   }
 
-  async function buildCompactDerivedIndex(key, books) {
-    const index = await buildDerivedIndexChunked(key, books);
+  async function buildCompactDerivedIndex(key, books, options = {}) {
+    if (!options.task) return runCatalogHeavyTask(catalogSnapshotTaskKey(`build:related:${key}`, books),
+      task => buildCompactDerivedIndex(key, books, { ...options, task }), { ...options, isCurrent: () => books === combinedBooks() });
+    const task = options.task;
+    const index = await buildDerivedIndexChunked(key, books, { task });
     const positions = new Map();
     for (let start = 0; start < books.length; start += 5000) {
       const end = Math.min(start + 5000, books.length);
       for (let i = start; i < end; i++) positions.set(books[i], i);
-      if (end < books.length) await yieldToUi();
+      if (end < books.length) await catalogTaskCheckpoint(task);
     }
     const entries = [];
     let visited = 0;
@@ -6859,10 +7324,10 @@
       const posting = new Uint32Array(entry.books.length);
       for (let i = 0; i < posting.length; i++) posting[i] = positions.get(entry.books[i]);
       entries.push([entry.name, posting, normalized]);
-      if (++visited % 400 === 0) await yieldToUi();
+      if (++visited % 400 === 0) await catalogTaskCheckpoint(task);
     }
     return { index, record: { key: `${key}Index`, version: DERIVED_INDEX_VERSION, savedAt: Date.now(),
-      bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, format: 'related-positions-v3', entries } };
+      ...indexSnapshotMetadata(books), bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, format: 'related-positions-v3', entries } };
   }
 
   function scheduleRelatedIndexCompaction(key, storedRecord, record, books, cache) {
@@ -6871,7 +7336,7 @@
     if (relatedIndexCompactions.has(migrationKey)) return;
     relatedIndexCompactions.add(migrationKey);
     // Do not retain the old bookMeta while waiting for idle time.
-    const source = { savedAt: record.savedAt, bookCount: record.bookCount, pluginReleaseVersion: record.pluginReleaseVersion, entries: record.entries };
+    const source = { ...storedIndexSnapshotMetadata(record), savedAt: record.savedAt, bookCount: record.bookCount, pluginReleaseVersion: record.pluginReleaseVersion, entries: record.entries };
     const previousVersion = storedRecord.version;
     const previousFormat = storedRecord.storageFormat;
     const oldBytes = storedRecord.compressedData?.byteLength ?? null;
@@ -6911,7 +7376,7 @@
           diagLog('index_compaction_complete', { index: key, fromVersion: previousVersion, toVersion: DERIVED_INDEX_VERSION,
             bookCount: books.length, previousCompressedBytes: oldBytes, compressedBytes: newBytes,
             savedBytes: oldBytes === null ? null : oldBytes - newBytes, rawPayloadBytes: packed.rawPayloadBytes ?? null,
-            elapsedMs: +(searchDiagNow() - startedAt).toFixed(3), validation: 'plugin-release-and-bookCount', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
+            elapsedMs: +(searchDiagNow() - startedAt).toFixed(3), validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
           void refreshIndexSizes();
         } catch (error) { diagLog('index_compaction_failed', { index: key, message: String(error?.message || error) }); }
         finally { try { db?.close(); } catch (_) {} relatedIndexCompactions.delete(migrationKey); }
@@ -6933,10 +7398,10 @@
       diagLog('index_build_start', { index: key, catalogueBooks: books.length, reason: 'buildAndPersistDerivedIndex' });
       let db;
       const updateStartedAt = searchDiagNow();
-      const { index, record } = await buildCompactDerivedIndex(key, books);
+      const { index, record } = await buildCompactDerivedIndex(key, books, options);
       const updateMs = searchDiagNow() - updateStartedAt;
       const compressStartedAt = searchDiagNow();
-      const storedRecord = await compressIndexRecord(record);
+      const storedRecord = await compressIndexRecord(record, options);
       const compressMs = searchDiagNow() - compressStartedAt;
       // Publish only after the complete new index is ready; readers keep using
       // the previous in-memory index while this transaction is being prepared.
@@ -6945,6 +7410,7 @@
         return null;
       }
       if (key === 'topics') catalogDerivedCache.topicIndex = index; else catalogDerivedCache.authorIndex = index;
+      syncCatalogMemoryBudget();
       db = null;
       const writeStartedAt = searchDiagNow();
       try {
@@ -6988,15 +7454,21 @@
       scheduleShortSearchWarmup();
     }
   }
-  async function restoreDerivedIndexes(onlyKey = null) {
+  async function restoreDerivedIndexes(onlyKey = null, options = {}) {
+    if (!options.task) {
+      const source = combinedBooks();
+      return runCatalogHeavyTask(catalogSnapshotTaskKey(`restore:related:${onlyKey || 'all'}`, source),
+        task => restoreDerivedIndexes(onlyKey, { ...options, task }), { ...options, isCurrent: () => source === combinedBooks() });
+    }
+    const task = options.task;
     const restoreAllStartedAt = searchDiagNow();
     if (!state.refreshSettings.indexesEnabled) { diagLog('related_indexes_restore_skip', { reason: 'disabled' }); return; }
     const books = combinedBooks();
     if (!books.length) { diagLog('related_indexes_restore_skip', { reason: 'empty-catalogue' }); return; }
-    diagLog('related_indexes_restore_start', { catalogueBooks: books.length, validation: 'plugin-release-and-bookCount', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
+    diagLog('related_indexes_restore_start', { catalogueBooks: books.length, validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
     let db;
     try {
-      db = await openCatalogCache();
+      db = await task.wait(openCatalogCache());
       for (const key of ['topics', 'authors']) {
         if (onlyKey && key !== onlyKey) continue;
         if (state.refreshSettings.indexes[key] === false) continue;
@@ -7005,14 +7477,14 @@
         catalogDerivedCache[cacheKey] = null;
         const indexRestoreStartedAt = searchDiagNow();
         const readStartedAt = searchDiagNow();
-        const storedRecord = await new Promise((resolve, reject) => {
+        const storedRecord = await task.wait(new Promise((resolve, reject) => {
           const req = db.transaction('catalogs', 'readonly').objectStore('catalogs').get(`${key}Index`);
           req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error);
-        });
+        }));
         const readMs = searchDiagNow() - readStartedAt;
         if (!indexRecordMatchesRelease(storedRecord, `${key}Index`)) continue;
         const decompressStartedAt = searchDiagNow();
-        const record = await decompressIndexRecord(storedRecord, key);
+        const record = await decompressIndexRecord(storedRecord, key, { task });
         const decompressMs = searchDiagNow() - decompressStartedAt;
         if (!indexRecordMatchesRelease(record, `${key}Index`)) continue;
         if (!record || ![1, 2, DERIVED_INDEX_VERSION].includes(record.version) || !Array.isArray(record.entries)) {
@@ -7025,8 +7497,9 @@
         }
         // Release and book-count validation need no catalogue identity scans.
         // Persisted numeric postings rebind directly to this catalogue snapshot.
-        const map = new Map();
+        const map = new Map(); map.estimateMemoryBytes = 256;
         map.pluginReleaseVersion = record.pluginReleaseVersion;
+        Object.assign(map, storedIndexSnapshotMetadata(record));
         map.bookCount = record.bookCount;
         // One shared prototype getter replaces tens of thousands of per-entry
         // getter closures. Numeric postings stay compact until a specific
@@ -7035,12 +7508,14 @@
         Object.defineProperty(entryPrototype, 'books', {
           enumerable: true,
           get() {
-            const activeBooks = catalogDerivedCache.books?.length === this.bookCount ? catalogDerivedCache.books : books;
+            const activeBooks = recordMatchesCatalogSnapshot(map) ? combinedBooks() : books;
             if (!this._resolvedBooks || this._resolvedBooksSnapshot !== activeBooks) {
               const resolved = [];
               for (const pos of this.positions || []) {
                 if (Number.isInteger(pos) && pos >= 0 && pos < activeBooks.length) resolved.push(activeBooks[pos]);
               }
+              map.estimateMemoryBytes += 32 + resolved.length * 8 - (this._resolvedBooks?.length || 0) * 8;
+              scheduleCatalogMemorySync();
               Object.defineProperty(this, '_resolvedBooks', { value: resolved, writable: true, configurable: true });
               Object.defineProperty(this, '_resolvedBooksSnapshot', { value: activeBooks, writable: true, configurable: true });
             }
@@ -7062,20 +7537,22 @@
             entry.positions = posting;
             entry.bookCount = books.length;
             map.set(normalizedKey, entry);
+            map.estimateMemoryBytes += 160 + (name.length + normalizedKey.length) * 2 + (posting.byteLength ?? posting.length * 8);
           }
-          if (stop < record.entries.length) await new Promise(resolve => setTimeout(resolve, 0));
+          if (stop < record.entries.length) await catalogTaskCheckpoint(task);
         }
         if (combinedBooks() !== books || catalogDerivedCache[cacheKey] || !state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.[key] === false) continue;
         catalogDerivedCache[cacheKey] = map;
+        syncCatalogMemoryBudget();
         scheduleRelatedIndexCompaction(key, storedRecord, record, books, map);
-        diagLog('related_index_restore_complete', { index: key, version: record.version, catalogueBooks: books.length, storedBookCount: record.bookCount, entries: map.size, validation: 'plugin-release-and-bookCount', pluginReleaseVersion: PLUGIN_RELEASE_VERSION, readMs: +readMs.toFixed(3), decompressMs: +decompressMs.toFixed(3), restoreMs: +(searchDiagNow() - decompressStartedAt - decompressMs).toFixed(3), elapsedMs: +(searchDiagNow() - indexRestoreStartedAt).toFixed(3) });
+        diagLog('related_index_restore_complete', { index: key, version: record.version, catalogueBooks: books.length, storedBookCount: record.bookCount, entries: map.size, validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION, readMs: +readMs.toFixed(3), decompressMs: +decompressMs.toFixed(3), restoreMs: +(searchDiagNow() - decompressStartedAt - decompressMs).toFixed(3), elapsedMs: +(searchDiagNow() - indexRestoreStartedAt).toFixed(3) });
       }
     } catch (error) {
       diagLog('related_indexes_restore_failed', { message: String(error?.message || error) });
       console.debug('[book-catalog] topic/author index restore unavailable', error);
     } finally {
       try { db?.close(); } catch (_) {}
-      diagLog('related_indexes_restore_complete', { catalogueBooks: books.length, topicsReady: Boolean(catalogDerivedCache.topicIndex), authorsReady: Boolean(catalogDerivedCache.authorIndex), validation: 'plugin-release-and-bookCount', pluginReleaseVersion: PLUGIN_RELEASE_VERSION, elapsedMs: +(searchDiagNow() - restoreAllStartedAt).toFixed(3) });
+      diagLog('related_indexes_restore_complete', { catalogueBooks: books.length, topicsReady: Boolean(catalogDerivedCache.topicIndex), authorsReady: Boolean(catalogDerivedCache.authorIndex), validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION, elapsedMs: +(searchDiagNow() - restoreAllStartedAt).toFixed(3) });
     }
   }
 
@@ -7110,6 +7587,13 @@
       const data = unwrap(await sdkCall('storage.get', { key: PERSONAL_FOLDER_SETTINGS_KEY }));
       const value = data?.value ?? data;
       personalFolderSettings.folders = value?.folders && typeof value.folders === 'object' ? value.folders : {};
+      savedFolderPayload = Object.fromEntries(Object.entries(personalFolderSettings.folders).map(([path, config]) => [path, { ...config }]));
+      folderCatalogSnapshot = validCatalogSnapshotMetadata(value?.snapshot) ? Object.freeze({ ...value.snapshot })
+        : Object.keys(savedFolderPayload).length ? newSourceSnapshot() : folderCatalogSnapshot;
+      if (!validCatalogSnapshotMetadata(value?.snapshot)) {
+        try { await persistPersonalFolderSettings(); }
+        catch (error) { console.warn('[book-catalog] folder snapshot migration deferred', error); }
+      }
     } catch (error) { console.debug('[book-catalog] personal folder settings read failed', error); }
     // The first cached render may have called combinedBooks() before these
     // settings arrived. Invalidate that temporary unfiltered snapshot so the
@@ -7119,8 +7603,21 @@
       selectedFolders: Object.values(personalFolderSettings.folders).filter(config => config?.selected === true).length
     });
   }
-  async function persistPersonalFolderSettings() {
-    await sdkCall('storage.set', { key: PERSONAL_FOLDER_SETTINGS_KEY, value: { folders: personalFolderSettings.folders } });
+  function persistPersonalFolderSettings(folders = personalFolderSettings.folders) {
+    const payload = Object.fromEntries(Object.entries(folders).map(([path, config]) => [path, { ...config }]));
+    const write = async () => {
+      const snapshot = BookCatalogRuntime.sameStoredValue(savedFolderPayload, payload) ? folderCatalogSnapshot : newSourceSnapshot(folderCatalogSnapshot);
+      const result = await sdkCall('storage.set', { key: PERSONAL_FOLDER_SETTINGS_KEY, value: { version: 2, snapshot, folders: payload } });
+      if (result?.success === false) throw new Error(result?.error?.message || 'storage.set failed');
+      personalFolderSettings.folders = payload;
+      savedFolderPayload = payload;
+      folderCatalogSnapshot = snapshot;
+      invalidateCatalogDerivedData();
+      return snapshot;
+    };
+    const pending = folderCatalogWriteQueue.then(write);
+    folderCatalogWriteQueue = pending.catch(() => {});
+    return pending;
   }
   function personalFolderPath(category, parentPath = '') {
     const explicit = clean(category?.path);
@@ -7267,19 +7764,20 @@
   }
   async function addPersonalFolder(path, title, hasChildren) {
     if (personalFolderSettings.folders[path]?.selected) return;
-    personalFolderSettings.folders[path] = { selected: true, ignore: true, showFolder: false, childrenMode: 'together', hasChildren: !!hasChildren, title };
+    const next = { ...personalFolderSettings.folders, [path]: { selected: true, ignore: true, showFolder: false, childrenMode: 'together', hasChildren: !!hasChildren, title } };
     try {
-      await persistPersonalFolderSettings();
+      await persistPersonalFolderSettings(next);
       renderPersonalFolderSelected();
       renderPersonalFolderPicker(personalFolderTreeRoot);
       el.personalFolderStatus.textContent = `התיקייה „${title}” נוספה והספרים שבה הוחרגו מהתצוגה הרגילה.`;
       invalidateCatalogDerivedData(); unfilteredViewCache = { source: null, key: '', books: null }; resetAndRender();
-    } catch (error) { delete personalFolderSettings.folders[path]; showNotice('שמירת הגדרות התיקיות נכשלה.', true); }
+    } catch (error) { showNotice('שמירת הגדרות התיקיות נכשלה.', true); }
   }
   async function removePersonalFolder(path) {
-    delete personalFolderSettings.folders[path];
+    const next = { ...personalFolderSettings.folders };
+    delete next[path];
     try {
-      await persistPersonalFolderSettings();
+      await persistPersonalFolderSettings(next);
       renderPersonalFolderSelected();
       if (personalFolderTreeRoot) renderPersonalFolderPicker(personalFolderTreeRoot);
       invalidateCatalogDerivedData(); unfilteredViewCache = { source: null, key: '', books: null }; resetAndRender();
@@ -7288,9 +7786,9 @@
   async function updatePersonalFolderSetting(path, key, value) {
     const config = { ...(personalFolderSettings.folders[path] || {}) };
     config[key] = value;
-    personalFolderSettings.folders[path] = config;
+    const next = { ...personalFolderSettings.folders, [path]: config };
     try {
-      await persistPersonalFolderSettings();
+      await persistPersonalFolderSettings(next);
       if (key === 'showFolder' || key === 'childrenMode') {
         invalidateCatalogDerivedData(); unfilteredViewCache = { source: null, key: '', books: null }; resetAndRender();
       }
@@ -7465,7 +7963,7 @@
         }
         if (!record) item.target.textContent = 'לא נבנה';
         else {
-          const compressed = record.storageFormat === 'gzip-json-v1' && record.compressedData;
+          const compressed = hasStoredIndexPayload(record);
           let bytes = compressed
             ? record.compressedData.byteLength
             : await estimateStoredSizeBytes(record);
@@ -7477,13 +7975,13 @@
               request.onerror = () => reject(request.error);
             });
             if (shortRecord) {
-              const shortCompressed = shortRecord.storageFormat === 'gzip-json-v1' && shortRecord.compressedData;
+              const shortCompressed = hasStoredIndexPayload(shortRecord);
               bytes += shortCompressed ? shortRecord.compressedData.byteLength : await estimateStoredSizeBytes(shortRecord);
               totalExact = totalExact && Boolean(shortCompressed);
             } else if (record.version >= 10) complete = false;
           }
           if (complete) saveIndexSize(item.short, bytes, totalExact); else clearIndexSize(item.short);
-          item.target.textContent = `גודל: ${formatIndexSize(bytes)} ${totalExact ? '(נתון דחוס מדויק)' : '(הערכה; לפני דחיסה)'}${complete ? '' : ' — חסרה רשומת החיפוש הקצר'}`;
+          item.target.textContent = `גודל: ${formatIndexSize(bytes)} ${totalExact ? '(גודל שמור מדויק)' : '(הערכה; לפני דחיסה)'}${complete ? '' : ' — חסרה רשומת החיפוש הקצר'}`;
           if (!compressed) scheduleIndexRecordCompression(item.dbKey, record);
         }
         await delay(0);
@@ -7491,6 +7989,10 @@
     } catch (_) {
       missing.forEach(item => { if (item.target) item.target.textContent = 'גודל: לא ידוע'; });
     } finally { try { db?.close(); } catch (_) {} }
+  }
+
+  function hasStoredIndexPayload(record) {
+    return Boolean(record?.compressedData && ['gzip-json-v1', 'binary-search-v1', 'gzip-binary-search-v1'].includes(record.storageFormat));
   }
 
   async function verifyIndexSizes() {
@@ -7508,30 +8010,31 @@
       for (const [dbKey, short] of [['searchIndex', 'search'], ['topicsIndex', 'topics'], ['authorsIndex', 'authors']]) {
         let record = await readRecord(dbKey);
         if (!record) { clearIndexSize(short); results.push({ short, bytes: 0, exact: false, compressed: false, complete: false, missing: true }); continue; }
-        let exact = record.storageFormat === 'gzip-json-v1' && record.compressedData;
+        let exact = hasStoredIndexPayload(record);
         if (!exact && indexRecordPersistenceEnabled(dbKey) && indexRecordMatchesRelease(record, dbKey, { log: false })) {
           const packed = await compressIndexRecord(record);
-          if (packed !== record && packed.storageFormat === 'gzip-json-v1' && indexRecordPersistenceEnabled(dbKey)) {
+          if (packed !== record && hasStoredIndexPayload(packed) && indexRecordPersistenceEnabled(dbKey)) {
             const writeDb = await openCatalogCache();
             try { await new Promise((resolve, reject) => {
               const tx = writeDb.transaction('catalogs', 'readwrite'), store = tx.objectStore('catalogs'), get = store.get(dbKey);
               get.onsuccess = () => { const current = get.result; if (indexRecordPersistenceEnabled(dbKey) && indexRecordMatchesRelease(current, dbKey, { log: false }) && !current.storageFormat && current.savedAt === record.savedAt) putIndexRecordWithRelease(store, packed); };
               get.onerror = () => reject(get.error); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error || new Error('index compression migration aborted'));
             }); } finally { writeDb.close(); }
-            record = await readRecord(dbKey); exact = record?.storageFormat === 'gzip-json-v1' && Boolean(record.compressedData);
+            record = await readRecord(dbKey); exact = hasStoredIndexPayload(record);
           }
         }
         let bytes = exact ? record.compressedData.byteLength : await estimateStoredSizeBytes(record);
+        let compressed = Boolean(exact && record.storageFormat.startsWith('gzip-'));
         let complete = true;
         if (short === 'search') {
           const sidecar = await readRecord('searchIndexShort');
-          if (sidecar) { const sidecarExact = sidecar.storageFormat === 'gzip-json-v1' && sidecar.compressedData; bytes += sidecarExact ? sidecar.compressedData.byteLength : await estimateStoredSizeBytes(sidecar); exact = Boolean(exact && sidecarExact); }
+          if (sidecar) { const sidecarExact = hasStoredIndexPayload(sidecar); bytes += sidecarExact ? sidecar.compressedData.byteLength : await estimateStoredSizeBytes(sidecar); exact = Boolean(exact && sidecarExact); compressed = compressed && Boolean(sidecarExact && sidecar.storageFormat.startsWith('gzip-')); }
           else if (record.version >= 10) complete = false;
         }
         if (complete) saveIndexSize(short, bytes, Boolean(exact)); else clearIndexSize(short);
-        results.push({ short, bytes, exact: Boolean(exact), compressed: Boolean(exact), complete, missing: false, missingParts: complete ? [] : ['searchIndexShort'] });
+        results.push({ short, bytes, exact: Boolean(exact), compressed, complete, missing: false, missingParts: complete ? [] : ['searchIndexShort'] });
         const target = el.refreshIndexList?.querySelector(`[data-index-size="${short}"]`);
-        if (target) target.textContent = `גודל: ${formatIndexSize(bytes)} ${exact ? '(דחוס; מדויק)' : '(אומדן)'}${complete ? '' : ' — חסרה רשומת החיפוש הקצר'}`;
+        if (target) target.textContent = `גודל: ${formatIndexSize(bytes)} ${exact ? '(גודל שמור; מדויק)' : '(אומדן)'}${complete ? '' : ' — חסרה רשומת החיפוש הקצר'}`;
         await delay(0);
       }
       // Column search is stored as 12 independent records; audit every one, not a
@@ -7593,7 +8096,9 @@
       db = await openCatalogCache();
       await new Promise((resolve, reject) => {
         const tx = db.transaction('catalogs', 'readwrite');
-        for (const key of ['hostBooks', 'completeCatalog', 'catalogSummary']) tx.objectStore('catalogs').delete(key);
+        const store = tx.objectStore('catalogs');
+        store.clear();
+        store.put({ key: 'catalogSummary', version: 1, complete: false, resetRevision: newCatalogRevision(), savedAt: new Date().toISOString() });
         tx.oncomplete = resolve;
         tx.onerror = () => reject(tx.error || new Error('מחיקת המטמון נכשלה'));
         tx.onabort = () => reject(tx.error || new Error('מחיקת המטמון בוטלה'));
@@ -7601,6 +8106,9 @@
       // Clear the in-memory catalogue too. Otherwise the visible external books
       // remain on screen and loadHostBooks() can carry them forward into the next cache.
       state.hostBooks = [];
+      catalogProviderStore = null; catalogStoreBooks = null;
+      catalogSourceCoordinator?.dispose(); catalogSourceCoordinator = null;
+      try { catalogSnapshotChannel?.postMessage({ reset: true }); } catch (_) {}
       state.loading = false;
       completeCatalogSourceBooks = null;
       hostBooksCacheIsComplete = false; catalogSummaryReady = false;
@@ -7710,7 +8218,7 @@
     if (button) { button.disabled = true; button.textContent = '…'; }
     if (status) { status.textContent = `ברענון… 0/${FIELD_INDEX_FIELDS.length}`; status.dataset.building = 'true'; }
     let completed = 0;
-    diagLog('field_index_manual_refresh_start', { catalogueBooks: books.length, fields: FIELD_INDEX_FIELDS.slice(), validation: 'plugin-release-and-bookCount', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
+    diagLog('field_index_manual_refresh_start', { catalogueBooks: books.length, fields: FIELD_INDEX_FIELDS.slice(), validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
     try {
       await deletePersistedFieldSearchIndexes();
       const generation = searchRunGeneration;
@@ -7718,7 +8226,7 @@
         if (status) status.textContent = `ברענון… ${completed}/${FIELD_INDEX_FIELDS.length} — ${field}`;
         diagLog('field_index_manual_refresh_field_start', { field, completed, total: FIELD_INDEX_FIELDS.length });
         if (books.length !== combinedBooks().length) throw new Error('הקטלוג השתנה במהלך בניית אינדקס העמודות');
-        const owner = { books, bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, index: null, promise: null };
+        const owner = { ...indexSnapshotMetadata(books), books, bookCount: books.length, pluginReleaseVersion: PLUGIN_RELEASE_VERSION, index: null, promise: null };
         fieldSearchIndexCaches.set(field, owner);
         owner.promise = buildFieldSearchIndex(field, books, generation, { pauseForOrdinarySearch: true, skipIdlePersist: true, allowDuringRefresh: Boolean(options.allowDuringRefresh || ownsRefreshLock) });
         const index = await owner.promise;
@@ -7789,8 +8297,9 @@
       try {
         const previous = state.hostBooks;
         const previousKeys = new Set(previous.map(hostIdentityKey));
-        const refreshResult = unwrap(await sdkCall('library.refreshUserBooks')) || {};
-        const loaded = await loadHostBooks();
+        const refreshOptions = { refresh: true };
+        const loaded = await loadHostBooks(refreshOptions);
+        const refreshResult = refreshOptions.refreshResult || {};
         if (!loaded) throw new Error('טעינת ספריית אוצריא נכשלה');
         invalidateCatalogDerivedData(); rebuildTypeFilter(); render();
         const added = state.hostBooks.filter(book => !previousKeys.has(hostIdentityKey(book))).length;
@@ -8046,6 +8555,8 @@
     operation.session?.dispose();
     operation.session = null;
     operation.controller.abort();
+    try { operation.workLease?.release(); } catch (error) { console.warn('[book-catalog] Excel lease release failed', error); }
+    operation.workLease = null;
     if (activeExcelOperation !== operation) return;
     activeExcelOperation = null;
     for (const [button, disabled] of operation.buttons) button.disabled = disabled;
@@ -8116,25 +8627,43 @@
     });
   }
 
+  function excelNormalizationSource() {
+    // Reuse the exact editor/import normalization functions; do not maintain a
+    // second set of aliases, type rules or provider-link rules in the worker.
+    return [clean, normalizeText, normalizePath, normalizeImportedType, safeHttpUrl,
+      hebrewBooksOpenLinkForRecord, makeId, normalizeManualBook, excelFieldName, excelRowToBook]
+      .map(fn => fn.toString()).join('\n') + '\nlet excelHeaderAliases = null;\n';
+  }
+
   async function createExcelWorkerSession(operation) {
     const signal = operation.controller.signal;
     checkExcelAbort(signal);
     if (typeof Worker !== 'function') throw new Error('הדפדפן אינו תומך בעיבוד Excel ברקע');
     await waitForExcelRestoreState(signal);
     checkExcelAbort(signal);
+    if (typeof acquireCatalogHeavyOperation === 'function') {
+      operation.workLease = await acquireCatalogHeavyOperation(`excel:${operation.id}`, { signal, priority: 0 });
+      checkExcelAbort(signal);
+    }
     let factories;
     try {
-      factories = await Promise.all([
-        loadExcelResource('xlsx.full.min.js', 'BookCatalogSheetJS', signal),
+      const loading = Promise.all([
+        operation.kind === 'import'
+          ? loadExcelResource('xlsx.full.min.js', 'BookCatalogSheetJS', signal)
+          : loadExcelResource('excel-stream-writer.js', 'BookCatalogXlsxStreamWriter', signal),
         loadExcelResource('excel-worker.js', 'BookCatalogExcelWorkerMain', signal)
       ]);
+      factories = await (operation.workLease?.wait ? operation.workLease.wait(loading) : loading);
     } catch (error) {
       operation.controller.abort(); // Cancel the other resource if one failed.
       throw error;
     }
     checkExcelAbort(signal);
     const url = URL.createObjectURL(new Blob([
-      'const XLSX = (', factories[0].toString(), ')();\n(', factories[1].toString(), ')();\n'
+      operation.kind === 'import'
+        ? 'const XLSX = (' + factories[0].toString() + ')();\n' + excelNormalizationSource()
+        : 'const createXlsxStreamWriter = ' + factories[0].toString() + ';\n',
+      '\n(', factories[1].toString(), ')();\n'
     ], { type: 'application/javascript' }));
     factories = null;
     let worker;
@@ -8169,12 +8698,19 @@
       const data = event.data || {};
       if (!pending || data.operationId !== operation.id || data.requestId !== pending.id) return;
       if (data.type === 'error') { dispose(new Error(data.message || 'שגיאת Worker ב-Excel')); return; }
+      if (data.profile) {
+        try {
+          operation.memoryProfile = data.profile;
+          operation.workLease?.accountMemory?.((data.profile.peakTrackedBufferBytes || 0) + (data.profile.stagedTextCodeUnits || 0) * 2, data.profile);
+          if (data.type === 'done' || data.done) diagLog('excel_worker_profile', { operation: operation.kind, ...data.profile });
+        } catch (error) { dispose(error); return; }
+      }
       const request = pending;
       pending = null;
       clearTimeout(request.timer);
       request.resolve(data);
     };
-    const request = (type, data = {}, transfer = []) => new Promise((resolve, reject) => {
+    const requestRaw = (type, data = {}, transfer = []) => new Promise((resolve, reject) => {
       if (closed) { reject(failure); return; }
       if (signal.aborted) { dispose(excelAbortError()); reject(failure); return; }
       if (pending) { reject(new Error('Excel worker queue is full')); return; }
@@ -8183,6 +8719,10 @@
       try { worker.postMessage({ operationId: operation.id, requestId: id, type, ...data }, transfer); }
       catch (error) { dispose(error); }
     });
+    const request = (...args) => {
+      const result = requestRaw(...args);
+      return operation.workLease?.wait ? operation.workLease.wait(result) : result;
+    };
     const session = { request, dispose };
     operation.session = session;
     return session;
@@ -8219,27 +8759,31 @@
     const signal = operation.controller.signal;
     const total = books.length;
     try {
-      await session.request('start', { headers, sheetName, linkColumn: headers.indexOf('קישור לפתיחה') });
+      await session.request('start', { headers, sheetName, linkColumn: headers.indexOf('קישור לפתיחה'),
+        maxOutputBytes: typeof standaloneMode !== 'undefined' && !standaloneMode && window.Otzaria ? 100 * 1024 * 1024 : 512 * 1024 * 1024 });
       for (let start = 0; start < total;) {
         checkExcelAbort(signal);
         // Bound preparation as well as the worker queue: at most 1,000 rows and
         // roughly 8ms of main-thread formatting before yielding for interaction.
         const rows = [];
+        let chunkBytes = 0;
         const started = performance.now();
         let end = start;
         while (end < total && rows.length < 1000) {
-          rows.push(bookToExportArray(books[end++]));
-          if (rows.length % 32 === 0 && performance.now() - started >= 8) break;
+          const row = bookToExportArray(books[end++]);
+          rows.push(row);
+          for (const value of row) chunkBytes += typeof value === 'string' ? value.length * 2 : 8;
+          if (chunkBytes >= 1024 * 1024 || (rows.length % 32 === 0 && performance.now() - started >= 8)) break;
         }
         await session.request('rows', { rows }); // ACK before allocating the next chunk.
         if (end === total || Math.floor(end / 10000) !== Math.floor(start / 10000)) {
           showNotice(`מייצא Excel ברקע… ${end.toLocaleString('he-IL')}/${total.toLocaleString('he-IL')} ספרים`);
         }
         start = end;
-        await delay(0);
+        if (operation.workLease?.checkpoint) await operation.workLease.checkpoint(); else await delay(0);
       }
       const result = await session.request('finish');
-      return new Blob([result.buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      return result.blob instanceof Blob ? result.blob : new Blob([result.buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     } finally {
       session.dispose();
       operation.session = null;
@@ -8344,51 +8888,11 @@
   }
 
   async function unfilteredViewSignature(books, viewKey) {
-    let byView = unfilteredSignatureCache.get(books);
-    if (byView?.has(viewKey)) return byView.get(viewKey);
-    // The library API is not required to return books in a stable order. A
-    // sequence hash treated harmless reordering as a catalogue update, replacing
-    // the books snapshot, discarding the prepared base view and showing a false
-    // sync notice. Hash each record independently and combine commutatively so
-    // the same records in a different order remain identical.
-    let sum = 0, xor = 0, squareSum = 0;
-    const mixRecord = book => {
-      let hash = 2166136261;
-      const mix = value => {
-        const normalizePart = item => String(item ?? '').trim().replace(/\s+/g, ' ');
-        const text = Array.isArray(value)
-          ? value.map(normalizePart).sort().join('\u001e')
-          : normalizePart(value);
-        for (let i = 0; i < text.length; i += 1) { hash ^= text.charCodeAt(i); hash = Math.imul(hash, 16777619); }
-        hash ^= 31; hash = Math.imul(hash, 16777619);
-      };
-      mix(persistentBookIdentity(book));
-      mix(bookDisplayTitle(book));
-      mix(book?.author); mix(book?.additionalAuthors); mix(book?.volume);
-      mix(book?.type); mix(normalizePath(book?.path)); mix(repositoryKey(book));
-      mix(book?.printingYear); mix(book?.printingPlace);
-      mix(book?.publisher); mix(book?.serialNumber); mix(book?.topics);
-      mix(book?.bookId); mix(book?.external?.provider);
-      mix(editionGroupKey(book));
-      return hash >>> 0;
-    };
-    // viewKey affects display grouping and remains part of the signature.
-    let viewHash = 2166136261;
-    for (let i = 0; i < String(viewKey).length; i += 1) { viewHash ^= String(viewKey).charCodeAt(i); viewHash = Math.imul(viewHash, 16777619); }
-    for (let start = 0; start < books.length; start += 250) {
-      const end = Math.min(books.length, start + 250);
-      for (let i = start; i < end; i += 1) {
-        const value = mixRecord(books[i]);
-        sum = (sum + value) >>> 0;
-        xor = (xor ^ value) >>> 0;
-        squareSum = (squareSum + Math.imul(value, value)) >>> 0;
-      }
-      if (end < books.length) await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    const signature = `${books.length}:${(viewHash >>> 0).toString(16)}:${sum.toString(16)}:${xor.toString(16)}:${squareSum.toString(16)}`;
-    if (!byView) { byView = new Map(); unfilteredSignatureCache.set(books, byView); }
-    byView.set(viewKey, signature);
-    return signature;
+    // Commit-time revisions include physical order. This signature is O(1) in
+    // catalogue size and never inspects, normalizes or hashes a book at startup.
+    const snapshot = viewKey === '__host_catalogue__'
+      ? hostCatalogSnapshotMetadata(books) : indexSnapshotMetadata(books).snapshot;
+    return JSON.stringify([INDEX_SCHEMA_VERSION, SEARCH_NORMALIZATION_VERSION, snapshot, String(viewKey)]);
   }
 
   function isViewPositionList(value) {
@@ -8404,7 +8908,7 @@
   function persistedViewMatches(sourceBooks, viewKey) {
     const record = persistedUnfilteredView;
     return Boolean(record && record.viewKey === unfilteredViewStorageKey(viewKey) &&
-      record.manualCount === state.manualBooks.length && record.sourceCount === sourceBooks.length);
+      record.manualCount === state.manualBooks.length && record.sourceCount === sourceBooks.length && recordMatchesCatalogSnapshot(record, sourceBooks));
   }
 
   function flatCatalogRow(book) {
@@ -8495,7 +8999,11 @@
     return restored;
   }
 
-  async function restorePersistedUnfilteredViewAsync(sourceBooks, viewKey, generation) {
+  async function restorePersistedUnfilteredViewAsync(sourceBooks, viewKey, generation, task = null) {
+    if (!task) return runCatalogHeavyTask(`view:restore:${++catalogHeavySequence}`,
+      owned => restorePersistedUnfilteredViewAsync(sourceBooks, viewKey, generation, owned),
+      { optional: false, priority: 10, isCurrent: () => sourceBooks === combinedBooks() && viewKey === unfilteredViewKey() })
+      .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
     const restoreStartedAt = searchDiagNow();
     const restoreId = ++catalogViewRestoreSequence;
     const record = persistedUnfilteredView;
@@ -8522,7 +9030,7 @@
     const yieldSlice = async () => {
       const startedAt = searchDiagNow();
       yieldCount += 1;
-      try { await yieldCatalogThread(); }
+      try { await catalogTaskCheckpoint(task); }
       finally { yieldWaitMs += searchDiagNow() - startedAt; }
     };
     const savedRows = mode === 'grouped' && record.version === 6 && validPackedView(record.grouped)
@@ -8584,7 +9092,7 @@
       if (mode === 'grouped' && !packed) {
         phase = 'grouping';
         const groupingStartedAt = searchDiagNow();
-        rows = await groupCatalogEditionsAsync(restored, generation, stillCurrent);
+        rows = await groupCatalogEditionsAsync(restored, generation, stillCurrent, task);
         groupingMs = searchDiagNow() - groupingStartedAt;
         if (!rows || !stillCurrent()) return abort(staleReason() || 'grouping-cancelled');
       }
@@ -8652,7 +9160,7 @@
     const grouped = mode === 'grouped' ? serializeUnfilteredRows(rows, sourceBooks, positions) : previous?.grouped || null;
     if (mode === 'grouped' && !grouped) return;
     const record = {
-      key: 'unfilteredView', version: 6, savedAt: Date.now(), viewKey: unfilteredViewStorageKey(viewKey),
+      ...indexSnapshotMetadata(sourceBooks), key: 'unfilteredView', version: 6, savedAt: Date.now(), viewKey: unfilteredViewStorageKey(viewKey),
       hostCacheStamp: hostBooksCacheStamp, manualCount: state.manualBooks.length,
       sourceCount: sourceBooks.length, sortedPositions, grouped
     };
@@ -8706,16 +9214,13 @@
     if (exact) return exact;
     // Check a single bounded result before intersecting postings. Array/Map
     // identity gates invalidate it after a snapshot, mode, index or view change.
-    const indexesEnabled = state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false;
-    const fieldIndexesEnabled = state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.fieldSearch !== false;
-    const index = indexesEnabled && searchIndexCache.books === sourceBooks ? searchIndexCache.index : null;
-    const fields = [...fieldSearchIndexCaches.values()].map(owner => owner.books === sourceBooks ? owner.index : null);
-    const cached = queryResultCache, baseRows = unfilteredViewCache.books;
-    if (cached && cached.source === sourceBooks && cached.query === queryText && cached.viewKey === viewKey &&
-        cached.index === index && cached.indexesEnabled === indexesEnabled && cached.fieldIndexesEnabled === fieldIndexesEnabled && cached.baseRows === baseRows &&
-        fields.length === cached.fields.length && fields.every((item, i) => item === cached.fields[i])) return cached.rows;
+    const cached = queryResultCache;
+    if (cached && cached.source === sourceBooks && cached.query === queryText && cached.viewKey === viewKey) {
+      catalogMemoryBudget.touch('query:sync'); return cached.rows;
+    }
     const rows = filteredBooksUncached(sourceBooks, queryText, usePrefixCache);
-    if (!searchInProgress) queryResultCache = { source: sourceBooks, query: queryText, viewKey, index, fields, indexesEnabled, fieldIndexesEnabled, baseRows, rows };
+    if (!searchInProgress) queryResultCache = { source: sourceBooks, query: queryText, viewKey, rows };
+    syncCatalogMemoryBudget();
     // The common cache owns the result. Do not retain older catalogue snapshots
     // through separate short/field result caches as the user changes queries.
     shortQueryResultCache = null; fieldQueryResultCache = null;
@@ -8723,458 +9228,17 @@
   }
 
   function filteredBooksUncached(sourceBooks = combinedBooks(), queryText = appliedSearchQuery, usePrefixCache = true) {
-    const hasHiddenRepositories = ensureHiddenRepositoriesSet().size > 0;
-    const diagFilterStarted = searchDiagNow();
-    const query = parseAdvancedQuery(queryText);
-    const selectedTypes = getSelectedBookTypesSet();
-    const viewKey = unfilteredViewKey();
-    const fieldOnly = query.clauses.length && query.clauses.every(clause => clause.kind === 'field' && FIELD_INDEX_FIELDS.includes(clause.field)) ? query.clauses : null;
-    const mixedFieldTextQuery = !fieldOnly && isMixedFieldTextIndexQuery(queryText);
-    const indexedFieldClauses = fieldOnly || mixedFieldTextQuery?.clauses || null;
-    const fieldIndexes = state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.fieldSearch !== false && indexedFieldClauses
-      ? indexedFieldClauses.map(clause => { const owner = fieldSearchIndexCaches.get(clause.field); return owner?.books === sourceBooks ? owner.index : null; }).filter(index => index?.bookCount === sourceBooks.length) : [];
-    const hasFieldIndexes = Boolean(indexedFieldClauses && fieldIndexes.length === indexedFieldClauses.length);
-    const fieldIndex = hasFieldIndexes ? { partial: true, bookCount: sourceBooks.length, editionGroups: new Map() } : null;
-    const searchIndex = fieldIndex || (state.refreshSettings.indexesEnabled && state.refreshSettings.indexes.search && searchIndexCache.books === sourceBooks ? searchIndexCache.index : null);
-    const preparedViewResult = rows => {
-      if (queryText) diagLog('search_filter_pass', { ...diagQueryInfo(queryText), catalogueBooks: sourceBooks.length, resultRows: rows.length, elapsedMs: +(searchDiagNow() - diagFilterStarted).toFixed(3), path: 'prepared-unfiltered-view', indexRequired: false, selectedTypes: selectedTypes.size });
-      return rows;
-    };
-    if (!query.clauses.length && unfilteredViewCache.source === sourceBooks && unfilteredViewCache.key === viewKey && unfilteredViewCache.books) {
-      return preparedViewResult(unfilteredViewCache.books);
-    }
-    if (!query.clauses.length) {
-      const restored = restorePersistedUnfilteredView(sourceBooks, viewKey);
-      if (restored) { unfilteredViewCache = { source: sourceBooks, key: viewKey, books: restored }; return preparedViewResult(restored); }
-    }
-    const diagCandidateStarted = searchDiagNow();
-    let mixedTextIndexUsed = false;
-    let mixedTextPostingCount = 0;
-    const indexedCandidates = query.clauses.length
-      ? (hasFieldIndexes ? (() => {
-          const lists = [];
-          for (let index = 0; index < indexedFieldClauses.length; index += 1) {
-            const clause = indexedFieldClauses[index];
-            if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '')) continue;
-            const positions = fieldIndexCandidatePositions(sourceBooks, clause, fieldIndexes.find(item => item.field === clause.field) || fieldIndexes[index]);
-            if (positions) lists.push(positions);
-          }
-          // The short-text sidecar is usually already warm. Use it if it belongs
-          // to this snapshot, but never load/build a full index for a mixed query.
-          const loadedTextIndex = searchIndexCache.books === sourceBooks && searchIndexCache.index?.bookCount === sourceBooks.length
-            ? searchIndexCache.index : null;
-          if (mixedFieldTextQuery && loadedTextIndex?.shortAnyBooks?.size) {
-            const textLists = shortSearchPostingLists(query, loadedTextIndex, true);
-            if (textLists) {
-              lists.push(...textLists);
-              mixedTextIndexUsed = true;
-              mixedTextPostingCount = textLists.length;
-            }
-          }
-          return searchCandidatesFromPostings(sourceBooks, lists);
-        })() : indexedSearchCandidates(sourceBooks, query, searchIndex))
-      : null;
-    // Mixed queries intersect existing field/text postings first, then verify
-    // only remaining long substrings. Without an in-memory text index the field
-    // superset remains sufficient, and no additional index is loaded or stored.
-    const mixedFieldTextCandidates = mixedFieldTextQuery && hasFieldIndexes
-      ? indexedCandidates
-      : null;
-    const indexedCandidateMs = +(searchDiagNow() - diagCandidateStarted).toFixed(3);
-    // Never let a one/two-character query fall through to the compatibility
-    // full-catalogue scan when the active snapshot has not yet been rebound to
-    // its short index. During refreshes the source array can temporarily change
-    // (0 -> partial -> complete); scanning each intermediate snapshot caused
-    // repeated 1.6s/35s searches for the same query. The render coordinator will
-    // keep the loading view visible and restore the index for the current snapshot.
-    const shortPlainQuery = query.clauses.length === 1 && query.clauses[0].kind === 'text' &&
-      !String(query.clauses[0].value || '').includes(' ') &&
-      Array.from(normalizeText(query.clauses[0].value)).length > 0 &&
-      Array.from(normalizeText(query.clauses[0].value)).length <= 2;
-    if (shortPlainQuery && !indexedCandidates && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false) {
-      if (queryText) diagLog('search_short_index_not_ready', { ...diagQueryInfo(queryText), catalogueBooks: sourceBooks.length, cacheBookCount: searchIndexCache.index?.bookCount ?? null, cacheMatchesSnapshot: searchIndexCache.books === sourceBooks });
-      return [];
-    }
-    // One/two-character searches often match most of the catalogue. Reuse the
-    // pre-sorted, pre-grouped base view and only test membership, avoiding a full
-    // sort + edition regroup on every keystroke.
-    // shortPlainQuery was computed above before any fallback path can run.
-    if (shortPlainQuery && indexedCandidates && unfilteredViewCache.source === sourceBooks &&
-        unfilteredViewCache.key === viewKey && unfilteredViewCache.books) {
-      const selectedTypeKey = [...selectedTypes].sort().join('|');
-      const cachedResult = shortQueryResultCache;
-      if (cachedResult && cachedResult.source === sourceBooks && cachedResult.viewKey === viewKey &&
-          cachedResult.query === queryText && cachedResult.index === searchIndex && cachedResult.selectedTypeKey === selectedTypeKey) {
-        if (queryText) diagLog('search_filter_pass', { ...diagQueryInfo(queryText), catalogueBooks: sourceBooks.length, candidateBooks: indexedCandidates.size, resultRows: cachedResult.rows.length, elapsedMs: +(searchDiagNow() - diagFilterStarted).toFixed(3), path: 'short-query-result-cache', selectedTypes: selectedTypes.size, cacheHit: true });
-        return cachedResult.rows;
-      }
-      const base = unfilteredViewCache.books;
-      // Resolve postings directly to the pre-sorted display rows. The previous
-      // implementation still walked every row in the full catalogue for each
-      // one-character query, defeating the direct short-character index.
-      const rowLookup = getShortQueryRowLookup(sourceBooks, unfilteredViewCache.key, base);
-      const matchingRows = new Set();
-      for (const book of indexedCandidates) {
-        const rowIndex = rowLookup.get(book);
-        if (rowIndex !== undefined) matchingRows.add(rowIndex);
-      }
-      const shortResult = [];
-      for (const rowIndex of [...matchingRows].sort((a, b) => a - b)) {
-        const row = base[rowIndex];
-        if (!selectedTypes.size) {
-          shortResult.push(row);
-          continue;
-        }
-        const members = row?._editionGroup?.length ? row._editionGroup : [row];
-        // Match both the query and selected type at the individual-book level.
-        const matchedMembers = members.filter(book => indexedCandidates.has(book) && selectedTypes.has(book.type));
-        if (!matchedMembers.length) continue;
-        if (matchedMembers.length === members.length) {
-          shortResult.push(row);
-        } else {
-          const representative = matchedMembers.find(book => book === row) || matchedMembers[0];
-          const narrowed = { ...row, ...representative, _editionGroup: matchedMembers };
-          narrowed._repositoryLabels = uniqueRepositoryLabels(matchedMembers);
-          shortResult.push(narrowed);
-        }
-      }
-      shortQueryResultCache = { source: sourceBooks, viewKey, query: queryText, index: searchIndex, selectedTypeKey, rows: shortResult };
-      if (queryText) diagLog('search_filter_pass', { ...diagQueryInfo(queryText), catalogueBooks: sourceBooks.length, candidateBooks: indexedCandidates.size, resultRows: shortResult.length, resultBooks: shortResult.reduce((n, row) => n + (row?._editionGroup?.length || 1), 0), elapsedMs: +(searchDiagNow() - diagFilterStarted).toFixed(3), path: 'short-query-row-lookup', selectedTypes: selectedTypes.size, cacheHit: false });
-      return shortResult;
-    }
-    // Mixed field + partial-text searches combine existing indexes and map
-    // exact matches back onto the pre-sorted grouped base view. This avoids
-    // sorting and regrouping tens of thousands of partial-text candidates.
-    const mixedBaseViewReady = mixedFieldTextCandidates &&
-      unfilteredViewCache.source === sourceBooks &&
-      unfilteredViewCache.key === viewKey &&
-      Array.isArray(unfilteredViewCache.books);
-    if (mixedBaseViewReady) {
-      const baseRows = unfilteredViewCache.books;
-      const rowLookup = getShortQueryRowLookup(sourceBooks, unfilteredViewCache.key, baseRows);
-      const strictMixedGroupSearch = query.clauses.some(clause =>
-        clause.kind === 'field' && ['repository', 'type'].includes(clause.field)
-      );
-      const exactMatches = new Set();
-      const verifyStarted = searchDiagNow();
-      const mixedTextStats = { fieldChecks: 0 };
-      const verificationQuery = prepareMixedFieldTextVerification(query, mixedTextIndexUsed);
-      const hasHiddenRepositories = ensureHiddenRepositoriesSet().size > 0;
-      for (const book of mixedFieldTextCandidates) {
-        if ((hasHiddenRepositories && !repositoryIsVisible(book)) ||
-            (selectedTypes.size && !selectedTypes.has(book.type))) continue;
-        if (matchesMixedFieldTextQuery(book, verificationQuery, mixedTextStats)) exactMatches.add(book);
-      }
-      const verifyMs = +(searchDiagNow() - verifyStarted).toFixed(3);
-      const rowMappingStarted = searchDiagNow();
-      const rowIndexes = new Uint8Array(baseRows.length);
-      for (const book of exactMatches) {
-        const rowIndex = rowLookup.get(book);
-        if (rowIndex !== undefined) rowIndexes[rowIndex] = 1;
-      }
-      const rowMappingMs = +(searchDiagNow() - rowMappingStarted).toFixed(3);
-      const rowAssemblyStarted = searchDiagNow();
-      const result = [];
-      for (let rowIndex = 0; rowIndex < baseRows.length; rowIndex += 1) {
-        if (!rowIndexes[rowIndex]) continue;
-        const row = baseRows[rowIndex];
-        const members = row?._editionGroup?.length ? row._editionGroup : [row];
-        const eligible = members.filter(book =>
-          repositoryIsVisible(book) && (!selectedTypes.size || selectedTypes.has(book.type)) &&
-          (!strictMixedGroupSearch || exactMatches.has(book))
-        );
-        if (!eligible.length) continue;
-        if (eligible.length === members.length) result.push(row);
-        else {
-          const representative = eligible.find(book => book === row) || eligible[0];
-          const narrowed = { ...row, ...representative, _editionGroup: eligible };
-          narrowed._repositoryLabels = uniqueRepositoryLabels(eligible);
-          result.push(narrowed);
-        }
-      }
-      if (queryText) diagLog('search_filter_pass', {
-        ...diagQueryInfo(queryText), catalogueBooks: sourceBooks.length,
-        candidateBooks: mixedFieldTextCandidates.size, visibleCandidates: exactMatches.size,
-        matchedBooks: exactMatches.size, resultRows: result.length,
-        resultBooks: result.reduce((n, row) => n + (row?._editionGroup?.length || 1), 0),
-        elapsedMs: +(searchDiagNow() - diagFilterStarted).toFixed(3),
-        path: 'mixed-field-text-index+base-view', partialIndex: true,
-        candidateMs: indexedCandidateMs, verifyMs, mixedTextFieldChecks: mixedTextStats.fieldChecks,
-        textIndexUsed: mixedTextIndexUsed, textPostingLists: mixedTextPostingCount,
-        verificationClauses: verificationQuery.clauses.length,
-        rowMappingMs, rowAssemblyMs: +(searchDiagNow() - rowAssemblyStarted).toFixed(3),
-        strictGroupSearch: strictMixedGroupSearch, selectedTypes: selectedTypes.size
-      });
-      return result;
-    }
-
-    // Field-qualified searches use their dedicated per-column indexes for
-    // both short and long values. Trigram intersections are a safe superset,
-    // so long values receive one exact verification pass before candidates are
-    // mapped directly to the already sorted/grouped base rows. This prevents
-    // the generic partial-bigram path from sorting and regrouping huge results.
-    const indexedFieldOnly = Boolean(fieldOnly && hasFieldIndexes && indexedCandidates);
-    const fieldBaseViewReady = unfilteredViewCache.source === sourceBooks &&
-      unfilteredViewCache.key === viewKey &&
-      Array.isArray(unfilteredViewCache.books);
-    if (indexedFieldOnly && !fieldBaseViewReady) {
-      if (queryText) diagLog('field_indexed_query_waiting_for_base_view', {
-        ...diagQueryInfo(queryText), catalogueBooks: sourceBooks.length,
-        baseViewSourceMatches: unfilteredViewCache.source === sourceBooks,
-        baseViewKeyMatches: unfilteredViewCache.key === viewKey,
-        baseViewRows: unfilteredViewCache.books?.length ?? 0
-      });
-      return [];
-    }
-    if (indexedFieldOnly && fieldBaseViewReady) {
-      const baseRows = unfilteredViewCache.books;
-      const selectedTypeKey = [...selectedTypes].sort().join('|');
-      const fieldIndexRefs = fieldOnly.map(clause => fieldSearchIndexCaches.get(clause.field)?.index || null);
-      const cachedFieldResult = fieldQueryResultCache;
-      const sameFieldIndexes = cachedFieldResult?.fieldIndexes?.length === fieldIndexRefs.length &&
-        fieldIndexRefs.every((index, position) => cachedFieldResult.fieldIndexes[position] === index);
-      if (cachedFieldResult && cachedFieldResult.source === sourceBooks &&
-          cachedFieldResult.viewKey === viewKey && cachedFieldResult.baseRows === baseRows &&
-          cachedFieldResult.query === queryText && cachedFieldResult.selectedTypeKey === selectedTypeKey && sameFieldIndexes) {
-        if (queryText) diagLog('search_filter_pass', { ...diagQueryInfo(queryText), catalogueBooks: sourceBooks.length,
-          candidateBooks: indexedCandidates.size, resultRows: cachedFieldResult.rows.length,
-          elapsedMs: +(searchDiagNow() - diagFilterStarted).toFixed(3), path: 'field-query-result-cache',
-          selectedTypes: selectedTypes.size, cacheHit: true });
-        return cachedFieldResult.rows;
-      }
-      const rowLookupStarted = searchDiagNow();
-      const rowLookup = getShortQueryRowLookup(sourceBooks, unfilteredViewCache.key, baseRows);
-      const rowLookupMs = +(searchDiagNow() - rowLookupStarted).toFixed(3);
-      // Postings for queries up to three normalized characters are exact:
-      // one/two-character queries use their dedicated postings and a three-
-      // character query is itself one complete trigram. Only longer substrings
-      // need an exact pass after trigram intersection (year ranges always do).
-      const clausesToVerify = fieldOnly.filter(clause =>
-        Array.from(normalizeText(clause.value)).length > 3 ||
-        (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))
-      );
-      const needsExactVerification = clausesToVerify.length > 0;
-      const verifyStarted = searchDiagNow();
-      // If postings are already exact and no visibility/type filter applies,
-      // reuse the candidate Set instead of copying every matching book again.
-      const hiddenRepositories = ensureHiddenRepositoriesSet();
-      const repositoryClause = fieldOnly.find(clause => clause.field === 'repository') || null;
-      const repositoryQuery = repositoryClause?.value || '';
-      const repositoryNeedsLabelFallback = Boolean(repositoryClause &&
-        Array.from(normalizeText(repositoryClause.value)).length > 3);
-      const canReuseCandidates = !needsExactVerification && !hiddenRepositories.size && !selectedTypes.size;
-      const exactCandidates = canReuseCandidates ? indexedCandidates : new Set();
-      let repositoryRawMatchCount = 0;
-      let repositoryFallbackCount = 0;
-      let hiddenRepositorySkipCount = 0;
-      if (!canReuseCandidates) for (const book of indexedCandidates) {
-        if (selectedTypes.size && !selectedTypes.has(book.type)) continue;
-        let rawRepositoryMatches = false;
-        if (repositoryNeedsLabelFallback) {
-          rawRepositoryMatches = normalizedRawRepositoryValue(book).includes(repositoryQuery);
-          if (rawRepositoryMatches) repositoryRawMatchCount += 1;
-          else repositoryFallbackCount += 1;
-        }
-        let resolvedRepository = null;
-        if (hiddenRepositories.size || (repositoryNeedsLabelFallback && !rawRepositoryMatches)) {
-          resolvedRepository = repositoryLabel(book);
-          if (hiddenRepositories.size && hiddenRepositories.has(clean(resolvedRepository) || 'ללא מאגר')) { hiddenRepositorySkipCount += 1; continue; }
-        }
-        let matches = true;
-        for (const clause of clausesToVerify) {
-          if (clause.field === 'repository') {
-            const clauseRepositoryQuery = clause.value;
-            // Reuse the first clause's raw check only for that same value.
-            // Repeated repository clauses each need their own exact substring.
-            if (clauseRepositoryQuery === repositoryQuery ? rawRepositoryMatches :
-                normalizedRawRepositoryValue(book).includes(clauseRepositoryQuery)) continue;
-            resolvedRepository ??= repositoryLabel(book);
-            const labelValue = normalizeText(resolvedRepository);
-            if (labelValue.includes(clauseRepositoryQuery)) continue;
-            const combinedValue = normalizeText([book?.repository, resolvedRepository].filter(Boolean).join(' '));
-            if (!combinedValue.includes(clauseRepositoryQuery)) { matches = false; break; }
-            continue;
-          }
-          const fieldValue = advancedFieldValue(book, clause.field);
-          if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '')) {
-            const [start, end] = clause.rawValue.split(/\s*[-–—]\s*/).map(Number);
-            if (!(clean(fieldValue).match(/\d{3,4}/g) || []).some(year => Number(year) >= start && Number(year) <= end)) { matches = false; break; }
-          } else if (!fieldValue.includes(clause.value)) { matches = false; break; }
-        }
-        if (matches) exactCandidates.add(book);
-      }
-      const verifyMs = +(searchDiagNow() - verifyStarted).toFixed(3);
-      const rowMappingStarted = searchDiagNow();
-      // Mark matching display rows in a compact bitmap instead of allocating a
-      // large Set and sorting tens of thousands of row indexes. The base view is
-      // already in display order, so a linear bitmap walk preserves that order
-      // and is substantially cheaper for broad repository searches.
-      const rowIndexes = new Uint8Array(baseRows.length);
-      let candidateRowCount = 0;
-      for (const book of exactCandidates) {
-        const rowIndex = rowLookup.get(book);
-        if (rowIndex !== undefined && rowIndexes[rowIndex] === 0) {
-          rowIndexes[rowIndex] = 1;
-          candidateRowCount += 1;
-        }
-      }
-      const rowMappingMs = +(searchDiagNow() - rowMappingStarted).toFixed(3);
-      const rowAssemblyStarted = searchDiagNow();
-      const result = [];
-      for (let rowIndex = 0; rowIndex < baseRows.length; rowIndex += 1) {
-        if (rowIndexes[rowIndex] === 0) continue;
-        const row = baseRows[rowIndex];
-        const members = row?._editionGroup?.length ? row._editionGroup : [row];
-        const matchedMembers = members.filter(book => exactCandidates.has(book));
-        if (!matchedMembers.length) continue;
-        if (matchedMembers.length === members.length) result.push(row);
-        else {
-          const representative = matchedMembers.find(book => book === row) || matchedMembers[0];
-          const narrowed = { ...row, ...representative, _editionGroup: matchedMembers };
-          narrowed._repositoryLabels = uniqueRepositoryLabels(matchedMembers);
-          result.push(narrowed);
-        }
-      }
-      if (queryText) diagLog('search_filter_pass', { ...diagQueryInfo(queryText), catalogueBooks: sourceBooks.length,
-        candidateBooks: indexedCandidates.size, verifiedBooks: exactCandidates.size,
-        visibleCandidates: exactCandidates.size, matchedBooks: exactCandidates.size,
-        resultRows: result.length, resultBooks: result.reduce((n, row) => n + (row?._editionGroup?.length || 1), 0),
-        elapsedMs: +(searchDiagNow() - diagFilterStarted).toFixed(3),
-        path: fieldOnly.length > 1 ? 'field-multi-index-row-lookup' : 'field-index-row-lookup',
-        partialIndex: false, candidateMs: indexedCandidateMs, verifyMs, rowLookupMs, rowMappingMs,
-        rowAssemblyMs: +(searchDiagNow() - rowAssemblyStarted).toFixed(3),
-        candidateRows: candidateRowCount, clauses: fieldOnly.map(clause => ({ field: clause.field, valueChars: Array.from(normalizeText(clause.value)).length })),
-        exactVerificationFields: clausesToVerify.map(clause => clause.field), reusedCandidateSet: canReuseCandidates,
-        selectedTypes: selectedTypes.size, repositoryRawMatchCount, repositoryFallbackCount,
-        hiddenRepositorySkipCount, cacheHit: false });
-      fieldQueryResultCache = { source: sourceBooks, viewKey, baseRows, query: queryText,
-        selectedTypeKey, fieldIndexes: fieldIndexRefs, rows: result };
-      return result;
-    }
-
-    const strictGroupSearch = query.clauses.some(clause =>
-      clause.kind === 'field' && ['repository', 'type'].includes(clause.field)
-    );
-    const reusableBaseViewForSearch = query.clauses.length > 0 && !strictGroupSearch &&
-      unfilteredViewCache.source === sourceBooks &&
-      unfilteredViewCache.key === viewKey &&
-      Array.isArray(unfilteredViewCache.books);
-    // For indexed queries, filter only the candidate set. When the pre-sorted
-    // grouped base view is available, skip an unnecessary candidate sort: the
-    // row-index lookup below restores the exact display order directly.
-    let candidateSource = sourceBooks;
-    if (indexedCandidates) {
-      if (!searchIndex || searchIndex.partial || reusableBaseViewForSearch) {
-        candidateSource = Array.from(indexedCandidates);
-      } else {
-        // Resolve each book's catalogue position once. The old comparator queried
-        // the order Map repeatedly during O(n log n) sorting.
-        const orderedCandidates = Array.from(indexedCandidates, book => [searchIndex.order.get(book) ?? 0, book]);
-        orderedCandidates.sort((a, b) => a[0] - b[0]);
-        candidateSource = orderedCandidates.map(entry => entry[1]);
-      }
-    }
-    // Apply both visibility constraints in one pass to avoid two intermediate
-    // arrays on every search.
-    const visible = [];
-    for (const book of candidateSource) {
-      if (hasHiddenRepositories && !repositoryIsVisible(book)) continue;
-      if (selectedTypes.size && !selectedTypes.has(book.type)) continue;
-      visible.push(book);
-    }
-    // For plain-text queries the inverted index has already applied the exact
-    // per-word substring test across all searchable fields. Re-running the full
-    // normalized haystack matcher for every candidate duplicated work on the
-    // hottest search path. Keep verification for field/negative/missing clauses,
-    // whose semantics are more specific than the cross-field posting lookup.
-    const plainTextOnly = Boolean(indexedCandidates && searchIndex && !searchIndex.partial &&
-      searchIndex.bookCount === sourceBooks.length && query.clauses.length > 0 &&
-      query.clauses.every(clause => clause.kind === 'text'));
-    const matches = !query.clauses.length
-      ? visible
-      : (plainTextOnly ? visible : visible.filter(book => matchesAdvancedQuery(book, query)));
-
-    // A normal title/author/topic search should reveal the complete edition
-    // group (including its other visible repositories), not just the edition
-    // that happened to satisfy the search. An explicit repository/type clause
-    // remains strict so "מאגר:HebrewBooks" does not pull another repository
-    // into the result.
-    let books = matches;
-    let alreadyGroupedInBaseView = false;
-    if (query.clauses.length && !strictGroupSearch && (state.refreshSettings.showEditions !== false || reusableBaseViewForSearch)) {
-      // The compact sidecar intentionally does not persist the large editionGroups
-      // Map. Do not compensate by scanning all 254k catalogue books and rebuilding
-      // every edition key for each common query. Reuse the already sorted/grouped
-      // base view and map only the actual matches to their visible edition rows.
-      const hasReusableBaseView = reusableBaseViewForSearch;
-      if (hasReusableBaseView) {
-        const baseRows = unfilteredViewCache.books;
-        const rowLookup = getShortQueryRowLookup(sourceBooks, unfilteredViewCache.key, baseRows);
-        const rowIndexes = new Set();
-        for (const book of matches) {
-          const rowIndex = rowLookup.get(book);
-          if (rowIndex !== undefined) rowIndexes.add(rowIndex);
-        }
-        books = [];
-        for (const rowIndex of [...rowIndexes].sort((a, b) => a - b)) {
-          // The same source/view key already proves visibility and type
-          // eligibility for every member. Normal search expands to that whole
-          // prepared row, so do not normalize its repository a second time.
-          books.push(baseRows[rowIndex]);
-        }
-        alreadyGroupedInBaseView = true;
-      } else {
-        const matchedSet = new Set(matches);
-        const groupKeys = new Set();
-        for (const book of matches) {
-          const key = editionGroupKey(book);
-          if (key) groupKeys.add(key);
-        }
-        if (groupKeys.size) {
-          if (indexedCandidates && searchIndex?.editionGroups?.size) {
-            const expanded = new Set(matches);
-            for (const key of groupKeys) {
-              for (const member of searchIndex.editionGroups.get(key) || []) {
-                const book = typeof member === 'number' ? sourceBooks[member] : member;
-                if (book && repositoryIsVisible(book) && (!selectedTypes.size || selectedTypes.has(book.type))) expanded.add(book);
-              }
-            }
-            books = [...expanded];
-          } else {
-            // Safe compatibility fallback when no reusable base view exists.
-            books = sourceBooks.filter(book => {
-              if (!repositoryIsVisible(book) || (selectedTypes.size && !selectedTypes.has(book.type))) return false;
-              const key = editionGroupKey(book);
-              return key ? groupKeys.has(key) : matchedSet.has(book);
-            });
-          }
-        }
-      }
-    }
-
-    let sorted = alreadyGroupedInBaseView ? books : sortBookList(books, state.sortKey, state.sortDirection);
-    if (query.clauses.length === 1 && query.clauses[0].kind !== 'field' && query.clauses[0].kind !== 'not' && query.clauses[0].kind !== 'missing') {
-      const prefix = normalizeText(query.clauses[0].value);
-      if (prefix) {
-        const beginsWithQuery = book => normalizeText(clean(bookDisplayTitle(book))).startsWith(prefix);
-        // Keep the normal sort order within each relevance tier.
-        const leading = [], remaining = [];
-        for (const book of sorted) (beginsWithQuery(book) ? leading : remaining).push(book);
-        sorted = leading.concat(remaining);
-      }
-    }
-    // "קיימים" counts every physical/catalogue edition. "מוצגים" groups
-    // equivalent editions into one visible row, while retaining every visible
-    // edition behind that row.
-    const grouped = alreadyGroupedInBaseView ? sorted : (state.refreshSettings.showEditions === false
-      ? sorted.map(book => ({ ...book, _editionGroup: [book] }))
-      : groupCatalogEditions(sorted));
-    if (!query.clauses.length) {
-      unfilteredViewCache = { source: sourceBooks, key: viewKey, books: grouped };
-      persistUnfilteredView(sourceBooks, viewKey, grouped, sorted);
-    }
-    if (queryText) diagLog('search_filter_pass', { ...diagQueryInfo(queryText), catalogueBooks: sourceBooks.length, candidateBooks: indexedCandidates?.size ?? sourceBooks.length, visibleCandidates: visible.length, matchedBooks: matches.length, resultRows: grouped.length, resultBooks: grouped.reduce((n, row) => n + (row?._editionGroup?.length || 1), 0), elapsedMs: +(searchDiagNow() - diagFilterStarted).toFixed(3), path: mixedFieldTextQuery && indexedCandidates ? 'mixed-field-index+candidate-text-verify' : searchIndex?.partial && indexedCandidates ? (alreadyGroupedInBaseView ? 'partial-bigram-index+base-view' : 'partial-bigram-index') : indexedCandidates ? 'inverted-index' : 'fallback-scan', partialIndex: Boolean(searchIndex?.partial), clauses: query.clauses.map(c => ({ kind: c.kind, field: c.field || null })), selectedTypes: selectedTypes.size, expandedEditionGroups: grouped.filter(row => (row?._editionGroup?.length || 1) > 1).length, expandedEditionBooks: grouped.reduce((n, row) => n + Math.max(0, (row?._editionGroup?.length || 1) - 1), 0) });
-    return grouped;
+    const query = parseAdvancedQuery(queryText), viewKey = unfilteredViewKey();
+    if (query.clauses.length) return filteredNumericBooks(sourceBooks, query, viewKey);
+    if (unfilteredViewCache.source === sourceBooks && unfilteredViewCache.key === viewKey && unfilteredViewCache.books) return unfilteredViewCache.books;
+    const restored = restorePersistedUnfilteredView(sourceBooks, viewKey);
+    if (restored) { unfilteredViewCache = { source: sourceBooks, key: viewKey, books: restored }; scheduleCatalogMemorySync(); return restored; }
+    const selectedTypes = getSelectedBookTypesSet(), hidden = ensureHiddenRepositoriesSet();
+    const visible = sourceBooks.filter(book => (!hidden.size || repositoryIsVisible(book, hidden)) && (!selectedTypes.size || selectedTypes.has(book.type)));
+    const sorted = sortBookList(visible, state.sortKey, state.sortDirection), rows = groupCatalogEditions(sorted);
+    unfilteredViewCache = { source: sourceBooks, key: viewKey, books: rows }; scheduleCatalogMemorySync();
+    persistUnfilteredView(sourceBooks, viewKey, rows, sorted);
+    return rows;
   }
 
   function finishPendingSearchPaint(generation, paintMetrics = {}) {
@@ -9227,7 +9291,7 @@
     if (!queryNeedsIndex && !hasCachedInitialView) {
       const restored = restorePersistedUnfilteredView(allBooks, initialViewKey);
       if (restored) {
-        unfilteredViewCache = { source: allBooks, key: initialViewKey, books: restored };
+        unfilteredViewCache = { source: allBooks, key: initialViewKey, books: restored }; scheduleCatalogMemorySync();
         scheduleShortSearchWarmup();
       } else {
         renderInitialCatalogAsync(generation, allBooks, initialViewKey);
@@ -9275,12 +9339,12 @@
       });
       return;
     }
-    if (queryNeedsIndex && searchIndexEnabled && !exactRows && !indexReadyForSnapshot && !searchInProgress) {
+    if (queryNeedsIndex && searchIndexEnabled && !exactRows && !searchInProgress) {
       runPendingSearch(appliedSearchQuery);
       return;
     }
     const filterStartedAt = searchDiagNow();
-    const books = exactRows || (queryNeedsIndex && searchInProgress && !indexReadyForSnapshot ? [] : filteredBooks(allBooks));
+    const books = exactRows || (queryNeedsIndex && searchInProgress ? [] : filteredBooks(allBooks));
     if (hasSearchQuery && searchDiagnostics.generation === searchRunGeneration && !searchInProgress) {
       searchDiagnostics.filterMs = searchDiagNow() - filterStartedAt;
       searchDiagnostics.resultCount = books.length;
@@ -9297,15 +9361,16 @@
       // Hiding the sorted column can invalidate the prepared order. Rebuild
       // that full-catalogue view cooperatively instead of sorting it here.
       if (!queryNeedsIndex && sortChanged) { render(); return; }
-      if (queryNeedsIndex) sortBookList(books, state.sortKey, state.sortDirection, true);
+      if (queryNeedsIndex && sortChanged) { runPendingSearch(appliedSearchQuery); return; }
     }
-    renderedBooks = books; renderedColumns = columns; renderedCount = 0;
+    clearVisibleColumnValues();
+    renderedBooks = books; renderedColumns = columns; scheduleCatalogMemorySync(); renderedCount = 0;
     pendingCatalogFocusIndex = null;
     prepareCatalogSelection();
     // While the index is being restored or built, zero rows means “not ready”,
     // not “no matches”. Keep result count/export/empty-state out of the way until
     // the current query has actually been evaluated against a ready index.
-    const searchAwaitingIndex = queryNeedsIndex && searchInProgress && !exactRows && !indexReadyForSnapshot;
+    const searchAwaitingIndex = queryNeedsIndex && searchInProgress && !exactRows;
     if (el.searchResultCount) {
       el.searchResultCount.textContent = hasSearchQuery && !searchAwaitingIndex ? `${books.length.toLocaleString('he-IL')} ספרים נמצאו` : '';
       el.searchResultCount.classList.toggle('hidden', !hasSearchQuery || searchAwaitingIndex);
@@ -9371,7 +9436,11 @@
     } else setTimeout(resolve, 0);
   });
 
-  async function sortCatalogAsync(books, key, direction, generation, isCurrent = () => true) {
+  async function sortCatalogAsync(books, key, direction, generation, isCurrent = () => true, task = null) {
+    if (!task) return runCatalogHeavyTask(`view:sort:${++catalogHeavySequence}`,
+      owned => sortCatalogAsync(books, key, direction, generation, isCurrent, owned), { optional: false, priority: 10, isCurrent })
+      .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
+    task.accountMemory?.(books.length * 320);
     const factor = direction === 'desc' ? -1 : 1;
     const decorated = new Array(books.length);
     for (let start = 0; start < books.length; start += CATALOG_PREPARE_CHUNK) {
@@ -9382,7 +9451,7 @@
         decorated[i] = { book, index: i, primary: key === 'title' ? title : sortValue(book, key), title,
           identity: clean(book.bookUid || book.uid || book.id), repositorySort: repositorySortInfo(book) };
       }
-      if (end < books.length) await yieldCatalogThread();
+      if (end < books.length) await catalogTaskCheckpoint(task);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
     }
     const compare = (a, b) => {
@@ -9406,34 +9475,37 @@
           target[out++] = compare(source[a], source[b]) <= 0 ? source[a++] : source[b++];
           if (++work >= CATALOG_SORT_COMPARE_BUDGET) {
             work = 0;
-            await yieldCatalogThread();
+            await catalogTaskCheckpoint(task);
             if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
           }
         }
         while (a < mid) {
           target[out++] = source[a++];
-          if (++work >= CATALOG_SORT_COMPARE_BUDGET) { work = 0; await yieldCatalogThread(); if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null; }
+          if (++work >= CATALOG_SORT_COMPARE_BUDGET) { work = 0; await catalogTaskCheckpoint(task); if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null; }
         }
         while (b < right) {
           target[out++] = source[b++];
-          if (++work >= CATALOG_SORT_COMPARE_BUDGET) { work = 0; await yieldCatalogThread(); if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null; }
+          if (++work >= CATALOG_SORT_COMPARE_BUDGET) { work = 0; await catalogTaskCheckpoint(task); if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null; }
         }
       }
       [source, target] = [target, source];
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
-      await yieldCatalogThread();
+      await catalogTaskCheckpoint(task);
     }
     const ordered = new Array(source.length);
     for (let start = 0; start < source.length; start += CATALOG_PREPARE_CHUNK) {
       const end = Math.min(start + CATALOG_PREPARE_CHUNK, source.length);
       for (let i = start; i < end; i += 1) ordered[i] = source[i].book;
-      if (end < source.length) await yieldCatalogThread();
+      if (end < source.length) await catalogTaskCheckpoint(task);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
     }
     return ordered;
   }
 
-  async function groupCatalogEditionsAsync(sorted, generation, isCurrent = () => true) {
+  async function groupCatalogEditionsAsync(sorted, generation, isCurrent = () => true, task = null) {
+    if (!task) return runCatalogHeavyTask(`view:group:${++catalogHeavySequence}`,
+      owned => groupCatalogEditionsAsync(sorted, generation, isCurrent, owned), { optional: false, priority: 10, isCurrent })
+      .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
     const groupedMode = state.refreshSettings.showEditions !== false;
     const stillCurrent = () => groupedMode === (state.refreshSettings.showEditions !== false) && isCurrent() && (generation == null || generation === renderGeneration);
     const result = [], groups = new Map();
@@ -9460,7 +9532,7 @@
         }
       }
       if (i && i % CATALOG_PREPARE_CHUNK === 0) {
-        await yieldCatalogThread();
+        await catalogTaskCheckpoint(task);
         if (!stillCurrent()) return null;
       }
     }
@@ -9473,7 +9545,7 @@
           ? { ...book, _editionGroup: [...book._editionGroup], _repositoryLabels: uniqueRepositoryLabels(book._editionGroup) }
           : book;
       }
-      if (end < result.length) await yieldCatalogThread();
+      if (end < result.length) await catalogTaskCheckpoint(task);
       if (!stillCurrent()) return null;
     }
     return finalized;
@@ -9523,7 +9595,7 @@
       const restored = await restorePersistedUnfilteredViewAsync(allBooks, viewKey, generation);
       if (!stillCurrent()) return;
       if (restored) {
-        unfilteredViewCache = { source: allBooks, key: viewKey, books: restored };
+        unfilteredViewCache = { source: allBooks, key: viewKey, books: restored }; scheduleCatalogMemorySync();
         const visibleBooks = restored.flatMap(row => row?._editionGroup?.length ? row._editionGroup : [row]);
         const availableKeys = columnDataKeys(visibleBooks);
         const columns = columnsWithData(availableKeys);
@@ -9547,7 +9619,7 @@
       if (!sorted || !stillCurrent()) return;
       const grouped = await groupCatalogEditionsAsync(sorted, generation, stillCurrent);
       if (!grouped || !stillCurrent()) return;
-      unfilteredViewCache = { source: allBooks, key: viewKey, books: grouped };
+      unfilteredViewCache = { source: allBooks, key: viewKey, books: grouped }; scheduleCatalogMemorySync();
       persistUnfilteredView(allBooks, viewKey, grouped, sorted);
       const availableKeys = columnDataKeys(visible);
       const columns = columnsWithData(availableKeys);
@@ -9612,97 +9684,248 @@
     return root?.host instanceof Element ? root.host : null;
   }
 
-  function catalogVirtualStep() {
-    const zoom = Math.max(0.5, Number.parseFloat(getComputedStyle(el.bookList).getPropertyValue('--catalog-zoom')) || 1);
-    const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-    return { row: CATALOG_ROW_HEIGHT_REM * rem * zoom, gap: CATALOG_ROW_GAP_REM * rem * zoom };
-  }
+  // One frame owns all main-catalogue geometry reads, followed by all writes.
+  // Scroll offsets are read each frame; dimensions, ancestry and scroll-owner
+  // discovery are cached until resize, zoom, content/layout or reparent changes.
+  let catalogLayoutFrame = 0;
+  let catalogLayoutPending = {};
+  let catalogGeometry = null;
+  let catalogGeometryDirty = true;
+  let catalogAncestors = [];
+  let catalogAncestorDisposers = [];
+  let catalogLayoutObservers = [];
+  let catalogHorizontalSource = null;
+  let catalogRequestedColumns = null;
+  let catalogLayoutBound = false;
+  let catalogObservedAncestorsDirty = true;
+  let catalogWindowRowHeight = 0;
+  const catalogLayoutStats = { frames: 0, geometryReads: 0, ownerDiscoveries: 0, rowCommits: 0, createdRows: 0 };
 
+  function catalogEventTarget(event) { return event.composedPath?.()[0] || event.target; }
+  function catalogActiveElement() {
+    let active = document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    return active;
+  }
+  function listenCatalogUi(target, type, handler, options) {
+    if (!target?.addEventListener) return;
+    target.addEventListener(type, handler, options);
+    catalogUiDisposers.push(() => target.removeEventListener(type, handler, options));
+  }
+  function composedAncestors(element) {
+    const result = [];
+    for (let parent = composedParentElement(element); parent; parent = composedParentElement(parent)) result.push(parent);
+    return result;
+  }
+  function scrollPositionSnapshot(element) {
+    return { x: window.scrollX || 0, y: window.scrollY || 0,
+      ancestors: composedAncestors(element).filter(node => node !== document.body && node !== document.documentElement).map(node => ({ node, x: node.scrollLeft, y: node.scrollTop })) };
+  }
+  function scrollDisplacement(snapshot) {
+    let x = (window.scrollX || 0) - snapshot.x, y = (window.scrollY || 0) - snapshot.y;
+    for (const value of snapshot.ancestors) { x += value.node.scrollLeft - value.x; y += value.node.scrollTop - value.y; }
+    return { x, y };
+  }
+  function invalidateCatalogGeometry() {
+    catalogGeometryDirty = true;
+    requestCatalogLayout({ rows: true, sticky: true, grid: true, sync: true });
+  }
+  function requestCatalogLayout(work = {}) {
+    if (catalogRestoreDisposed || appRunMode === 'background') return;
+    Object.assign(catalogLayoutPending, work);
+    if (!catalogLayoutFrame) catalogLayoutFrame = requestAnimationFrame(flushCatalogLayout);
+  }
+  function refreshCatalogAncestors() {
+    const current = composedAncestors(el.catalogScroll);
+    if (current.length === catalogAncestors.length && current.every((node, i) => node === catalogAncestors[i])) return false;
+    catalogAncestors = current;
+    catalogObservedAncestorsDirty = true;
+    catalogAncestorDisposers.splice(0).forEach(dispose => dispose());
+    const onScroll = event => {
+      if (event.target instanceof Element && lastCatalogScrollTarget !== event.target) { lastCatalogScrollTarget = event.target; catalogGeometryDirty = true; }
+      markCatalogInteraction(); requestCatalogLayout({ rows: true, sticky: true, sync: true });
+    };
+    for (const parent of current) {
+      parent.addEventListener('scroll', onScroll, { passive: true, capture: true });
+      catalogAncestorDisposers.push(() => parent.removeEventListener('scroll', onScroll, true));
+    }
+    catalogGeometryDirty = true;
+    return true;
+  }
+  function bindCatalogLayout() {
+    if (catalogLayoutBound) return;
+    catalogLayoutBound = true;
+    const onScroll = event => {
+      const target = event.target;
+      if (target instanceof Element && (target === el.catalogScroll || catalogAncestors.includes(target)) && lastCatalogScrollTarget !== target) { lastCatalogScrollTarget = target; catalogGeometryDirty = true; }
+      markCatalogInteraction(); requestCatalogLayout({ rows: true, sticky: true, sync: true });
+    };
+    listenCatalogUi(window, 'scroll', onScroll, { passive: true });
+    listenCatalogUi(document, 'scroll', onScroll, { passive: true, capture: true });
+    listenCatalogUi(window, 'resize', invalidateCatalogGeometry, { passive: true });
+    listenCatalogUi(document.fonts, 'loadingdone', invalidateCatalogGeometry);
+    let resizeObserver = null, treeObserver = null;
+    const observeGeometry = () => {
+      refreshCatalogAncestors();
+      resizeObserver?.disconnect();
+      const targets = new Set([document.documentElement, el.catalogScroll, el.bookList, el.catalogHeaderAnchor,
+        el.catalogHeaderViewport, document.querySelector('.topbar'), document.querySelector('.filters'), ...catalogAncestors]);
+      for (const target of targets) if (target instanceof Element) resizeObserver?.observe(target);
+      treeObserver?.disconnect();
+      const roots = new Set([document, ...catalogAncestors.map(node => node.getRootNode()), el.catalogScroll.getRootNode()]);
+      for (const root of roots) treeObserver?.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+      catalogObservedAncestorsDirty = false;
+    };
+    if (typeof ResizeObserver === 'function') resizeObserver = new ResizeObserver(invalidateCatalogGeometry);
+    if (typeof MutationObserver === 'function') treeObserver = new MutationObserver(records => {
+      const reparented = refreshCatalogAncestors();
+      if (reparented || catalogObservedAncestorsDirty) observeGeometry();
+      const layoutControls = [el.notice, el.bulkActions, el.catalogHeaderViewport, document.querySelector('.topbar'), document.querySelector('.filters')];
+      const relevant = records.some(record => record.type === 'childList'
+        ? record.target !== el.bookList && !el.bookList.contains(record.target)
+        : catalogAncestors.includes(record.target) || record.target === el.catalogScroll || record.target === document.documentElement ||
+          layoutControls.some(control => control && (control === record.target || control.contains(record.target))));
+      if (reparented || relevant) invalidateCatalogGeometry();
+    });
+    observeGeometry();
+    catalogLayoutObservers.push(() => { resizeObserver?.disconnect(); treeObserver?.disconnect(); });
+    invalidateCatalogGeometry();
+  }
+  function readCatalogGeometry() {
+    if (!el.bookList || !el.catalogScroll) return null;
+    refreshCatalogAncestors();
+    if (!catalogGeometryDirty && catalogGeometry) return catalogGeometry;
+    catalogGeometryDirty = false;
+    catalogLayoutStats.geometryReads += 1;
+    catalogLayoutStats.ownerDiscoveries += 1;
+    const list = el.bookList.getBoundingClientRect();
+    const catalog = el.catalogScroll.getBoundingClientRect();
+    const anchor = el.catalogHeaderAnchor?.getBoundingClientRect();
+    const topbarHeight = document.querySelector('.topbar')?.getBoundingClientRect().height || 0;
+    const filtersHeight = document.querySelector('.filters')?.getBoundingClientRect().height || 0;
+    const headerHeight = el.catalogHeaderViewport?.getBoundingClientRect().height || 0;
+    const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const zoom = state.pageZoom || 1;
+    const candidates = [el.catalogScroll, ...catalogAncestors];
+    const isScroller = candidate => candidate instanceof Element && candidate !== document.body && candidate !== document.documentElement &&
+      candidate.scrollHeight > candidate.clientHeight + 2 && ['auto', 'scroll', 'overlay', 'hidden'].includes(getComputedStyle(candidate).overflowY);
+    let scroller = candidates.includes(lastCatalogScrollTarget) && isScroller(lastCatalogScrollTarget) ? lastCatalogScrollTarget : candidates.find(isScroller) || null;
+    const scrollerRect = scroller ? (scroller === el.catalogScroll ? catalog : scroller.getBoundingClientRect()) : null;
+    catalogGeometry = { scroller, listOffset: scroller ? list.top - scrollerRect.top + scroller.scrollTop : list.top + window.scrollY,
+      viewportHeight: scroller ? Math.max(1, scroller.clientHeight) : Math.max(window.innerHeight, document.documentElement.clientHeight || 0),
+      availableWidth: el.catalogScroll.clientWidth, rem, zoom, row: CATALOG_ROW_HEIGHT_REM * rem * zoom, gap: CATALOG_ROW_GAP_REM * rem * zoom,
+      anchor, anchorScroll: el.catalogHeaderAnchor ? scrollPositionSnapshot(el.catalogHeaderAnchor) : null,
+      catalogBottom: catalog.bottom, catalogScroll: scrollPositionSnapshot(el.catalogScroll), topbarHeight, filtersHeight, headerHeight };
+    return catalogGeometry;
+  }
+  function catalogVirtualStep() {
+    if (catalogGeometry && !catalogGeometryDirty) return { row: catalogGeometry.row, gap: catalogGeometry.gap };
+    const rem = catalogGeometry?.rem || 16;
+    return { row: CATALOG_ROW_HEIGHT_REM * rem * (state.pageZoom || 1), gap: CATALOG_ROW_GAP_REM * rem * (state.pageZoom || 1) };
+  }
+  function catalogViewportMetrics(geometry = readCatalogGeometry()) {
+    if (!geometry) return { scroller: null, listOffset: 0, scrollTop: 0, viewportHeight: 1 };
+    return { scroller: geometry.scroller, listOffset: geometry.listOffset, viewportHeight: geometry.viewportHeight,
+      scrollTop: Math.max(0, (geometry.scroller ? geometry.scroller.scrollTop : window.scrollY) - geometry.listOffset) };
+  }
   function renderCatalogVirtualWindow(generation = renderGeneration) {
     if (generation !== renderGeneration) return;
     const { row, gap } = catalogVirtualStep();
     const top = node('div', 'catalog-virtual-spacer');
     const bottom = node('div', 'catalog-virtual-spacer');
+    top.style.display = 'none';
     bottom.style.height = `${Math.max(0, renderedBooks.length * (row + gap) - gap)}px`;
     catalogTopSpacer = top; catalogBottomSpacer = bottom;
     catalogWindowStart = -1; catalogWindowEnd = -1;
     catalogRowNodes.clear();
-    renderedCount = renderedBooks.length; // full logical list is immediately scrollable
+    renderedCount = renderedBooks.length;
     el.bookList.replaceChildren(top, bottom);
-    restoreCatalogueScrollIfNeeded();
+    invalidateCatalogGeometry();
     scheduleCatalogRestoreState();
-    paintCatalogWindow();
   }
-
-  function catalogViewportMetrics() {
-    const rect = el.bookList.getBoundingClientRect();
-    // Preserve host/Shadow DOM scroller discovery; window is only the fallback.
-    const isVerticalScroller = candidate => {
-      if (!(candidate instanceof Element) || candidate === document.body || candidate === document.documentElement) return false;
-      const style = getComputedStyle(candidate);
-      return candidate.scrollHeight > candidate.clientHeight + 2 &&
-        ['auto', 'scroll', 'overlay', 'hidden'].includes(style.overflowY);
-    };
-    let scroller = lastCatalogScrollTarget && isVerticalScroller(lastCatalogScrollTarget) &&
-      (lastCatalogScrollTarget === el.catalogScroll || lastCatalogScrollTarget.contains(el.bookList))
-      ? lastCatalogScrollTarget : null;
-    if (!scroller) {
-      for (let parent = el.catalogScroll; parent && parent !== document.body; parent = composedParentElement(parent)) {
-        if (isVerticalScroller(parent)) { scroller = parent; break; }
+  function paintCatalogWindow() { requestCatalogLayout({ rows: true }); }
+  function flushCatalogLayout() {
+    catalogLayoutFrame = 0;
+    const work = catalogLayoutPending; catalogLayoutPending = {};
+    if (catalogRestoreDisposed || !el.bookList?.isConnected) return;
+    catalogLayoutStats.frames += 1;
+    const geometry = readCatalogGeometry();
+    if (!geometry) return;
+    const metrics = catalogViewportMetrics(geometry);
+    const restoring = catalogRestoreScroll !== null && !state.loading && !searchInProgress;
+    if (restoring) metrics.scrollTop = Math.min(Math.max(0, renderedBooks.length - 1), catalogRestoreScroll) * (geometry.row + geometry.gap);
+    const grid = work.grid ? prepareCatalogGridTemplate(catalogRequestedColumns || renderedColumns, geometry) : null;
+    const horizontalSource = catalogHorizontalSource || el.catalogScroll;
+    const horizontal = horizontalSource.scrollLeft;
+    const horizontalTarget = horizontalSource === el.catalogHeaderViewport ? el.catalogScroll : el.catalogHeaderViewport;
+    const horizontalTargetPosition = horizontalTarget?.scrollLeft;
+    const anchorDelta = geometry.anchorScroll ? scrollDisplacement(geometry.anchorScroll) : { x: 0, y: 0 };
+    const catalogDelta = scrollDisplacement(geometry.catalogScroll);
+    const anchor = geometry.anchor ? { top: geometry.anchor.top - anchorDelta.y, left: geometry.anchor.left - anchorDelta.x, width: geometry.anchor.width } : null;
+    const stickyTop = geometry.topbarHeight + geometry.filtersHeight;
+    const pin = anchor && anchor.top <= stickyTop && geometry.catalogBottom - catalogDelta.y > stickyTop + Math.max(geometry.headerHeight, 1);
+    let plan = null;
+    if ((work.rows || restoring) && renderedBooks.length && catalogTopSpacer && el.bookList.contains(catalogTopSpacer)) {
+      const count = renderedBooks.length, step = geometry.row + geometry.gap;
+      const visibleCount = Math.ceil(metrics.viewportHeight / step) + CATALOG_OVERSCAN * 2;
+      const start = Math.max(0, Math.min(Math.max(0, count - visibleCount), Math.floor(metrics.scrollTop / step) - CATALOG_OVERSCAN));
+      const end = Math.min(count, start + visibleCount);
+      if (start !== catalogWindowStart || end !== catalogWindowEnd || geometry.row !== catalogWindowRowHeight) {
+        const startedAt = searchDiagNow(), created = new Map();
+        for (let index = start; index < end; index += 1) if (!catalogRowNodes.has(index)) created.set(index, createBookRow(renderedBooks[index], renderedColumns, index));
+        plan = { count, start, end, step, created, rowBuildMs: searchDiagNow() - startedAt };
       }
     }
-    const scrollerRect = scroller?.getBoundingClientRect();
-    const listOffset = scroller && scrollerRect ? rect.top - scrollerRect.top + scroller.scrollTop : rect.top + window.scrollY;
-    return {
-      scroller, listOffset,
-      scrollTop: scroller ? Math.max(0, scroller.scrollTop - listOffset) : Math.max(0, -rect.top),
-      viewportHeight: scroller ? Math.max(1, scroller.clientHeight) : Math.max(window.innerHeight, document.documentElement.clientHeight || 0)
-    };
-  }
-
-  function paintCatalogWindow() {
-    if (!el.bookList || !renderedBooks.length) return;
-    if (catalogWindowFrame) return;
-    catalogWindowFrame = requestAnimationFrame(() => {
-      catalogWindowFrame = 0;
-      if (!renderedBooks.length) return;
-      if (!catalogTopSpacer || !catalogBottomSpacer || !el.bookList.contains(catalogTopSpacer)) return;
-      const count = renderedBooks.length;
-      const { row, gap } = catalogVirtualStep();
-      const step = row + gap;
-      const { scroller, scrollTop, viewportHeight } = catalogViewportMetrics();
-      const firstVisible = Math.floor(scrollTop / step);
-      const visibleCount = Math.ceil(viewportHeight / step) + CATALOG_OVERSCAN * 2;
-      const start = Math.max(0, Math.min(Math.max(0, count - visibleCount), firstVisible - CATALOG_OVERSCAN));
-      const end = Math.min(count, start + visibleCount);
-      if (start === catalogWindowStart && end === catalogWindowEnd) {
-        focusPendingCatalogRow();
-        return;
+    // No geometry reads below: shared styles, pinning, scroll and row DOM writes.
+    if (grid) commitCatalogGridTemplate(grid);
+    if (work.sticky || work.grid) {
+      setStyleIfChanged(document.documentElement, '--topbar-height', `${geometry.topbarHeight}px`);
+      setStyleIfChanged(document.documentElement, '--filters-height', `${geometry.filtersHeight}px`);
+      if (geometry.headerHeight) setStyleIfChanged(document.documentElement, '--catalog-header-height', `${geometry.headerHeight}px`);
+      const viewport = el.catalogHeaderViewport;
+      if (viewport) {
+        viewport.classList.toggle('pinned', Boolean(pin));
+        for (const [property, value] of [['top', `${stickyTop}px`], ['left', `${anchor?.left || 0}px`], ['width', `${anchor?.width || 0}px`]]) {
+          if (pin) setStyleIfChanged(viewport, property, value);
+          else if (viewport.style.getPropertyValue(property)) viewport.style.removeProperty(property);
+        }
       }
-      catalogWindowStart = start; catalogWindowEnd = end;
-      diagLog('catalog_virtual_window', { totalRows: count, start, end, scrollTop: +scrollTop.toFixed(1), viewportHeight: +viewportHeight.toFixed(1), scroller: scroller ? (scroller.id || scroller.className || scroller.tagName) : 'window' });
-      catalogTopSpacer.style.height = `${Math.max(0, start * step - (start ? gap : 0))}px`;
-      catalogBottomSpacer.style.height = `${Math.max(0, (count - end) * step - (count > end ? gap : 0))}px`;
-      const rowBuildStartedAt = searchDiagNow();
-      const createdRows = new Map();
-      for (let index = start; index < end; index += 1) {
-        const item = catalogRowNodes.get(index) || createBookRow(renderedBooks[index], renderedColumns, index);
-        if (!catalogRowNodes.has(index)) createdRows.set(index, item);
-        item.style.height = `${row}px`;
-        item.style.minHeight = `${row}px`;
-        item.style.maxHeight = `${row}px`;
-        item.style.boxSizing = 'border-box';
-        item.style.overflow = 'hidden';
+    }
+    if (work.sync && el.catalogHeaderViewport) {
+      if (horizontalTargetPosition !== horizontal) horizontalTarget.scrollLeft = horizontal;
+    }
+    catalogHorizontalSource = null;
+    if (restoring) restoreCatalogueScrollIfNeeded(metrics, geometry);
+    if (plan) {
+      const { count, start, end, step, created, rowBuildMs } = plan;
+      const commitStartedAt = searchDiagNow();
+      catalogWindowStart = start; catalogWindowEnd = end; catalogWindowRowHeight = geometry.row;
+      catalogTopSpacer.style.display = start ? '' : 'none';
+      catalogBottomSpacer.style.display = end < count ? '' : 'none';
+      setStyleIfChanged(catalogTopSpacer, 'height', `${Math.max(0, start * step - (start ? geometry.gap : 0))}px`);
+      setStyleIfChanged(catalogBottomSpacer, 'height', `${Math.max(0, (count - end) * step - (count > end ? geometry.gap : 0))}px`);
+      reconcileVirtualRows(el.bookList, catalogRowNodes, start, end, index => created.get(index), catalogBottomSpacer);
+      for (const row of catalogRowNodes.values()) {
+        setStyleIfChanged(row, 'height', `${geometry.row}px`); setStyleIfChanged(row, 'min-height', `${geometry.row}px`); setStyleIfChanged(row, 'max-height', `${geometry.row}px`);
+        row.style.boxSizing = 'border-box'; row.style.overflow = 'hidden';
       }
-      const rowBuildMs = searchDiagNow() - rowBuildStartedAt;
-      const domCommitStartedAt = searchDiagNow();
-      reconcileVirtualRows(el.bookList, catalogRowNodes, start, end, index => createdRows.get(index), catalogBottomSpacer);
-      focusPendingCatalogRow();
-      const domCommitMs = searchDiagNow() - domCommitStartedAt;
+      catalogLayoutStats.rowCommits += 1; catalogLayoutStats.createdRows += created.size;
+      const domCommitMs = searchDiagNow() - commitStartedAt;
+      diagLog('catalog_virtual_window', { totalRows: count, start, end, scrollTop: metrics.scrollTop, viewportHeight: metrics.viewportHeight, scroller: geometry.scroller?.id || 'window' });
       scheduleCatalogRestoreState(250);
       recordFirstCatalogueRows({ resultRows: count, paintedRows: end - start, rowBuildMs, domCommitMs });
       finishPendingSearchPaint(searchRunGeneration, { rowBuildMs, domCommitMs, paintedRows: end - start });
-    });
+    }
+    focusPendingCatalogRow();
+  }
+  function disposeCatalogLayout() {
+    if (catalogLayoutFrame) cancelAnimationFrame(catalogLayoutFrame);
+    catalogLayoutFrame = 0; catalogLayoutPending = {};
+    catalogAncestorDisposers.splice(0).forEach(dispose => dispose());
+    catalogLayoutObservers.splice(0).forEach(dispose => dispose());
+    catalogAncestors = []; catalogGeometry = null; catalogGeometryDirty = true;
+    catalogRequestedColumns = null; catalogHorizontalSource = null; lastCatalogScrollTarget = null;
+    catalogLayoutBound = false; catalogObservedAncestorsDirty = true;
   }
 
   function recordFirstCatalogueRows(metrics) {
@@ -9784,7 +10007,7 @@
     // Hiding the sort column really changes ordering; simple display/reorder
     // changes need only a new header and the current virtual rows.
     if (!columns.some(column => column.key === state.sortKey)) { render(); return; }
-    const focused = document.activeElement?.closest?.('[data-rendered-index]');
+    const focused = catalogActiveElement()?.closest?.('[data-rendered-index]');
     if (focused && el.bookList.contains(focused)) pendingCatalogFocusIndex = Number(focused.dataset.renderedIndex);
     renderedColumns = columns;
     renderCatalogHeader(columns);
@@ -9802,25 +10025,32 @@
     state.columnWidths[column.key] = Math.min(600, Math.max(70, Math.round(28 + longest * 7.2)));
     applyCatalogGridTemplate(renderedColumns); persistColumnWidths(); scheduleStickyHeader();
   }
-  function applyCatalogGridTemplate(columns = renderedColumns) {
+  function prepareCatalogGridTemplate(columns, geometry) {
     if (!el.catalogHeader || !el.bookList || !columns?.length) return;
     const zoom = state.pageZoom || 1;
-    const rootFontSize = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const rootFontSize = geometry.rem;
     const actionsWidth = ACTIONS_COLUMN_BASE_WIDTH;
     const gap = 0.75 * rootFontSize * zoom;
     const horizontalPadding = 1.8 * rootFontSize * zoom;
-    const availableWidth = Math.max(0, el.catalogScroll.clientWidth - actionsWidth - gap * columns.length - horizontalPadding - 2);
+    const availableWidth = Math.max(0, geometry.availableWidth - actionsWidth - gap * columns.length - horizontalPadding - 2);
     const desired = columns.map(column => (state.columnWidths[column.key] || defaultColumnWidth(column.key)) * zoom);
     const minimum = columns.map(column => Math.max(56, minimumColumnWidth(column.key) * zoom));
     const fitted = fitColumnWidths(desired, minimum, availableWidth);
     const pixelWidths = fitted.map(width => Math.floor(width));
     const template = pixelWidths.map(width => `${width}px`).join(' ');
     const totalWidth = pixelWidths.reduce((sum, width) => sum + width, 0) + actionsWidth + gap * columns.length + horizontalPadding + 2;
+    return { template, actionsWidth, totalWidth };
+  }
+  function commitCatalogGridTemplate({ template, actionsWidth, totalWidth }) {
     for (const target of [el.catalogHeader, el.bookList]) {
       setStyleIfChanged(target, '--catalog-grid-template', template);
       setStyleIfChanged(target, '--catalog-actions-width', `${actionsWidth}px`);
       setStyleIfChanged(target, '--catalog-content-width', `${Math.ceil(totalWidth)}px`);
     }
+  }
+  function applyCatalogGridTemplate(columns = renderedColumns) {
+    catalogRequestedColumns = columns;
+    requestCatalogLayout({ grid: true, sticky: true, sync: true });
   }
 
   function setStyleIfChanged(element, property, value) {
@@ -9836,6 +10066,32 @@
     if (minimumTotal >= availableWidth) return minimum;
     const ratio = (availableWidth - minimumTotal) / (desiredTotal - minimumTotal);
     return desired.map((width, index) => minimum[index] + (width - minimum[index]) * ratio);
+  }
+
+  // Retain display text only for a small recently visible working set. The
+  // result snapshot clears this cache; width/order-only changes can reuse it.
+  const visibleColumnCache = new Map();
+  const VISIBLE_COLUMN_CACHE_MAX_ROWS = 128;
+  const VISIBLE_COLUMN_CACHE_MAX_BYTES = 1024 * 1024;
+  let visibleColumnCacheBytes = 0;
+  function clearVisibleColumnValues() { visibleColumnCache.clear(); visibleColumnCacheBytes = 0; }
+  function visibleColumnValue(book, key) {
+    let entry = visibleColumnCache.get(book);
+    if (entry?.values.has(key)) {
+      visibleColumnCache.delete(book); visibleColumnCache.set(book, entry); catalogMemoryBudget.touch('view:visible');
+      return entry.values.get(key);
+    }
+    const value = columnValue(book, key);
+    const bytes = 64 + key.length * 2 + String(value).length * 2;
+    if (bytes > VISIBLE_COLUMN_CACHE_MAX_BYTES) return value;
+    if (!entry) { entry = { values: new Map(), bytes: 128 }; visibleColumnCache.set(book, entry); visibleColumnCacheBytes += 128; }
+    entry.values.set(key, value); entry.bytes += bytes; visibleColumnCacheBytes += bytes;
+    scheduleCatalogMemorySync();
+    while (visibleColumnCache.size > VISIBLE_COLUMN_CACHE_MAX_ROWS || visibleColumnCacheBytes > VISIBLE_COLUMN_CACHE_MAX_BYTES) {
+      const oldest = visibleColumnCache.keys().next().value;
+      visibleColumnCacheBytes -= visibleColumnCache.get(oldest).bytes; visibleColumnCache.delete(oldest);
+    }
+    return value;
   }
 
   function createBookRow(book, columns, renderedIndex = -1) {
@@ -9862,7 +10118,7 @@
       setCatalogSelection(recordIds, !recordIds.every(id => state.selectedManualIds.has(id)));
     });
     columns.forEach(column => {
-      const value = columnValue(book, column.key);
+      const value = visibleColumnValue(book, column.key);
       const className = column.key === 'title' ? 'book-title' : (column.key === 'repository' ? 'source-label' : 'catalog-value');
       const cell = node('div', className);
       if (value) cell.title = String(value);
@@ -9934,20 +10190,14 @@
     const zoom = state.pageZoom || 1;
     const startX = event.clientX, startWidth = header.getBoundingClientRect().width / zoom;
     try { event.currentTarget.setPointerCapture(event.pointerId); } catch (_) { /* optional */ }
-    let frame = 0, nextWidth = startWidth;
-    const flush = () => {
-      frame = 0;
-      state.columnWidths[key] = nextWidth;
-      applyCatalogGridTemplate(renderedColumns);
-      syncCatalogHeader(); scheduleStickyHeader();
-    };
     const move = moveEvent => {
-      nextWidth = resizedColumnWidth(startWidth, (moveEvent.clientX - startX) / zoom);
-      if (!frame) frame = requestAnimationFrame(flush);
+      state.columnWidths[key] = resizedColumnWidth(startWidth, (moveEvent.clientX - startX) / zoom);
+      // Pointer events update only the model; the shared frame applies the
+      // latest width after reading geometry once, even during rapid dragging.
+      applyCatalogGridTemplate(renderedColumns);
     };
     const stop = () => {
       window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', stop); window.removeEventListener('pointercancel', stop);
-      if (frame) { cancelAnimationFrame(frame); flush(); }
       activeColumnResizeCleanup = null;
       persistColumnWidths(); setTimeout(() => { suppressSortClick = false; }, 0);
     };
@@ -10030,10 +10280,9 @@
       confirmed = value === true || value?.confirmed === true;
     } catch (_) { confirmed = window.confirm(message); }
     if (!confirmed || manualWriteBlockedByExcel()) return;
-    const previous = state.manualBooks;
-    state.manualBooks = previous.filter(book => !ids.has(book.uid));
-    try { await persistManualBooks(); state.selectedManualIds.clear(); rebuildTypeFilter(); resetAndRender(); showNotice(`${ids.size.toLocaleString('he-IL')} רשומות נמחקו.`); }
-    catch (error) { state.manualBooks = previous; showNotice('מחיקת הרשומות נכשלה.', true); }
+    const next = state.manualBooks.filter(book => !ids.has(book.uid));
+    try { await persistManualBooks(next); state.manualBooks = next; invalidateCatalogDerivedData(); state.selectedManualIds.clear(); rebuildTypeFilter(); resetAndRender(); showNotice(`${ids.size.toLocaleString('he-IL')} רשומות נמחקו.`); }
+    catch (error) { showNotice('מחיקת הרשומות נכשלה.', true); }
   }
 
   async function activateBook(book, row, canTryOpen, customLink = safeHttpUrl(book.openLink)) {
@@ -10222,7 +10471,7 @@
     const cacheKey = relatedFilterCacheKey(list);
     if (relatedFilterCache.has(cacheKey)) {
       const cached = relatedFilterCache.get(cacheKey);
-      relatedFilterCache.delete(cacheKey); relatedFilterCache.set(cacheKey, cached);
+      relatedFilterCache.delete(cacheKey); relatedFilterCache.set(cacheKey, cached); catalogMemoryBudget.touch('related:filtered');
       return cached.books;
     }
     const query = parseAdvancedQuery(appliedSearchQuery);
@@ -10236,6 +10485,7 @@
     if (bytes <= RELATED_FILTER_CACHE_MAX_BYTES) {
       relatedFilterCache.set(cacheKey, { books: result, bytes });
       relatedFilterCacheBytes += bytes;
+      scheduleCatalogMemorySync();
       while (relatedFilterCache.size > 40 || relatedFilterCacheBytes > RELATED_FILTER_CACHE_MAX_BYTES) {
         const key = relatedFilterCache.keys().next().value;
         relatedFilterCacheBytes -= relatedFilterCache.get(key).bytes;
@@ -10482,8 +10732,8 @@
     const row = catalogRowNodes.get(pendingCatalogFocusIndex);
     if (!row) return;
     pendingCatalogFocusIndex = null;
+    // Its logical scroll position was set before this row was materialized.
     row.focus({ preventScroll: true });
-    row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   function renderRelatedBooks(container, books) {
@@ -10749,13 +10999,13 @@
     return catalogRestoreWrite;
   }
 
-  function restoreCatalogueScrollIfNeeded() {
+  function restoreCatalogueScrollIfNeeded(metrics, geometry) {
     if (catalogRestoreScroll === null || appRunMode === 'background' || state.loading || searchInProgress) return;
     const position = catalogRestoreScroll;
     catalogRestoreScroll = null;
     if (!renderedBooks.length) return;
-    const { row, gap } = catalogVirtualStep();
-    const { scroller, listOffset } = catalogViewportMetrics();
+    const { row, gap } = geometry || catalogVirtualStep();
+    const { scroller, listOffset } = metrics || catalogViewportMetrics();
     const top = Math.max(0, listOffset + Math.min(renderedBooks.length - 1, position) * (row + gap));
     if (scroller) scroller.scrollTop = top;
     else window.scrollTo({ top, behavior: 'instant' });
@@ -10782,6 +11032,11 @@
 
   function disposeCatalogUi() {
     catalogRestoreDisposed = true;
+    disposeCatalogLayout();
+    clearVisibleColumnValues();
+    catalogUiDisposers.splice(0).forEach(dispose => dispose());
+    catalogUiBound = false;
+    if (el.runSearch) el.runSearch.onclick = null;
     clearTimeout(catalogRestoreTimer); catalogRestoreTimer = null;
     catalogRestoreDialogObserver?.disconnect(); catalogRestoreDialogObserver = null;
     catalogRestoreEventDisposers.splice(0).forEach(dispose => dispose());
@@ -10837,7 +11092,7 @@
     if (!key || standaloneMode || !window.Otzaria) return Promise.resolve(null);
     if (authorBiographyCache.has(key)) {
       const cached = authorBiographyCache.get(key);
-      authorBiographyCache.delete(key); authorBiographyCache.set(key, cached);
+      authorBiographyCache.delete(key); authorBiographyCache.set(key, cached); catalogMemoryBudget.touch('related:biographies');
       return cached;
     }
     const request = sdkCall('tools.biographies', { query: author, limit: 5 })
@@ -10848,14 +11103,14 @@
           authorBiographyCacheBytes -= authorBiographyCacheSizes.get(key) || 0;
           const bytes = estimatedUiValueBytes(biography, AUTHOR_BIOGRAPHY_CACHE_MAX_BYTES) + key.length * 2;
           authorBiographyCacheSizes.set(key, bytes);
-          authorBiographyCacheBytes += bytes;
+          authorBiographyCacheBytes += bytes; scheduleCatalogMemorySync();
           trimAuthorBiographyCache();
         }
         return biography;
       });
     authorBiographyCache.set(key, request);
     authorBiographyCacheSizes.set(key, key.length * 2 + 64);
-    authorBiographyCacheBytes += key.length * 2 + 64;
+    authorBiographyCacheBytes += key.length * 2 + 64; scheduleCatalogMemorySync();
     trimAuthorBiographyCache();
     return request;
   }
@@ -11034,6 +11289,7 @@
 
   function applyBookDetails(book, details, invalidate = true, overwrite = false) {
     if (!book || !details) return book;
+    const originalValues = [book.author, book.additionalAuthors, book.topics, book.printingPlace, book.printingYear, book.path, book.generation, book.era];
     const authors = parseCatalogList(details.authors);
     const additions = {
       author: authors[0] || '',
@@ -11046,7 +11302,8 @@
     for (const [field, value] of Object.entries(additions)) if (clean(value) && (overwrite || !clean(book[field]))) book[field] = value;
     if (clean(details.generation) && (overwrite || !clean(book.generation))) book.generation = clean(details.generation);
     if (clean(details.era) && (overwrite || !clean(book.era))) book.era = clean(details.era);
-    markHostBooksDirty();
+    const changed = [book.author, book.additionalAuthors, book.topics, book.printingPlace, book.printingYear, book.path, book.generation, book.era].some((value, i) => value !== originalValues[i]);
+    if (changed) { markHostBooksDirty(state.hostBooks, book); commitHostCatalogSnapshot(state.hostBooks, { orderChanged: false }); }
     searchCache.delete(book);
     sortCache.delete(book);
     if (invalidate) invalidateCatalogDerivedData();
@@ -11268,9 +11525,9 @@
     const record = normalizeManualBook({ ...previousRecord, ...values, uid: el.editId.value || makeId(), targetHostKey, targetBookUid: state.hostBooks.find(book => hostIdentityKey(book) === targetHostKey)?.bookUid || '', updatedAt: new Date().toISOString() });
     if (!targetHostKey && (!record.title || !record.type)) return;
     const existing = state.manualBooks.findIndex(book => book.uid === record.uid);
-    if (existing >= 0) state.manualBooks[existing] = record; else state.manualBooks.push(record);
-    invalidateCatalogDerivedData();
-    try { await persistManualBooks(); closeEditor(); rebuildTypeFilter(); resetAndRender(); }
+    const next = state.manualBooks.slice();
+    if (existing >= 0) next[existing] = record; else next.push(record);
+    try { await persistManualBooks(next); state.manualBooks = next; invalidateCatalogDerivedData(); closeEditor(); rebuildTypeFilter(); resetAndRender(); }
     catch (error) { console.error('[book-catalog] save failed', error); showNotice('שמירת הספר הידני נכשלה.', true); }
   }
 
@@ -11282,10 +11539,9 @@
       confirmed = value === true || value?.confirmed === true;
     } catch (_) { confirmed = window.confirm(`למחוק את „${book.title}” מהקטלוג?`); }
     if (!confirmed || manualWriteBlockedByExcel()) return;
-    const previous = state.manualBooks;
-    state.manualBooks = previous.filter(item => item.uid !== book.uid);
-    try { await persistManualBooks(); rebuildTypeFilter(); resetAndRender(); }
-    catch (error) { state.manualBooks = previous; console.error('[book-catalog] delete failed', error); showNotice('מחיקת הספר נכשלה.', true); }
+    const next = state.manualBooks.filter(item => item.uid !== book.uid);
+    try { await persistManualBooks(next); state.manualBooks = next; invalidateCatalogDerivedData(); rebuildTypeFilter(); resetAndRender(); }
+    catch (error) { console.error('[book-catalog] delete failed', error); showNotice('מחיקת הספר נכשלה.', true); }
   }
 
   function getSelectedBookTypes() {
@@ -11299,15 +11555,15 @@
   function bindTypeFilterEvents() {
     // Keep the dropdown outside a wrapping label: a click on that label's
     // empty space can otherwise activate its first checkbox.
-    el.typeFilterButton.addEventListener('click', () => setTypeFilterOpen(el.typeFilterOptions.hidden));
-    el.typeFilterButton.addEventListener('keydown', event => {
+    listenCatalogUi(el.typeFilterButton, 'click', () => setTypeFilterOpen(el.typeFilterOptions.hidden));
+    listenCatalogUi(el.typeFilterButton, 'keydown', event => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
       event.preventDefault();
       setTypeFilterOpen(true);
       const checkboxes = [...el.typeFilterOptions.querySelectorAll('input[type="checkbox"]')];
       checkboxes[event.key === 'ArrowUp' ? checkboxes.length - 1 : 0]?.focus();
     });
-    el.typeFilterOptions.addEventListener('keydown', event => {
+    listenCatalogUi(el.typeFilterOptions, 'keydown', event => {
       if (!event.target.matches?.('input[type="checkbox"]')) return;
       if (event.key === 'Enter') {
         event.preventDefault(); event.target.click(); return;
@@ -11319,13 +11575,13 @@
       const destination = event.key === 'Home' ? 0 : event.key === 'End' ? checkboxes.length - 1 : Math.max(0, Math.min(checkboxes.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)));
       checkboxes[destination]?.focus();
     });
-    document.addEventListener('click', event => {
+    listenCatalogUi(document, 'click', event => {
       if (!el.typeFilterOptions.hidden && !el.typeFilterDropdown.contains(event.target)) setTypeFilterOpen(false);
     });
-    document.addEventListener('focusin', event => {
+    listenCatalogUi(document, 'focusin', event => {
       if (!el.typeFilterOptions.hidden && !el.typeFilterDropdown.contains(event.target)) setTypeFilterOpen(false);
     });
-    document.addEventListener('keydown', event => {
+    listenCatalogUi(document, 'keydown', event => {
       if (event.key !== 'Escape' || el.typeFilterOptions.hidden) return;
       // Close this popup before the catalog's Escape shortcut clears a query.
       event.preventDefault(); event.stopPropagation();
@@ -11580,10 +11836,10 @@
     const key = normalizeText(identity).replace(/[^a-z0-9\u0590-\u05ff]/gu, '');
     return key.includes('unofficialbooks') || key.includes('מאגרספריםלארשמי');
   }
-  let authorTitleSetCache = new WeakMap();
+  let authorTitleSetCache = createCatalogWeakMemo('memo:author-title');
   // Derived edition keys are expensive to normalize for hundreds of thousands of records.
   // Cache by book object and discard the cache whenever catalogue data are invalidated.
-  let editionGroupKeyCache = new WeakMap();
+  let editionGroupKeyCache = createCatalogWeakMemo('memo:edition');
   function authorTitleSetGroup(book) {
     if (!book || typeof book !== 'object') return null;
     if (authorTitleSetCache.has(book)) return authorTitleSetCache.get(book);
@@ -11695,7 +11951,7 @@
     // Text includes both retained keys and values. The fixed charge estimates
     // Map/node/string headers and recency links; it is not a heap measurement.
     const maxBytes = maxCodeUnits * 2;
-    let codeUnits = 0, oldest = null, newest = null;
+    let codeUnits = 0, oldest = null, newest = null, reads = 0;
     const unlink = entry => {
       if (entry.previous) entry.previous.next = entry.next;
       else oldest = entry.next;
@@ -11722,6 +11978,7 @@
         // Map delete/reinsert on every hit creates churn for repeated metadata
         // and makes oldest-key iteration walk deleted slots during broad scans.
         if (entry !== newest) { unlink(entry); append(entry); }
+        if (++reads % 256 === 0) catalogMemoryBudget.touch(this === searchCache ? 'text:document' : 'text:fields');
         return entry.value;
       },
       set(key, value) {
@@ -11733,7 +11990,7 @@
         while (entries.size && (entries.size >= maxEntries ||
             (codeUnits + units) * 2 + (entries.size + 1) * entryOverheadBytes > maxBytes)) remove(oldest.key);
         const entry = { key, value, units, previous: null, next: null };
-        entries.set(key, entry); append(entry); codeUnits += units;
+        entries.set(key, entry); append(entry); codeUnits += units; scheduleCatalogMemorySync();
       },
       delete: remove,
       clear() { entries.clear(); codeUnits = 0; oldest = newest = null; },
@@ -11814,7 +12071,7 @@
       case 'topics': value = clean(book?.topics); break;
       case 'printingYear': value = clean(book?.printingYear); break;
       case 'repository': value = [book?.repository, repositoryLabel(book)].filter(Boolean).join(' '); break;
-      case 'type': value = [book?.type, displayFileType(book)].filter(Boolean).join(' '); break;
+      case 'type': value = [book?.type, displayFileType(book?.type)].filter(Boolean).join(' '); break;
       case 'publisher': value = clean(book?.publisher); break;
       case 'printingPlace': value = clean(book?.printingPlace); break;
       case 'path': value = clean(book?.path); break;
@@ -11976,6 +12233,7 @@
         const { rank, firstLabel } = repositorySortInfo(book);
         values.set(key, rank !== Number.MAX_SAFE_INTEGER ? `\u0000${String(rank).padStart(6, '0')}` : `\u0001${firstLabel}`);
       } else values.set(key, key === 'title' ? catalogSortTitle(book) : columnValue(book, key));
+      sortCache.set(book, values);
     }
     return values.get(key);
   }

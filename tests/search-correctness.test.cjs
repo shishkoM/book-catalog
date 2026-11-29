@@ -23,7 +23,7 @@ test('live numeric postings still refer to the same books after a same-count reo
   const c = loadSearchRuntime();
   const oldBooks = c.setBooks([{ id: 'a', title: 'aaaa' }, { id: 'b', title: 'bbbb' }]);
   const built = await c.build(oldBooks);
-  const record = { version: 9, pluginReleaseVersion: '0.1.0', bookCount: 2,
+  const record = { ...c.indexSnapshotMetadata(oldBooks), version: 9, pluginReleaseVersion: '0.1.0', bookCount: 2,
     sourceTitleLayout: 1, data: c.serializeSearchIndex(built, oldBooks) };
   const restored = await c.restoreSearchIndexRecord(oldBooks, record);
   const reordered = [oldBooks[1], oldBooks[0]];
@@ -95,12 +95,12 @@ test('fresh and restored indexes use numeric postings and return the same exact 
   for (const query of queries) assert.deepEqual(ids(c.filteredBooks(books, query)), expected.get(query), `built ${query}`);
   const data = c.serializeSearchIndex(built, books);
   assert.equal(data.shortAnyBooks[0][1], built.shortAnyBooks.get(data.shortAnyBooks[0][0]), 'serialization shares numeric buffers');
-  const restored = await c.restoreSearchIndexRecord(books, { version: 9, pluginReleaseVersion: '0.1.0', sourceTitleLayout: 1, bookCount: books.length, data });
+  const restored = await c.restoreSearchIndexRecord(books, { ...c.indexSnapshotMetadata(books), version: 9, pluginReleaseVersion: '0.1.0', sourceTitleLayout: 1, bookCount: books.length, data });
   c.setIndex(books, restored);
   for (const query of queries) assert.deepEqual(ids(c.filteredBooks(books, query)), expected.get(query), `restored ${query}`);
 });
 
-test('partial and field indexes rebind numeric positions once per changed live snapshot', async () => {
+test('partial and field indexes rebuild against a changed same-count live snapshot', async () => {
   const c = loadSearchRuntime();
   const books = c.setBooks(fixture());
   const built = await c.build(books);
@@ -117,15 +117,19 @@ test('partial and field indexes rebind numeric positions once per changed live s
   assert.deepEqual(ids(c.fieldIndexCandidates(reordered, clause, field)), ['a1', 'a2']);
 });
 
-test('same-count replacement with different identities uses fallback without rebuilding or a wrong binding', async () => {
+test('same-count replacement with different identities invalidates and rebuilds the index', async () => {
   const c = loadSearchRuntime();
   const books = c.setBooks([{ id: 'a', title: 'aaaa' }, { id: 'b', title: 'bbbb' }]);
   await c.build(books);
   const replacement = c.setBooks([{ id: 'c', title: 'cccc' }, { id: 'd', title: 'dddd' }]);
-  assert.equal(await c.ensureSearchIndex(replacement), null);
-  assert.equal(await c.ensureSearchIndex(replacement), null);
+  const rebuilt = await c.ensureSearchIndex(replacement);
+  assert.ok(rebuilt);
+  assert.equal(await c.ensureSearchIndex(replacement), rebuilt);
+  assert.deepEqual(ids(c.indexedSearchCandidates(replacement, c.parseAdvancedQuery('cccc'), rebuilt)), ['c']);
   const sameCount = c.setBooks(replacement.map(book => ({ ...book })));
-  assert.equal(await c.ensureSearchIndex(sameCount), null);
+  const next = await c.ensureSearchIndex(sameCount);
+  assert.ok(next);
+  assert.notEqual(next, rebuilt);
 });
 
 test('normalized text caches evict within entry and byte budgets without changing matching', () => {
@@ -249,7 +253,7 @@ test('a reordered short sidecar can upgrade to its saved full index without reve
     setPersisted(record) { persistedSearchIndexRecord = record; persistedSearchIndexLoaded = true; },` });
   const books = c.setBooks([{ id: 'a', title: 'aaaa' }, { id: 'b', title: 'bbbb' }]);
   const built = await c.build(books);
-  const record = { version: 9, savedAt: 1234, pluginReleaseVersion: '0.1.0', sourceTitleLayout: 1,
+  const record = { ...c.indexSnapshotMetadata(books), version: 9, savedAt: 1234, pluginReleaseVersion: '0.1.0', sourceTitleLayout: 1,
     bookCount: 2, data: c.serializeSearchIndex(built, books) };
   const short = await c.restoreShortSearchIndexRecord(books, { ...record, version: 1, data: { shortAnyBooks: record.data.shortAnyBooks } });
   c.setIndex(books, short); c.setPersisted(record);

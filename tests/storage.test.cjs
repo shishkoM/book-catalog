@@ -1,86 +1,132 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+const path = require('node:path');
+const sourceRoot = path.resolve(process.env.BOOK_CATALOG_TEST_ROOT || path.join(__dirname, '..'));
+const { loadSearchRuntime } = require(path.join(sourceRoot, 'tests/helpers/search-runtime.cjs'));
+const { createMemoryStore } = require('./helpers/memory-store.cjs');
+const storeModule = require('../catalog-store.js');
 
-function storageHarness() {
-  const records = new Map();
-  let fail = false, writes = 0, transactions = 0, lastTransaction = null;
-  const c = loadSearchRuntime({ extraExports: `
+// This exercises the production storage glue with atomic backend semantics.
+// Actual IndexedDB transactions and cross-tab races are covered by Chromium.
+function storageHarness(t, memory = createMemoryStore()) {
+  const c = loadSearchRuntime({ file: path.join(sourceRoot, 'script.js'), extraExports: `
     persistHostBooksCache, persistCompleteCatalogCache, markHostBooksDirty, isCompleteCatalogCacheCurrent,
-    setupStore(db) { openCatalogCache = async () => db; },
+    loadCachedHostBooks, withCatalogSourceRefresh, adoptProviderBooks,
+    setupStore(backend, module) { BookCatalogRuntime.store = module; setCatalogStorageBackendForTests(backend); },
+    providerStore() { return catalogStorageServices().store; },
+    closeStore() { catalogSourceCoordinator?.dispose(); },
     cacheState() { return { stamp: hostBooksCacheStamp, signature: hostBooksCacheSignature, complete: hostBooksCacheIsComplete }; },
+  `, setup: `
+    // Optional background collection is outside these persistence assertions.
+    scheduleCatalogGarbageCollection = () => {};
+    if (typeof catalogHeavyScheduler === 'undefined') globalThis.catalogHeavyScheduler = { run: async () => null };
   ` });
-  c.setupStore({ close() {}, transaction() {
-    const staged = new Map();
-    const tx = { error: null, objectStore: () => ({ put(record) { writes++; staged.set(record.key, structuredClone(record)); } }) };
-    transactions++; lastTransaction = tx;
-    queueMicrotask(() => {
-      if (fail) { tx.error = new Error('quota'); tx.onabort?.(); return; }
-      for (const [key, value] of staged) records.set(key, value);
-      tx.oncomplete?.();
-    });
-    return tx;
-  } });
-  return { c, records, fail(value) { fail = value; }, stats: () => ({ writes, transactions, lastTransaction }) };
+  c.setupStore(memory.backend, storeModule);
+  t.after(() => c.closeStore());
+  return { c, ...memory, read: options => c.providerStore().read(options) };
 }
+const host = (id, title = `ספר ${id}`) => ({ id: String(id), title, source: 'library' });
+const external = (id, provider) => ({ id: String(id), title: `חיצוני ${id}`, source: 'external', external: { provider } });
 
-test('complete catalogue uses one payload and an atomic small fallback pointer', async () => {
-  const h = storageHarness();
-  const books = [{ id: '1', title: 'ספר ראשון', source: 'external', external: { provider: 'otzar' } }];
+test('complete catalogue publishes immutable chunks and an atomic small fallback pointer', async t => {
+  const h = storageHarness(t), books = [host(1), external(2, 'otzar')];
   h.c.state.hostBooks = books;
   assert.equal(await h.c.persistCompleteCatalogCache(books), true);
-  assert.deepEqual(h.records.get('completeCatalog').books, books);
+  const manifest = h.records.get('completeCatalog');
+  assert.equal(manifest.version, 3); assert.equal(manifest.books, undefined);
+  assert.deepEqual((await h.read()).books, books);
   assert.equal(h.records.get('hostBooks').ref, 'completeCatalog');
   assert.equal(h.records.get('hostBooks').books, undefined);
-  assert.deepEqual(Array.from(h.records.get('catalogSummary').providers), ['otzar']);
-  assert.equal(h.stats().transactions, 1);
-  assert.equal(h.c.isCompleteCatalogCacheCurrent(books), true);
+  assert.deepEqual(h.records.get('catalogSummary').providers, ['otzar']);
+  const publication = h.commits.find(commit => commit.puts.includes('completeCatalog'));
+  for (const key of ['completeCatalog', 'hostBooks', 'catalogSummary', 'catalogSourceRegistry']) assert.ok(publication.puts.includes(key));
+  assert.equal(h.c.isCompleteCatalogCacheCurrent(h.c.state.hostBooks), true);
   const writes = h.stats().writes;
-  await h.c.persistCompleteCatalogCache(books);
+  assert.equal(await h.c.persistCompleteCatalogCache(h.c.state.hostBooks), true);
   assert.equal(h.stats().writes, writes, 'unchanged payload causes no write');
 });
 
-test('metadata timestamp changes persist even when the display signature is identical', async () => {
-  const h = storageHarness();
-  const books = [{ id: '1', title: 'ספר ראשון', _detailsFetchedAt: 'old' }];
+test('metadata timestamp changes persist in one dirty chunk while the snapshot signature stays valid', async t => {
+  const h = storageHarness(t), books = Array.from({ length: 1030 }, (_, i) => ({ ...host(i), _detailsFetchedAt: 'old' }));
   h.c.state.hostBooks = books;
-  await h.c.persistCompleteCatalogCache(books);
-  const before = h.c.cacheState();
-  books[0]._detailsFetchedAt = 'new'; h.c.markHostBooksDirty(books);
+  assert.equal(await h.c.persistCompleteCatalogCache(books), true);
+  const before = h.c.cacheState(), chunks = h.stats().chunkWrites;
+  books[600]._detailsFetchedAt = 'new'; h.c.markHostBooksDirty(books, books[600]);
   assert.equal(h.c.isCompleteCatalogCacheCurrent(books), false);
-  await h.c.persistHostBooksCache(books);
-  assert.equal(h.records.get('completeCatalog').books[0]._detailsFetchedAt, 'new');
+  assert.equal(await h.c.persistHostBooksCache(books), true);
+  assert.equal((await h.read()).books[600]._detailsFetchedAt, 'new');
+  assert.equal(h.stats().chunkWrites - chunks, 1);
   assert.equal(h.c.cacheState().signature, before.signature);
   assert.equal(h.c.cacheState().stamp, before.stamp);
   assert.equal(h.c.isCompleteCatalogCacheCurrent(books), true);
 });
 
-test('quota failure preserves last good catalogue and does not publish a new stamp', async () => {
-  const h = storageHarness();
-  const original = [{ id: '1', title: 'ישן' }];
+test('quota during publication preserves the last-good catalogue and published stamp, then permits retry', async t => {
+  const h = storageHarness(t), original = [host(1, 'ישן')];
   h.c.state.hostBooks = original;
-  await h.c.persistCompleteCatalogCache(original);
-  const before = h.c.cacheState(), saved = structuredClone([...h.records]);
-  const next = [{ id: '2', title: 'חדש' }]; h.c.state.hostBooks = next;
-  h.fail(true);
+  assert.equal(await h.c.persistCompleteCatalogCache(original), true);
+  const before = h.c.cacheState(), manifest = structuredClone(h.records.get('completeCatalog'));
+  const next = [host(2, 'חדש')]; h.c.state.hostBooks = next;
+  h.setFailure(({ puts }) => puts.some(record => record.key === 'completeCatalog') ? new Error('quota') : null);
   assert.equal(await h.c.persistCompleteCatalogCache(next), false);
-  assert.deepEqual([...h.records], saved);
-  assert.equal(h.c.cacheState().stamp, before.stamp);
-  assert.equal(h.c.cacheState().signature, before.signature);
-  assert.equal(h.c.isCompleteCatalogCacheCurrent(next), false);
-  h.fail(false);
-  assert.equal(await h.c.persistCompleteCatalogCache(next), true);
-  assert.deepEqual(h.records.get('completeCatalog').books, next);
+  assert.deepEqual(h.records.get('completeCatalog'), manifest);
+  assert.deepEqual((await h.read()).books, original);
+  assert.deepEqual(h.c.cacheState(), before);
+  assert.equal(h.c.isCompleteCatalogCacheCurrent(h.c.state.hostBooks), false);
+  h.setFailure(null);
+  assert.equal(await h.c.persistCompleteCatalogCache(h.c.state.hostBooks), true);
+  assert.deepEqual((await h.read()).books, next);
 });
 
-test('partial host refresh leaves the complete last-good snapshot available', async () => {
-  const h = storageHarness();
-  const complete = [{ id: 'a', title: 'פנימי' }, { id: 'b', title: 'חיצוני', source: 'external', external: { provider: 'hebrewbooks' } }];
-  h.c.state.hostBooks = complete; await h.c.persistCompleteCatalogCache(complete);
-  const partial = [{ id: 'a', title: 'פנימי מעודכן' }];
-  h.c.state.hostBooks = partial; await h.c.persistHostBooksCache(partial);
-  assert.deepEqual(h.records.get('completeCatalog').books, complete);
-  assert.deepEqual(h.records.get('hostBooks').books, partial);
-  assert.equal(h.c.isCompleteCatalogCacheCurrent(partial), false);
+test('partial host refresh retains other providers and preserves the complete last-good manifest', async t => {
+  const h = storageHarness(t), complete = [host('a', 'פנימי'), external('b', 'hebrewbooks')];
+  h.c.state.hostBooks = complete; assert.equal(await h.c.persistCompleteCatalogCache(complete), true);
+  const manifest = structuredClone(h.records.get('completeCatalog'));
+  const partial = [host('a', 'פנימי מעודכן')];
+  h.c.state.hostBooks = partial; assert.equal(await h.c.persistHostBooksCache(partial), true);
+  assert.deepEqual(h.records.get('completeCatalog'), manifest);
+  assert.deepEqual((await h.read()).books, complete);
+  assert.deepEqual((await h.read({ preferComplete: false })).books, [...partial, complete[1]]);
+  assert.equal(h.c.isCompleteCatalogCacheCurrent(h.c.state.hostBooks), false);
+});
+
+test('load adopts canonical provider order and persisted positional snapshot without rewriting chunks', async t => {
+  const memory = createMemoryStore(), a = storageHarness(t, memory);
+  a.c.state.hostBooks = [external(9, 'otzar'), host(1), external(8, 'hebrewbooks'), host(2)];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  const manifest = structuredClone(memory.records.get('completeCatalog')), writes = memory.stats().chunkWrites;
+  assert.deepEqual(a.c.state.hostBooks.map(book => book.id), ['1', '2', '8', '9']);
+  const b = storageHarness(t, memory); await b.c.loadCachedHostBooks();
+  assert.deepEqual(b.c.state.hostBooks.map(book => book.id), ['1', '2', '8', '9']);
+  assert.equal(b.c.isCompleteCatalogCacheCurrent(b.c.state.hostBooks), true);
+  assert.equal(await b.c.persistCompleteCatalogCache(b.c.state.hostBooks), true);
+  assert.equal(memory.stats().chunkWrites, writes);
+  assert.deepEqual(memory.records.get('completeCatalog'), manifest);
+});
+
+test('stale view rebases a newly published other provider before committing its own source', async t => {
+  const memory = createMemoryStore(), a = storageHarness(t, memory);
+  a.c.state.hostBooks = [host(1)]; assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  const b = storageHarness(t, memory); await b.c.loadCachedHostBooks();
+  b.c.state.hostBooks = [...b.c.state.hostBooks, external(9, 'otzar')];
+  assert.equal(await b.c.persistCompleteCatalogCache(b.c.state.hostBooks), true);
+  a.c.state.hostBooks = [host(1, 'מעודכן')];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  assert.deepEqual((await a.read()).books.map(book => book.id), ['1', '9']);
+  assert.equal((await a.read()).books[0].title, 'מעודכן');
+});
+
+test('stale same-source writer cannot overwrite a newer source or resurrect a cleared source', async t => {
+  const memory = createMemoryStore(), a = storageHarness(t, memory);
+  a.c.state.hostBooks = [host(1)]; assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  const b = storageHarness(t, memory); await b.c.loadCachedHostBooks();
+  a.c.state.hostBooks = [host(1, 'חדש')]; assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  const lastGood = structuredClone(memory.records.get('completeCatalog'));
+  b.c.state.hostBooks = [host(1, 'ישן')]; assert.equal(await b.c.persistCompleteCatalogCache(b.c.state.hostBooks), false);
+  assert.deepEqual(memory.records.get('completeCatalog'), lastGood);
+  memory.records.delete('catalogSourceLatest:otzaria');
+  a.c.state.hostBooks[0].note = 'שינוי אחרי ניקוי'; a.c.markHostBooksDirty(a.c.state.hostBooks, a.c.state.hostBooks[0]);
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), false);
+  assert.equal(memory.records.has('catalogSourceLatest:otzaria'), false);
 });

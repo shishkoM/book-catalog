@@ -17,10 +17,18 @@ function loadUi(overrides = {}) {
       sortBookList, sortCatalogAsync, sortBookListAsyncForIndex, sortValue,
       commonEditionValue, commonOrPartialEditionValue, reconcileVirtualRows,
       mountRelatedVirtualList, disposeRelatedBooks,
+      bindCatalogLayout, renderCatalogVirtualWindow, paintCatalogWindow, invalidateCatalogGeometry, disposeCatalogUi,
+      visibleColumnValue, clearVisibleColumnValues,
       activeColumnsForCatalogue, prepareCatalogSelection, setCatalogSelection,
       clearBookSelection, estimatedUiValueBytes, filterRelatedBooks,
       supportsCatalogRestoreVersion, validateCatalogRestoreState, collectCatalogRestoreState, flushCatalogRestoreState,
       setRows(rows) { renderedBooks = rows; },
+      setupLayoutRows(rows, create) {
+        renderedBooks = rows; renderedColumns = [{ key: 'title' }]; createBookRow = create;
+        recordFirstCatalogueRows = () => {}; finishPendingSearchPaint = () => {};
+      },
+      layoutStats() { return { ...catalogLayoutStats, listeners: catalogUiDisposers.length, ancestorListeners: catalogAncestorDisposers.length, observers: catalogLayoutObservers.length }; },
+      visibleCacheStats() { return { rows: visibleColumnCache.size, bytes: visibleColumnCacheBytes }; },
       getSelection() { return catalogSelection; },
       setSelectionUi() {
         el.catalogHeader = { querySelector() { return null; } };
@@ -67,6 +75,8 @@ function loadUi(overrides = {}) {
   };
   const runtimePath = path.join(__dirname, '..', 'catalog-runtime.js');
   if (fs.existsSync(runtimePath)) context.BookCatalogRuntime = require(runtimePath);
+  const queryPath = path.join(__dirname, '..', 'catalog-query.js');
+  if (fs.existsSync(queryPath)) context.BookCatalogQuery = require(queryPath);
   Object.assign(context, overrides);
   vm.createContext(context);
   vm.runInContext(source, context, { filename });
@@ -333,4 +343,70 @@ test('a rejected restore write is not marked saved and the next real change can 
   ui.setRestoreSender(async () => true);
   assert.equal(await ui.flushCatalogRestoreState(), true);
   assert.equal(JSON.parse(ui.restoreStatus().saved).query, 'שני');
+});
+
+test('visible display cache is bounded and reuses values only until snapshot invalidation', () => {
+  const ui = loadUi(), count = ui.countColumnValues(), first = book(0, { note: 'first' });
+  assert.equal(ui.visibleColumnValue(first, 'note'), 'first');
+  assert.equal(ui.visibleColumnValue(first, 'note'), 'first');
+  assert.equal(count(), 1);
+  for (let i = 1; i < 500; i += 1) ui.visibleColumnValue(book(i, { note: 'x'.repeat(10000) }), 'note');
+  assert.ok(ui.visibleCacheStats().rows <= 128);
+  assert.ok(ui.visibleCacheStats().bytes <= 1024 * 1024);
+  first.note = 'new snapshot'; ui.clearVisibleColumnValues();
+  assert.equal(ui.visibleColumnValue(first, 'note'), 'new snapshot');
+});
+
+test('layout frame batches reads before writes, caches geometry during scrolling and releases subscriptions', () => {
+  const trace = [], frames = new Map(), observers = []; let nextFrame = 0;
+  class Element extends FakeNode {
+    constructor(label) {
+      super(label); this.isConnected = true; this.handlers = new Map();
+      this.clientWidth = 1000; this.scrollHeight = 100000; this.clientHeight = 440;
+      this.scrollLeft = 0; this.rect = { top: 100, left: 0, width: 1000, height: 440, bottom: 540 };
+      const values = new Map();
+      this.style = { getPropertyValue: key => values.get(key) || '', setProperty(key, value) { trace.push('write'); values.set(key, value); }, removeProperty(key) { trace.push('write'); values.delete(key); } };
+      this.classList = { toggle() { trace.push('write'); } };
+    }
+    get parentElement() { return this.parentNode; }
+    getRootNode() { return document; }
+    getBoundingClientRect() { trace.push('read'); return this.rect; }
+    contains(node) { return node === this || this.children.some(child => child.contains?.(node)); }
+    addEventListener(type, callback) { if (!this.handlers.has(type)) this.handlers.set(type, new Set()); this.handlers.get(type).add(callback); }
+    removeEventListener(type, callback) { this.handlers.get(type)?.delete(callback); }
+  }
+  const html = new Element('html'), body = new Element('body'), host = new Element('host');
+  const list = new Element('list'), header = new Element('header'), anchor = new Element('anchor');
+  html.insertBefore(body, null); body.insertBefore(host, null); host.insertBefore(list, null); body.insertBefore(header, null); body.insertBefore(anchor, null);
+  const document = { documentElement: html, body, querySelector() { return null; }, querySelectorAll() { return []; }, createElement: tag => new Element(tag),
+    addEventListener: html.addEventListener.bind(html), removeEventListener: html.removeEventListener.bind(html) };
+  const window = { scrollX: 0, scrollY: 0, innerHeight: 900, addEventListener: body.addEventListener.bind(body), removeEventListener: body.removeEventListener.bind(body) };
+  const ui = loadUi({ Element, document, window,
+    getComputedStyle(element) { trace.push('read'); return { fontSize: '16px', overflowY: element === host ? 'auto' : 'visible' }; },
+    requestAnimationFrame(callback) { const id = ++nextFrame; frames.set(id, callback); return id; }, cancelAnimationFrame(id) { frames.delete(id); },
+    ResizeObserver: class { constructor(callback) { this.callback = callback; this.disconnected = false; this.targets = new Set(); observers.push(this); } observe(target) { this.targets.add(target); this.disconnected = false; } disconnect() { this.targets.clear(); this.disconnected = true; } },
+    MutationObserver: class { constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this); } observe() {} disconnect() { this.disconnected = true; } },
+  });
+  Object.assign(ui.el, { catalogScroll: host, bookList: list, catalogHeader: header, catalogHeaderViewport: header, catalogHeaderAnchor: anchor });
+  ui.setupLayoutRows(Array.from({ length: 1000 }, (_, i) => book(i)), (_, index) => new Element(String(index)));
+  const frame = () => { trace.length = 0; const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); const firstWrite = trace.indexOf('write'); assert.ok(firstWrite < 0 || !trace.slice(firstWrite).includes('read'), 'all geometry reads precede style/DOM writes'); };
+  ui.bindCatalogLayout(); ui.renderCatalogVirtualWindow();
+  assert.equal(frames.size, 1, 'resize, grid, sticky and rows share one pending frame');
+  frame();
+  const initial = ui.layoutStats();
+  assert.equal(initial.geometryReads, 1);
+  for (let i = 1; i <= 20; i += 1) { host.scrollTop = i * 92; ui.paintCatalogWindow(); ui.paintCatalogWindow(); frame(); }
+  assert.equal(ui.layoutStats().geometryReads, initial.geometryReads, 'plain scroll reuses dimensions and scroll owner');
+  ui.invalidateCatalogGeometry(); frame();
+  assert.equal(ui.layoutStats().geometryReads, initial.geometryReads + 1);
+  const nextHost = new Element('new host'); body.insertBefore(nextHost, null); nextHost.insertBefore(host, null);
+  ui.paintCatalogWindow(); frame();
+  assert.equal(ui.layoutStats().ownerDiscoveries, initial.ownerDiscoveries + 2, 'reparenting invalidates scroll-owner discovery');
+  observers[1].callback([{ type: 'childList', target: body }]);
+  assert.ok(observers[0].targets.has(nextHost), 'the next mutation delivery observes new ancestors even when a geometry read discovered them first');
+  frame();
+  ui.paintCatalogWindow(); assert.equal(frames.size, 1);
+  ui.disposeCatalogUi();
+  assert.equal(frames.size, 0); assert.ok(observers.every(observer => observer.disconnected));
+  assert.equal(ui.layoutStats().listeners, 0); assert.equal(ui.layoutStats().ancestorListeners, 0);
 });

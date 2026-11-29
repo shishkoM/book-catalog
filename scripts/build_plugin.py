@@ -43,12 +43,18 @@ def validate():
             raise ValueError(f"Unsafe plugin path: {name}")
         if not (ROOT / name).is_file() or (ROOT / name).is_symlink():
             raise ValueError(f"Missing or linked plugin file: {name}")
-    required = {"manifest.json", "THIRD_PARTY_LICENSES.txt", "excel-worker.js", "xlsx.full.min.js"}
+    required = {"manifest.json", "THIRD_PARTY_LICENSES.txt", "excel-worker.js", "excel-stream-writer.js", "xlsx.full.min.js"}
     for entry in (manifest["entrypoint"], manifest["contributes"]["background"]["entrypoint"]):
         required.add(entry)
         parser = LocalResources()
         parser.feed((ROOT / entry).read_text(encoding="utf-8"))
         required.update(str(PurePosixPath(entry).parent / path) for path in parser.paths)
+    # Classic scripts, lazy factories and worker resources use local .js names.
+    # Validate references in every shipped script, including background loaders.
+    for name in files:
+        if name.endswith(".js") and name != "xlsx.full.min.js":
+            source_text = (ROOT / name).read_text(encoding="utf-8")
+            required.update(re.findall(r"['\"]([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.js)['\"]", source_text))
     missing = required.difference(files)
     if missing:
         raise ValueError(f"Runtime resources omitted from package: {sorted(missing)}")
