@@ -154,6 +154,19 @@
   // WeakMap alone does not bound cached text while catalogue books stay alive.
   // These budgets count retained UTF-16 code units, not total process RAM.
   let searchCache = createSearchTextCache(4096, 2 * 1024 * 1024);
+  // A bounded ephemeral scan accelerator, used when the compact index has not
+  // finished restoring/building. The old 4k LRU continually evicted documents
+  // during a full-catalogue search, normalizing every book on every query.
+  // Weak keys ensure cached text never keeps books alive after a refresh.
+  let coldQueryDocs = new WeakMap();
+  let coldQueryDocBytes = 0;
+  let coldQueryDocCount = 0;
+  const COLD_QUERY_DOC_LIMIT = 24 * 1024 * 1024;
+  function clearColdQueryDocuments() {
+    coldQueryDocs = new WeakMap();
+    coldQueryDocBytes = 0;
+    coldQueryDocCount = 0;
+  }
   // Raw text keys share normalized metadata across books. A full-catalogue
   // scan must not evict thousands of identical publisher/year/author values.
   let searchFieldCache = createSearchTextCache(8192, 4 * 1024 * 1024);
@@ -424,6 +437,11 @@
     catalogMemorySyncPending = false;
     const text = searchCache.stats(), fields = searchFieldCache.stats();
     trackCatalogMemory('text:document', searchCache, text.estimatedBytes, text.entries, () => searchCache.clear());
+    // Evict the entire cold-query cache under pressure, never the search index
+    // or prepared view just to keep secondary unindexed search acceleration.
+    const coldOwner = coldQueryDocs;
+    trackCatalogMemory('text:cold-query', coldOwner, coldQueryDocBytes, coldQueryDocCount,
+      () => { if (coldQueryDocs === coldOwner) clearColdQueryDocuments(); });
     trackCatalogMemory('text:fields', searchFieldCache, fields.estimatedBytes, fields.entries, () => searchFieldCache.clear());
     for (const [key, memo] of [['memo:sort', sortCache], ['memo:author-title', authorTitleSetCache], ['memo:edition', editionGroupKeyCache]]) {
       const stats = memo.stats();
@@ -5639,6 +5657,7 @@
     // documents. Inverted indexes are retained only while their O(1) snapshot
     // descriptor still matches; no catalogue fingerprint is calculated here.
     searchCache.clear();
+    clearColdQueryDocuments();
     searchFieldCache.clear();
     sortCache.clear();
     queryResultCache = null;
@@ -11994,7 +12013,12 @@
     return repositoryKey(book);
   }
   function bookSearchHaystack(book) {
-    let haystack = searchCache.get(book);
+    // A complete first scan fills this cache only up to its byte budget.
+    // Different queries then reuse the normalized text without repeating all
+    // the expensive Hebrew normalization and per-book concatenation.
+    let haystack = coldQueryDocs.get(book);
+    if (haystack !== undefined) return haystack;
+    haystack = searchCache.get(book);
     if (haystack === undefined) {
       // Normalizing the whole document once is dramatically cheaper for
       // uncached full-catalogue searches than 15 field-cache lookups per book.
@@ -12003,6 +12027,13 @@
         book.topics, book.repository, repositoryLabel(book), book.serialNumber, book.publisher,
         book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type), book.note].join(' '));
       searchCache.set(book, haystack);
+    }
+    const cost = haystack.length * 2 + 32; // string and weak-entry overhead
+    if (coldQueryDocBytes + cost <= COLD_QUERY_DOC_LIMIT) {
+      coldQueryDocs.set(book, haystack);
+      coldQueryDocBytes += cost;
+      coldQueryDocCount++;
+      if ((coldQueryDocCount & 255) === 0) scheduleCatalogMemorySync();
     }
     return haystack;
   }
