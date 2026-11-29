@@ -3079,8 +3079,21 @@
     const readySearchIndex = searchIndexCache.books === cachedBooks && searchIndexCache.index &&
       indexRecordMatchesRelease(searchIndexCache.index, 'searchIndex', { log: false, books: cachedBooks });
     if (!isFieldQuery && !readySearchIndex) {
-      diagLog('search_cold_index_cooperative_fallback', { catalogueBooks: cachedBooks.length,
-        reason: 'avoid-synchronous-first-query-index-wait' });
+      // Prefer a valid, already persisted compact index instead of needlessly
+      // rescanning every book. Bound the disk probe so a missing or slow record
+      // cannot hold the first search hostage.
+      let hasSavedShortIndex = Boolean(persistedShortSearchIndexRecord &&
+        indexRecordMatchesRelease(persistedShortSearchIndexRecord, 'searchIndexShort', { log: false, books: cachedBooks }));
+      if (!hasSavedShortIndex && !persistedShortSearchIndexLoaded) {
+        hasSavedShortIndex = Boolean(await Promise.race([
+          loadPersistedShortSearchIndexRecord().then(record => record &&
+            indexRecordMatchesRelease(record, 'searchIndexShort', { log: false, books: cachedBooks })),
+          delay(120).then(() => false)
+        ]));
+      }
+      if (!hasSavedShortIndex) {
+        diagLog('search_cold_index_cooperative_fallback', { catalogueBooks: cachedBooks.length,
+          reason: 'compact-index-not-ready' });
       const completed = await runExactSearch(generation);
       // Once the user has received exact results, warm the compact index.
       // Without this, a cold cache could scan every book for *every* new query:
@@ -3098,6 +3111,7 @@
         setTimeout(warmAfterSearch, 0);
       }
       return completed;
+      }
     }
     // Catalogue refreshes can replace the books array while an index is being
     // restored/built. In that case the previous promise legitimately returns null;
