@@ -376,6 +376,47 @@ dialog::backdrop { background: color-mix(in srgb, var(--color-on-surface) 35%, t
 .refresh-index-label { flex: 0 0 auto; }
 .refresh-source-option { gap: 0.55rem; }
 
+/* Index settings: never let long size/status text push the refresh control
+   outside the visible dialog. The status gets its own wrapping row. */
+#refreshIndexList .refresh-source-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 2.35rem;
+  grid-template-rows: auto auto;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  gap: 0.2rem 0.55rem;
+}
+#refreshIndexList .refresh-source-option > input[type="checkbox"] {
+  grid-column: 1;
+  grid-row: 1;
+}
+#refreshIndexList .refresh-index-label {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#refreshIndexList .source-refresh-now {
+  grid-column: 3;
+  grid-row: 1;
+  width: 2.35rem;
+  min-width: 2.35rem;
+  justify-self: end;
+}
+#refreshIndexList .refresh-index-size {
+  grid-column: 2 / 4;
+  grid-row: 2;
+  min-width: 0;
+  max-width: 100%;
+  margin-inline-start: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
 /* Fit related-book and edition tables to the dialog width; avoid splitting words. */
 #authorDialog .related-table-header, #authorDialog .related-table-row,
 #topicDialog .related-table-header, #topicDialog .related-table-row,
