@@ -65,10 +65,12 @@ jobs:
           retention-days: 14
 
   package:
-    name: Build verified .otzplugin download
+    name: Build verified .otzplugin and publish direct download
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -82,3 +84,20 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 30
+      - name: Publish direct .otzplugin download in GitHub Releases
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plugin.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          FILE="dist/book-catalog-${VERSION}.otzplugin"
+          test -s "$FILE"
+          gh release create "$TAG" "$FILE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Book catalog ${VERSION} - build ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
+            --notes "Install the attached .otzplugin directly in Otzaria. Manifest version: ${VERSION}; CI build: ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}." \
+            --latest
