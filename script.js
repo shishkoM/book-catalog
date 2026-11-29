@@ -3081,7 +3081,21 @@
     if (!isFieldQuery && !readySearchIndex) {
       diagLog('search_cold_index_cooperative_fallback', { catalogueBooks: cachedBooks.length,
         reason: 'avoid-synchronous-first-query-index-wait' });
-      return runExactSearch(generation);
+      const completed = await runExactSearch(generation);
+      // Once the user has received exact results, warm the compact index.
+      // Without this, a cold cache could scan every book for *every* new query:
+      // startup's normal idle warmup may not have run before an early search.
+      if (cachedBooks === combinedBooks() && state.refreshSettings.indexesEnabled &&
+          state.refreshSettings.indexes?.search !== false &&
+          !searchIndexCache.index && !searchIndexCache.promise) {
+        setTimeout(() => {
+          if (cachedBooks !== combinedBooks() || searchInProgress ||
+              searchIndexCache.index || searchIndexCache.promise) return;
+          void ensureSearchIndex(cachedBooks, { shortOnly: true }).catch(error =>
+            diagLog('short_index_post_search_warmup_failed', { message: String(error?.message || error) }));
+        }, 0);
+      }
+      return completed;
     }
     // Catalogue refreshes can replace the books array while an index is being
     // restored/built. In that case the previous promise legitimately returns null;
