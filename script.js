@@ -3065,6 +3065,19 @@
     const cachedBooks = combinedBooks();
     if (exactSearchRows(cachedBooks, appliedSearchQuery)) { await completeIndexedSearch(cachedBooks, generation); return; }
     if (!state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.search === false) return runExactSearch(generation);
+    // Never hold the first non-field search hostage to a cold full-text index
+    // restore/build. The existing exact, cooperative path can show correct
+    // results while startup's low-priority index warmup proceeds separately.
+    // Subsequent searches use the numeric index as soon as it is ready.
+    const isFieldQuery = state.refreshSettings.indexes?.fieldSearch !== false &&
+      (isFieldIndexOnlyQuery(appliedSearchQuery) || isMixedFieldTextIndexQuery(appliedSearchQuery));
+    const readySearchIndex = searchIndexCache.books === cachedBooks && searchIndexCache.index &&
+      indexRecordMatchesRelease(searchIndexCache.index, 'searchIndex', { log: false, books: cachedBooks });
+    if (!isFieldQuery && !readySearchIndex) {
+      diagLog('search_cold_index_cooperative_fallback', { catalogueBooks: cachedBooks.length,
+        reason: 'avoid-synchronous-first-query-index-wait' });
+      return runExactSearch(generation);
+    }
     // Catalogue refreshes can replace the books array while an index is being
     // restored/built. In that case the previous promise legitimately returns null;
     // retry against the new snapshot rather than leaving search waiting for a
