@@ -2965,7 +2965,7 @@
     const stillCurrent = () => generation === searchRunGeneration && queryText === appliedSearchQuery &&
       books === combinedBooks() && viewKey === unfilteredViewKey();
     const query = parseAdvancedQuery(queryText), scratch = queryScratchPool.session();
-    const options = { pause: () => catalogTaskCheckpoint(task), isCurrent: stillCurrent };
+    const options = { pause: () => catalogTaskCheckpoint(task, false), isCurrent: stillCurrent };
     let collected;
     try { collected = await BookCatalogQuery.run(collectNumericSearchRows(books, query, viewKey, scratch, useIndexes), options); }
     catch (error) {
@@ -9476,7 +9476,7 @@
         decorated[i] = { book, index: i, primary: key === 'title' ? title : sortValue(book, key), title,
           identity: clean(book.bookUid || book.uid || book.id), repositorySort: repositorySortInfo(book) };
       }
-      if (end < books.length) await catalogTaskCheckpoint(task);
+      if (end < books.length) await catalogTaskCheckpoint(task, false);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
     }
     const compare = (a, b) => {
@@ -9500,28 +9500,28 @@
           target[out++] = compare(source[a], source[b]) <= 0 ? source[a++] : source[b++];
           if (++work >= CATALOG_SORT_COMPARE_BUDGET) {
             work = 0;
-            await catalogTaskCheckpoint(task);
+            await catalogTaskCheckpoint(task, false);
             if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
           }
         }
         while (a < mid) {
           target[out++] = source[a++];
-          if (++work >= CATALOG_SORT_COMPARE_BUDGET) { work = 0; await catalogTaskCheckpoint(task); if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null; }
+          if (++work >= CATALOG_SORT_COMPARE_BUDGET) { work = 0; await catalogTaskCheckpoint(task, false); if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null; }
         }
         while (b < right) {
           target[out++] = source[b++];
-          if (++work >= CATALOG_SORT_COMPARE_BUDGET) { work = 0; await catalogTaskCheckpoint(task); if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null; }
+          if (++work >= CATALOG_SORT_COMPARE_BUDGET) { work = 0; await catalogTaskCheckpoint(task, false); if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null; }
         }
       }
       [source, target] = [target, source];
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
-      await catalogTaskCheckpoint(task);
+      await catalogTaskCheckpoint(task, false);
     }
     const ordered = new Array(source.length);
     for (let start = 0; start < source.length; start += CATALOG_PREPARE_CHUNK) {
       const end = Math.min(start + CATALOG_PREPARE_CHUNK, source.length);
       for (let i = start; i < end; i += 1) ordered[i] = source[i].book;
-      if (end < source.length) await catalogTaskCheckpoint(task);
+      if (end < source.length) await catalogTaskCheckpoint(task, false);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
     }
     return ordered;
@@ -9557,7 +9557,7 @@
         }
       }
       if (i && i % CATALOG_PREPARE_CHUNK === 0) {
-        await catalogTaskCheckpoint(task);
+        await catalogTaskCheckpoint(task, false);
         if (!stillCurrent()) return null;
       }
     }
@@ -9570,7 +9570,7 @@
           ? { ...book, _editionGroup: [...book._editionGroup], _repositoryLabels: uniqueRepositoryLabels(book._editionGroup) }
           : book;
       }
-      if (end < result.length) await catalogTaskCheckpoint(task);
+      if (end < result.length) await catalogTaskCheckpoint(task, false);
       if (!stillCurrent()) return null;
     }
     return finalized;
