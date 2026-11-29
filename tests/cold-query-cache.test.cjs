@@ -46,3 +46,21 @@ test('cold-query documents are cleared by memory-budget eviction', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(c.coldStats())), { entries: 0, bytes: 0 });
   assert.equal(c.bookSearchHaystack(books[0]), original);
 });
+
+test('large catalogue retains byte-bounded cold documents despite 20k budget-owner entry limit', () => {
+  const c = loadSearchRuntime({
+    extraExports: `coldStats: () => ({ entries: coldQueryDocCount, bytes: coldQueryDocBytes }),
+      syncBudget: syncCatalogMemoryBudget,
+      budgetStats: () => catalogMemoryBudget.stats(),`
+  });
+  const books = c.setBooks(Array.from({ length: 30000 }, (_, i) => ({
+    id: String(i), title: 'ספר בדיקה', author: 'רבי ישראל'
+  })));
+  for (const book of books) c.bookSearchHaystack(book);
+  assert.equal(c.coldStats().entries, 30000);
+  c.syncBudget();
+  assert.equal(c.coldStats().entries, 30000,
+    'aggregated weak book entries must not trip the global 20k cache-owner limit');
+  assert.ok(c.coldStats().bytes <= 24 * 1024 * 1024);
+  assert.ok(c.budgetStats().entries <= c.budgetStats().maxEntries);
+});
