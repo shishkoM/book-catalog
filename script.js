@@ -3088,12 +3088,14 @@
       if (cachedBooks === combinedBooks() && state.refreshSettings.indexesEnabled &&
           state.refreshSettings.indexes?.search !== false &&
           !searchIndexCache.index && !searchIndexCache.promise) {
-        setTimeout(() => {
-          if (cachedBooks !== combinedBooks() || searchInProgress ||
-              searchIndexCache.index || searchIndexCache.promise) return;
+        const warmAfterSearch = () => {
+          if (cachedBooks !== combinedBooks() || searchIndexCache.index || searchIndexCache.promise ||
+              pluginSuspended || state.refreshSettings.indexesEnabled === false) return;
+          if (searchInProgress) { setTimeout(warmAfterSearch, 250); return; }
           void ensureSearchIndex(cachedBooks, { shortOnly: true }).catch(error =>
             diagLog('short_index_post_search_warmup_failed', { message: String(error?.message || error) }));
-        }, 0);
+        };
+        setTimeout(warmAfterSearch, 0);
       }
       return completed;
     }
