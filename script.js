@@ -486,6 +486,11 @@
     Promise.resolve().then(() => { if (catalogMemorySyncPending) syncCatalogMemoryBudget(); });
   }
   async function catalogTaskCheckpoint(task, force = true) {
+    // Lightweight CPU-slice checks can happen hundreds of times in a single
+    // search. Memory owners are already synchronized via microtasks on changes
+    // and at task completion; re-walking the entire budget on every check is
+    // redundant and penalizes searches across large catalogues.
+    if (task && !force) return task.checkpoint(false);
     syncCatalogMemoryBudget();
     if (task) return task.checkpoint(force);
     return yieldCatalogThread();
@@ -12163,17 +12168,8 @@
     let haystack;
     return (parsedQuery?.clauses || []).every(clause => {
       if (clause.kind === 'text') {
-        // Plain-text terms match independently anywhere in the book metadata.
-        // Checking fields in order avoids constructing a large all-fields
-        // haystack for every book in a cold or uncached search. Retain the
-        // joined haystack for NOT queries, where multiword phrase semantics
-        // explicitly depend on the combined text.
-        return clause.value.split(' ').filter(Boolean).every(word => {
-          for (const field of MIXED_TEXT_SEARCH_FIELDS) {
-            if (advancedFieldValue(book, field).includes(word)) return true;
-          }
-          return false;
-        });
+        haystack ??= bookSearchHaystack(book);
+        return clause.value.split(' ').filter(Boolean).every(word => haystack.includes(word));
       }
       if (clause.kind === 'not') {
         haystack ??= bookSearchHaystack(book);
