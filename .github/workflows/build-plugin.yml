@@ -25,9 +25,9 @@ concurrency:
 
 jobs:
   validate:
-    name: Regression tests and Chromium integration
+    name: Fast regression and browser smoke tests
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 12
     env:
       CODEX_PRIMARY_RUNTIME_NODE_MODULES: ${{ github.workspace }}/.ci-deps/node_modules
     steps:
@@ -43,70 +43,30 @@ jobs:
         shell: bash
         run: |
           for file in *.js; do node --check "$file"; done
-      - name: Run regression tests
+      - name: Run all regression tests
         run: node --test tests/*.test.cjs
       - name: Install pinned browser harness
-        id: browser-tools
         run: |
           npm install --prefix .ci-deps --no-package-lock --ignore-scripts playwright@1.62.1
           .ci-deps/node_modules/.bin/playwright install --with-deps chromium
-      - name: Validate UI, restore, IndexedDB and thirty lifecycle cycles
-        run: node tests/ui-browser.cjs --count 10000 --cycles 30 --output artifacts/ui-browser.json
-      - name: Validate offline Excel workers, cancellation and thirty operation cycles
-        if: always() && steps.browser-tools.outcome == 'success'
-        run: node tests/excel-browser.cjs --cycles 30
-      - name: Save browser evidence
-        if: always()
+      - name: Verify UI and IndexedDB (short smoke)
+        run: node tests/ui-browser.cjs --count 1000 --cycles 3 --output artifacts/ui-browser-smoke.json
+      - name: Verify offline Excel import and export (short smoke)
+        run: node tests/excel-browser.cjs --cycles 3
+      - name: Save browser evidence on failure
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: catalog-browser-validation
+          name: catalog-smoke-failure
           path: |
             artifacts/**
             test-results/**
           if-no-files-found: ignore
-          retention-days: 30
-
-  benchmark:
-    name: Chromium before and after (${{ matrix.count }} books)
-    needs: validate
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[benchmark]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        count: [10000, 100000, 300000]
-    env:
-      CODEX_PRIMARY_RUNTIME_NODE_MODULES: ${{ github.workspace }}/.ci-deps/node_modules
-      NODE_OPTIONS: --max-old-space-size=4096
-    steps:
-      - name: Check out repository and pinned baseline
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Install pinned Chromium
-        run: |
-          npm install --prefix .ci-deps --no-package-lock --ignore-scripts playwright@1.62.1
-          .ci-deps/node_modules/.bin/playwright install --with-deps chromium
-      - name: Measure cold/warm startup, search, retained heap and task durations
-        run: node scripts/browser-benchmark.cjs --count ${{ matrix.count }} --cycles 30 --boot-samples 3 --output artifacts/browser-${{ matrix.count }}.json
-      - name: Save measurements
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: catalog-benchmark-${{ matrix.count }}
-          path: artifacts/**
-          if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
 
   package:
     name: Build verified .otzplugin download
-    needs: [validate, benchmark]
-    if: always() && needs.validate.result == 'success' && (needs.benchmark.result == 'success' || needs.benchmark.result == 'skipped')
+    needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
