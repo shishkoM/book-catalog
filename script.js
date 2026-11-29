@@ -11966,13 +11966,12 @@
   function bookSearchHaystack(book) {
     let haystack = searchCache.get(book);
     if (haystack === undefined) {
-      // Each field is separated by a space in the search contract. Normalize
-      // components once by value, then join nonempty components: this preserves
-      // cross-field phrases while sharing repeated metadata during broad scans.
-      haystack = [bookDisplayTitle(book), book.extraTitles, book.author, book.additionalAuthors,
+      // Normalizing the whole document once is dramatically cheaper for
+      // uncached full-catalogue searches than 15 field-cache lookups per book.
+      // Field-qualified searches continue using their own normalized cache.
+      haystack = normalizeText([bookDisplayTitle(book), book.extraTitles, book.author, book.additionalAuthors,
         book.topics, book.repository, repositoryLabel(book), book.serialNumber, book.publisher,
-        book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type), book.note]
-        .map(normalizedSearchValue).filter(Boolean).join(' ');
+        book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type), book.note].join(' '));
       searchCache.set(book, haystack);
     }
     return haystack;
