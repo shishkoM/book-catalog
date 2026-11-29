@@ -26,6 +26,7 @@ function instrument(source) {
     });
     const testSnapshot = () => ({
       query: appliedSearchQuery, draft: el.query?.value, undo: searchUndoQuery, selected: [...state.selectedManualIds],
+      indexReady: Boolean(searchIndexCache?.index), indexPartial: Boolean(searchIndexCache?.index?.partial),
       rows: renderedBooks.length, mounted: el.bookList?.querySelectorAll('[data-rendered-index]').length || 0,
       busy: state.loading || searchInProgress, scroll: typeof catalogViewportMetrics === 'function' ? catalogViewportMetrics().scrollTop : 0,
       rowHeight: typeof catalogVirtualStep === 'function' ? catalogVirtualStep().row + catalogVirtualStep().gap : 0,
