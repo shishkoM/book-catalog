@@ -1,0 +1,47 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+
+test('cold plain-text scans reuse normalized book documents across different queries', () => {
+  const c = loadSearchRuntime({
+    extraExports: `
+      coldStats: () => ({ entries: coldQueryDocCount, bytes: coldQueryDocBytes }),
+      normalizationCalls: () => normalizeCalls,`,
+    setup: `
+      let normalizeCalls = 0;
+      const originalNormalize = normalizeText;
+      normalizeText = value => { normalizeCalls++; return originalNormalize(value); };`
+  });
+  c.state.refreshSettings.indexesEnabled = false;
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(Array.from({ length: 6000 }, (_, i) => ({
+    id: String(i), title: i % 3 === 0 ? 'הלכות שבת' : 'ספר עיונים',
+    author: 'רבי ישראל', topics: 'תורה', type: 'text'
+  })));
+  const first = c.filteredBooks(books, 'הלכות');
+  const afterFirst = c.normalizationCalls();
+  const second = c.filteredBooks(books, 'שבת');
+  const afterSecond = c.normalizationCalls();
+  assert.equal(first.length, 2000);
+  assert.equal(second.length, 2000);
+  assert.ok(afterSecond - afterFirst < 100, 'the second search does not renormalize all six thousand books');
+  assert.equal(c.coldStats().entries, 6000);
+  assert.ok(c.coldStats().bytes <= 24 * 1024 * 1024);
+  c.setBooks([{ id: 'new', title: 'חידושים', author: '' }]);
+  assert.equal(c.coldStats().entries, 0, 'catalogue replacement must invalidate the cold search cache');
+});
+
+test('cold-query documents are cleared by memory-budget eviction', () => {
+  const c = loadSearchRuntime({
+    extraExports: `coldStats: () => ({ entries: coldQueryDocCount, bytes: coldQueryDocBytes }),
+      clearCold: clearColdQueryDocuments,`
+  });
+  c.state.refreshSettings.indexesEnabled = false;
+  const books = c.setBooks([{ id: '1', title: 'חידושים', author: 'רבי משה' }]);
+  c.bookSearchHaystack(books[0]);
+  assert.equal(c.coldStats().entries, 1);
+  c.clearCold();
+  assert.deepEqual(JSON.parse(JSON.stringify(c.coldStats())), { entries: 0, bytes: 0 });
+  assert.ok(c.bookSearchHaystack(books[0]).includes('חידושים'));
+});
