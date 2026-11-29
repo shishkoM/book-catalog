@@ -36,30 +36,49 @@ test('local browser fixture server serves shipped assets and instrumented SDK st
 });
 
 
-test('browser warm readiness waits for baseline publication and accepts an empty committed catalogue', async () => {
+test('browser warm readiness spans host-only write and queue admission, and accepts an empty committed catalogue', async () => {
   const body = instrument('(() => {})();').match(/async idle\(\) \{([\s\S]*?)\n      \},\n      storage:/)[1];
   for (const hasWriter of [false, true]) {
-    let predicate, ready, writerWaits = 0;
+    let predicate, ready, timeoutMessage, writerWaits = 0;
     const books = [];
     const context = vm.createContext({
       state: { loading: false, hostBooks: books }, searchInProgress: false,
-      catalogQueueRunning: true, catalogRefreshInProgress: false,
+      catalogQueueRunning: false, catalogRefreshInProgress: false,
       hostBooksCacheIsComplete: false, completeCatalogSourceBooks: null,
-      testPaint(check) { predicate = check; return new Promise(resolve => { ready = resolve; }); },
+      testPaint(check, onTimeout) { predicate = check; timeoutMessage = onTimeout; return new Promise(resolve => { ready = resolve; }); },
       setTimeout(callback) { callback(); }
     });
     if (hasWriter) { context.catalogCacheWriter = () => {}; context.catalogCacheWriter.idle = async () => { writerWaits++; }; }
     vm.runInContext(`globalThis.waitForIdle = async () => {${body}}`, context);
     const waiting = context.waitForIdle();
-    assert.equal(predicate(), false, 'first paint is not proof that the catalogue commit finished');
+    assert.equal(predicate(), false, 'host rows can paint before the complete queue starts');
+    assert.equal(writerWaits, 0, 'a host-only writer cannot prove complete publication');
+    context.catalogQueueRunning = true;
+    assert.equal(predicate(), false, 'the admitted complete write is still pending');
+    context.hostBooksCacheIsComplete = true; context.completeCatalogSourceBooks = books;
+    assert.equal(predicate(), false, 'a published cache must also finish its queue');
     context.catalogQueueRunning = false; context.catalogRefreshInProgress = true;
     assert.equal(predicate(), false);
     context.catalogRefreshInProgress = false;
-    context.hostBooksCacheIsComplete = true; context.completeCatalogSourceBooks = books;
     assert.equal(predicate(), true); ready(); await waiting;
     assert.equal(writerWaits, hasWriter ? 1 : 0);
     context.hostBooksCacheIsComplete = false;
-    const failed = context.waitForIdle(); ready();
-    await assert.rejects(failed, /committed complete catalogue cache/);
+    const failed = context.waitForIdle();
+    assert.equal(predicate(), false);
+    assert.match(timeoutMessage(), /"cacheComplete":false/);
+    // If the marker changes between the ready frame and writer completion,
+    // the final guard still rejects rather than accepting a false warm sample.
+    ready(); await assert.rejects(failed, /committed complete catalogue cache/);
   }
+});
+
+test('an unpublished complete cache still fails at the bounded readiness deadline', async () => {
+  const expression = instrument('(() => {})();').match(/const testPaint = ([\s\S]*?)\n    const testSnapshot/)[1];
+  const frames = []; let now = 0;
+  const context = vm.createContext({ performance: { now: () => now }, requestAnimationFrame: callback => frames.push(callback) });
+  vm.runInContext(`globalThis.waitForPaint = ${expression}`, context);
+  const waiting = context.waitForPaint(() => false, () => 'Warm benchmark requires a committed complete catalogue cache');
+  now = 180001; frames.shift()();
+  await assert.rejects(waiting, /committed complete catalogue cache/);
+  assert.equal(frames.length, 0);
 });

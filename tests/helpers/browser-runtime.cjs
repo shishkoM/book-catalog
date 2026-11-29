@@ -15,10 +15,10 @@ function instrument(source) {
   const end = source.lastIndexOf('})();');
   if (end < 0) throw new Error('Cannot locate catalogue closure');
   return source.slice(0, end) + `
-    const testPaint = predicate => new Promise((resolve, reject) => {
+    const testPaint = (predicate, timeoutMessage = () => 'Catalogue paint timed out') => new Promise((resolve, reject) => {
       const deadline = performance.now() + 180000;
       const check = () => {
-        if (performance.now() > deadline) return reject(new Error('Catalogue paint timed out'));
+        if (performance.now() > deadline) return reject(new Error(timeoutMessage()));
         if (predicate()) requestAnimationFrame(() => resolve(performance.now()));
         else requestAnimationFrame(check);
       };
@@ -68,11 +68,18 @@ function instrument(source) {
       setDraft(value) { el.query.value = value; lastQueryInputValue = value; },
       dispose() { if (typeof disposeCatalogUi === 'function') disposeCatalogUi(); },
       async idle() {
-        // Both versions paint before the queue finishes publishing the complete
-        // catalogue. A fixed delay can reload the baseline mid-transaction.
-        await testPaint(() => !searchInProgress && !state.loading && !catalogQueueRunning && !catalogRefreshInProgress);
+        // Host rows can paint before the host-only write finishes and before
+        // init admits the complete-catalogue queue. Quiescent flags alone do not
+        // cover that gap, including after waiting for the host-only writer.
+        const complete = () => hostBooksCacheIsComplete && completeCatalogSourceBooks === state.hostBooks;
+        await testPaint(() => !searchInProgress && !state.loading && !catalogQueueRunning && !catalogRefreshInProgress && complete(),
+          () => 'Warm benchmark requires a committed complete catalogue cache: ' + JSON.stringify({
+            loading: state.loading, queueRunning: catalogQueueRunning, refreshRunning: catalogRefreshInProgress,
+            hostBooks: state.hostBooks.length, cacheComplete: hostBooksCacheIsComplete,
+            completeMatchesHost: completeCatalogSourceBooks === state.hostBooks
+          }));
         if (typeof catalogCacheWriter === 'function') await catalogCacheWriter.idle?.();
-        if (!hostBooksCacheIsComplete || completeCatalogSourceBooks !== state.hostBooks) throw new Error('Warm benchmark requires a committed complete catalogue cache');
+        if (!complete()) throw new Error('Warm benchmark requires a committed complete catalogue cache');
         await new Promise(resolve => setTimeout(resolve, 300));
       },
       storage: {
