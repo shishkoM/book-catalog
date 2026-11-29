@@ -39,9 +39,10 @@ test('cold-query documents are cleared by memory-budget eviction', () => {
   });
   c.state.refreshSettings.indexesEnabled = false;
   const books = c.setBooks([{ id: '1', title: 'חידושים', author: 'רבי משה' }]);
-  c.bookSearchHaystack(books[0]);
+  const original = c.bookSearchHaystack(books[0]);
+  assert.ok(original.length > 0);
   assert.equal(c.coldStats().entries, 1);
   c.clearCold();
   assert.deepEqual(JSON.parse(JSON.stringify(c.coldStats())), { entries: 0, bytes: 0 });
-  assert.ok(c.bookSearchHaystack(books[0]).includes('חידושים'));
+  assert.equal(c.bookSearchHaystack(books[0]), original);
 });
