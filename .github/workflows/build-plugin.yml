@@ -95,9 +95,14 @@ jobs:
           TAG="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           FILE="dist/book-catalog-${VERSION}.otzplugin"
           test -s "$FILE"
-          gh release create "$TAG" "$FILE" \
+          if ! gh release create "$TAG" "$FILE" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "Book catalog ${VERSION} - build ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
             --notes "Install the attached .otzplugin directly in Otzaria. Manifest version: ${VERSION}; CI build: ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}." \
-            --latest
+            --latest; then
+            echo "::warning::GitHub denied creating a direct-download Release. Enable Actions > General > Workflow permissions > Read and write permissions in repository settings, and check organization restrictions."
+            echo "### Direct download blocked by repository permissions" >> "$GITHUB_STEP_SUMMARY"
+            echo "GitHub denied publishing the .otzplugin as a Release asset. The .otzplugin is still built and available inside the ZIP under Artifacts." >> "$GITHUB_STEP_SUMMARY"
+            echo "To enable direct-file downloads for future builds, grant Actions write permissions in repository settings." >> "$GITHUB_STEP_SUMMARY"
+          fi
