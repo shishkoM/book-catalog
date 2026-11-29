@@ -136,7 +136,7 @@ for (const format of ['xlsx', 'xls', 'csv']) {
       if (opts.header === 1) largestHeaderRead = Math.max(largestHeaderRead, opts.range.e.r - opts.range.s.r + 1);
       return toJson(ws, opts);
     };
-    assert.equal((await runtime.request('import', { buffer: bytes })).type, 'ready');
+    assert.equal((await runtime.request('import', { buffer: bytes, filename: `fixture.${format}` })).type, 'ready');
     const actual = [], unknown = new Set();
     let batches = 0;
     while (true) {
@@ -155,6 +155,43 @@ for (const format of ['xlsx', 'xls', 'csv']) {
     assert.ok(unknown.has('תאריך') && unknown.has('כמות'));
   });
 }
+
+test('CSV worker import preserves Hebrew UTF-8 with and without BOM, by filename or media type', async () => {
+  for (const bom of ['', '\ufeff']) for (const file of [{ filename: 'fixture.CSV' }, { filename: 'uploaded', mediaType: 'text/csv;charset=utf-8' }]) {
+    const runtime = workerRuntime();
+    const buffer = new TextEncoder().encode(bom + 'שם ספר,מחבר\nמחזור 0,בודק').buffer;
+    assert.equal((await runtime.request('import', { buffer, ...file })).type, 'ready');
+    const result = await runtime.request('import-next');
+    assert.deepEqual(plain(result.unknownHeaders), []);
+    assert.deepEqual(plain(result.records.map(({ title, author }) => ({ title, author }))), [{ title: 'מחזור 0', author: 'בודק' }]);
+    assert.equal((await runtime.request('import-next')).done, true);
+  }
+});
+
+test('CSV import profiles account decoded text beside input bytes and retain the largest stage', async () => {
+  const runtime = workerRuntime();
+  const text = 'title,ignored\nBook,' + 'א'.repeat(20000), buffer = new TextEncoder().encode(text).buffer;
+  const ready = await runtime.request('import', { buffer, filename: 'large.csv' });
+  assert.equal(ready.profile.decodedCsvTextCodeUnits, text.length);
+  assert.equal(ready.profile.peakTrackedBufferBytes, buffer.byteLength + text.length * 2);
+  const batch = await runtime.request('import-next');
+  assert.equal(batch.records.length, 1);
+  assert.equal(batch.profile.peakTrackedBufferBytes, ready.profile.peakTrackedBufferBytes);
+});
+
+test('CSV worker keeps SheetJS handling for legacy byte encodings and UTF-16 BOMs', async () => {
+  for (const [buffer, expected] of [
+    [Buffer.from('title,author\nCaf\xe9,Andr\xe9', 'latin1'), { title: 'Café', author: 'André' }],
+    [Buffer.from('\ufeffשם ספר,מחבר\nמחזור 0,בודק', 'utf16le'), { title: 'מחזור 0', author: 'בודק' }]
+  ]) {
+    const runtime = workerRuntime();
+    const input = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+    assert.equal((await runtime.request('import', { buffer: input, filename: 'legacy.csv' })).type, 'ready');
+    const result = await runtime.request('import-next');
+    assert.deepEqual(plain(result.unknownHeaders), []);
+    assert.deepEqual(plain(result.records.map(({ title, author }) => ({ title, author }))), [expected]);
+  }
+});
 
 test('malformed workbook fails with an owned error response and no partial import batch', async () => {
   const runtime = workerRuntime();
@@ -446,7 +483,7 @@ test('serial matching is constant-time and ambiguous serials retain the existing
 function importHarness(mode) {
   const previous = [{ uid: 'personal', title: 'הערה אישית' }];
   const state = { manualBooks: previous, hostBooks: [] };
-  const writes = [];
+  const writes = [], requests = [];
   const notices = [];
   let finished = 0, disposed = 0;
   let operation;
@@ -459,7 +496,8 @@ function importHarness(mode) {
     readLocalFile: async () => new ArrayBuffer(8),
     createExcelWorkerSession: async () => ({
       dispose() { disposed++; },
-      async request(type) {
+      async request(type, data) {
+        requests.push({ type, data });
         if (type === 'import') { if (mode === 'cancel') operation.controller.abort(); return {}; }
         if (!this.sentRows) { this.sentRows = true; return { records: [{ title: 'ספר חדש', uid: 'new' }], unknownHeaders: [] }; }
         return { done: true };
@@ -482,8 +520,8 @@ function importHarness(mode) {
   });
   const code = MAIN.slice(MAIN.indexOf('  async function importExcelFile('), MAIN.indexOf('  function excelRowToBook('));
   vm.runInContext(code + '\nglobalThis.run=importExcelFile;', context);
-  return { state, previous, writes, notices, get finished() { return finished; }, get disposed() { return disposed; },
-    run() { return context.run({ target: { files: [{ name: 'test.xlsx' }], value: 'selected' } }); }
+  return { state, previous, writes, requests, notices, get finished() { return finished; }, get disposed() { return disposed; },
+    run(file = { name: 'test.xlsx' }) { return context.run({ target: { files: [file], value: 'selected' } }); }
   };
 }
 
@@ -495,6 +533,15 @@ test('import uses one staged commit and retains personal records on success', as
   assert.equal(h.state.manualBooks[0], h.previous[0]);
   assert.equal(h.finished, 1);
   assert.equal(h.disposed, 1);
+});
+
+test('import passes file encoding hints to its worker', async () => {
+  const h = importHarness('success');
+  await h.run({ name: 'hebrew.csv', type: 'text/csv' });
+  assert.equal(h.requests[0].type, 'import');
+  assert.equal(h.requests[0].data.filename, 'hebrew.csv');
+  assert.equal(h.requests[0].data.mediaType, 'text/csv');
+  assert.equal(h.writes.length, 1);
 });
 
 test('cancelled, failed and concurrently edited imports leave the live catalog intact', async () => {

@@ -5059,7 +5059,7 @@
       const reading = readLocalFile(file, signal);
       const buffer = await (operation.workLease?.wait ? operation.workLease.wait(reading) : reading);
       checkExcelAbort(signal);
-      await session.request('import', { buffer }, [buffer]);
+      await session.request('import', { buffer, filename: file.name, mediaType: file.type }, [buffer]);
       const unknownHeaders = new Set();
       while (true) {
         checkExcelAbort(signal);

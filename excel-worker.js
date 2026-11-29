@@ -106,7 +106,7 @@ globalThis.BookCatalogExcelWorkerMain = function bookCatalogExcelWorkerMain() {
     importProfile.normalizedRecords += records.length;
     importProfile.stagedTextCodeUnits += textCodeUnits;
     importProfile.maxNormalizedBatchRows = Math.max(importProfile.maxNormalizedBatchRows, records.length);
-    importProfile.peakTrackedBufferBytes = importProfile.inputBytes + textCodeUnits * 2;
+    importProfile.peakTrackedBufferBytes = Math.max(importProfile.peakTrackedBufferBytes, importProfile.inputBytes + textCodeUnits * 2);
     return { done: false, records, unknownHeaders, parsedRows: rows.length, profile: { ...importProfile } };
   }
 
@@ -129,12 +129,22 @@ globalThis.BookCatalogExcelWorkerMain = function bookCatalogExcelWorkerMain() {
         reply(data, 'done', { blob: result.blob, size: result.blob.size, profile: result.profile });
       } else if (data.type === 'import' && !mode) {
         const inputBytes = data.buffer.byteLength, startedAt = performance.now();
-        workbook = XLSX.read(data.buffer, { type: 'array', raw: false, cellDates: false });
+        let input = data.buffer, inputType = 'array';
+        const csv = /\.csv$/i.test(data.filename || '') || /^(?:text|application)\/csv(?:;|$)/i.test(data.mediaType || '');
+        if (csv && typeof TextDecoder === 'function') {
+          // Unmarked UTF-8 is common for CSV. Decode strictly so legacy byte
+          // encodings and UTF-16 BOMs keep SheetJS' original detection path.
+          try { input = new TextDecoder('utf-8', { fatal: true }).decode(input); inputType = 'string'; }
+          catch (_) { /* SheetJS handles non-UTF-8 CSV and its encoding BOM. */ }
+        }
+        const decodedCsvTextCodeUnits = inputType === 'string' ? input.length : 0;
+        workbook = XLSX.read(input, { type: inputType, raw: false, cellDates: false });
+        input = null;
         data.buffer = null;
         importProfile = { parser: 'sheetjs-worker', parseMs: performance.now() - startedAt, inputBytes,
           inputBufferRetained: false, extraHeaderMatrixRows: 1, normalizedRecords: 0, stagedTextCodeUnits: 0,
-          maxNormalizedBatchRows: 0, peakTrackedBufferBytes: inputBytes,
-          peakDefinition: 'Transferred file bytes plus current normalized text code units; excludes SheetJS worksheet objects and native/JS heap. Not total import RAM.' };
+          decodedCsvTextCodeUnits, maxNormalizedBatchRows: 0, peakTrackedBufferBytes: inputBytes + decodedCsvTextCodeUnits * 2,
+          peakDefinition: 'Conservative maximum of transferred file bytes plus decoded CSV text or the current normalized batch, at two bytes per code unit; excludes SheetJS worksheet objects and native/JS overhead. Not total import RAM.' };
         importSheet = 0;
         mode = 'import';
         reply(data, 'ready', { profile: { ...importProfile } });
