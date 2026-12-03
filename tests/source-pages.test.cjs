@@ -62,3 +62,9 @@ test('page planner uses both latency and byte observations with explicit bounds'
   assert.equal(pages.nextLimit(25, 1024 * 1024, 20), 25);
   assert.equal(pages.nextLimit(500, 1000, 20), 500);
 });
+
+
+test('page planner shrinks the next request before reaching the host 256 KiB cap', () => {
+  assert.equal(pages.nextLimit(500, 200 * 1024, 10), 250);
+  assert.equal(pages.nextLimit(250, 192 * 1024, 10), 250);
+});
