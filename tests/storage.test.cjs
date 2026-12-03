@@ -158,7 +158,7 @@ test('staging failure after one successful chunk removes incomplete chunks', asy
   let attempted = 0;
   h.setFailure(({ puts }) => {
     if (puts.some(record => record.key.startsWith('catalogChunk:')) && ++attempted === 2) {
-      return new Error('simulated quota during staging');
+      return new Error('simulated non-retryable storage failure');
     }
     return null;
   });
