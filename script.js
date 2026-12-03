@@ -3420,50 +3420,86 @@
   }
 
   let lastCatalogCacheWriteError = null;
+  let catalogLargeSavePreflightDone = false;
+  function catalogStorageQuotaError(error) {
+    const text = [error?.name, error?.code, error?.message].map(value => String(value || '')).join(' ');
+    return /QuotaExceededError|NS_ERROR_DOM_QUOTA_REACHED|quota|storage.*full|disk.*full|disk.*space/i.test(text);
+  }
+
   async function writeCatalogCacheSnapshot({ books, complete }) {
     const recordKey = complete ? 'completeCatalog' : 'hostBooks', startedAt = searchDiagNow();
     let revision = hostBooksDirtyRevisions.get(books) || 0;
     const previous = lastCatalogWrites[recordKey];
     lastCatalogCacheWriteError = null;
     if (previous?.books === books && previous.revision === revision && hostCatalogSnapshotCommitted(books) && (!complete || catalogSummaryReady)) return true;
+    const { coordinator } = catalogStorageServices();
+
+    const attempt = (forceCleanup = false) => coordinator.run('commit', async fence => {
+      if (state.hostBooks !== books) {
+        lastCatalogCacheWriteError = 'Catalog changed before the save began';
+        return false;
+      }
+      await reconcileProviderSnapshots();
+      // Another view may have contributed a provider. Never discard it.
+      books = state.hostBooks;
+      const store = await prepareCatalogProviderSources(books);
+      adoptProviderBooks(store); books = state.hostBooks;
+      revision = hostBooksDirtyRevisions.get(books) || 0;
+      // Run under the exclusive commit lease. In particular, no other view
+      // can be staging uncommitted chunks while we collect orphans.
+      if (forceCleanup || (!catalogLargeSavePreflightDone && books.length >= 10000)) {
+        if (!forceCleanup) catalogLargeSavePreflightDone = true;
+        try {
+          const removed = await store.collectGarbage({ graceMs: 0 });
+          diagLog('catalogue_cache_preflight_cleanup', { removed, forceCleanup, bookCount: books.length });
+        } catch (cleanupError) {
+          // An unreadable old record should not block a potentially valid new
+          // save. Do not remove anything unless reachability was proven.
+          diagLog('catalogue_cache_preflight_cleanup_failed', { message: String(cleanupError?.message || cleanupError) });
+        }
+        await fence.assert();
+      }
+      const snapshot = hostCatalogSnapshotMetadata(books);
+      const signature = await unfilteredViewSignature(books, '__host_catalogue__');
+      const savedAt = hostBooksCacheSignature === signature && hostBooksCacheStamp || new Date().toISOString();
+      const isCurrent = () => state.hostBooks === books && revision === (hostBooksDirtyRevisions.get(books) || 0);
+      const result = await runCatalogHeavyTask('storage:commit', task => store.save({ complete, snapshot, signature, savedAt, fence, isCurrent, task }),
+        { priority: 20, optional: false, isCurrent });
+      if (!isCurrent()) {
+        lastCatalogCacheWriteError = 'Catalog changed during the save';
+        return false;
+      }
+      markHostCatalogSnapshotCommitted(books, snapshot);
+      lastCatalogWrites[recordKey] = { books, revision };
+      hostBooksCacheStamp = savedAt; hostBooksCacheSignature = signature;
+      if (complete) { hostBooksCacheIsComplete = true; completeCatalogSourceBooks = books; catalogSummaryReady = true; }
+      diagLog('catalogue_cache_write_complete', { recordKey, bookCount: books.length, written: result.written,
+        storage: store.stats(), elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
+      if (result.written) scheduleCatalogGarbageCollection(store, coordinator);
+      return true;
+    }, { deduplicate: false });
+
+    let failure = null;
     try {
-      const store = await prepareCatalogProviderSources(books), { coordinator } = catalogStorageServices();
-      return await coordinator.run('commit', async fence => {
-        if (state.hostBooks !== books) {
-          lastCatalogCacheWriteError = 'Refresh superseded before saving';
-          return false;
-        }
-        await reconcileProviderSnapshots();
-        // A concurrent provider commit can extend the union. Its fresh snapshot
-        // is committed together with this provider, never silently discarded.
-        books = state.hostBooks;
-        adoptProviderBooks(store); books = state.hostBooks;
-        revision = hostBooksDirtyRevisions.get(books) || 0;
-        const snapshot = hostCatalogSnapshotMetadata(books);
-        const signature = await unfilteredViewSignature(books, '__host_catalogue__');
-        const savedAt = hostBooksCacheSignature === signature && hostBooksCacheStamp || new Date().toISOString();
-        const isCurrent = () => state.hostBooks === books && revision === (hostBooksDirtyRevisions.get(books) || 0);
-        const result = await runCatalogHeavyTask('storage:commit', task => store.save({ complete, snapshot, signature, savedAt, fence, isCurrent, task }),
-          { priority: 20, optional: false, isCurrent });
-        if (!isCurrent()) {
-          lastCatalogCacheWriteError = 'Catalog changed while saving';
-          return false;
-        }
-        markHostCatalogSnapshotCommitted(books, snapshot);
-        lastCatalogWrites[recordKey] = { books, revision };
-        hostBooksCacheStamp = savedAt; hostBooksCacheSignature = signature;
-        if (complete) { hostBooksCacheIsComplete = true; completeCatalogSourceBooks = books; catalogSummaryReady = true; }
-        diagLog('catalogue_cache_write_complete', { recordKey, bookCount: books.length, written: result.written,
-          storage: store.stats(), elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
-        if (result.written) scheduleCatalogGarbageCollection(store, coordinator);
-        return true;
-      }, { deduplicate: false });
+      return await attempt();
     } catch (error) {
-      lastCatalogCacheWriteError = String(error?.message || error);
-      diagLog('catalogue_cache_write_failed', { recordKey, bookCount: books.length, errorName: String(error?.name || ''), errorCode: String(error?.code || ''), message: lastCatalogCacheWriteError });
-      console.warn('[book-catalog] catalogue cache write failed', error);
-      return false;
+      failure = error;
+      if (catalogStorageQuotaError(error)) {
+        // A previous failed publication may have consumed the remaining quota
+        // with orphan chunks. Reclaim only chunks unreferenced by *all* live
+        // manifests, and retry the same current snapshot exactly once.
+        diagLog('catalogue_cache_quota_recovery', { recordKey, message: String(error?.message || error) });
+        try {
+          const result = await attempt(true);
+          if (result) return true;
+        } catch (retryError) { failure = retryError; }
+      }
     }
+    lastCatalogCacheWriteError = String(failure?.message || failure);
+    diagLog('catalogue_cache_write_failed', { recordKey, bookCount: books.length,
+      errorName: String(failure?.name || ''), errorCode: String(failure?.code || ''), message: lastCatalogCacheWriteError });
+    console.warn('[book-catalog] catalogue cache write failed', failure);
+    return false;
   }
 
   let catalogGarbageCollectionPromise = null;
