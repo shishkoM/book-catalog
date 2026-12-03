@@ -19,7 +19,9 @@
     return bytes;
   }
   function nextLimit(limit, bytes, elapsedMs) {
-    if (bytes > 512 * 1024 || elapsedMs > 2000) return Math.max(25, Math.floor(limit / 2));
+    // The external catalogue bridge limits each response to 256 KiB.
+    // Keep a buffer for JSON/bridge overhead instead of retrying oversized pages.
+    if (bytes > 192 * 1024 || elapsedMs > 2000) return Math.max(25, Math.floor(limit / 2));
     if (bytes < 128 * 1024 && elapsedMs < 500) return Math.min(500, Math.ceil(limit * 1.5));
     return limit;
   }
@@ -53,13 +55,17 @@
         if (confirmedMax !== null && confirmedMax > cursor) throw fail('incomplete_paging', 'הטעינה הסתיימה לפני סוף המאגר');
         break;
       }
+      let checkpointDeadline = now() + 8;
       for (let i = 0; i < rows.length; i++) {
         const rawId = rows[i]?.id, id = rawId === null || rawId === undefined || rawId === '' ? NaN : Number(rawId);
         if (!Number.isSafeInteger(id) || id <= cursor) throw fail('invalid_page_cursor', 'מזהי הספרים אינם מתקדמים באופן תקין');
         cursor = id;
         const fresh = normalize(rows[i]), saved = old.get(identity(fresh));
         books.push(saved && equals(saved, fresh) ? saved : fresh);
-        if ((i + 1) % 256 === 0) { await checkpoint(); assertCurrent(); }
+        // Yield when parsing actually costs a frame, not on every small batch.
+        if ((i + 1) % 64 === 0 && now() >= checkpointDeadline) {
+          await checkpoint(); assertCurrent(); checkpointDeadline = now() + 8;
+        }
       }
       await checkpoint(); assertCurrent();
       if (rows.length < requestedLimit) {
