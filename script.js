@@ -4645,11 +4645,14 @@
 
   function otzarRowToBook(row) {
     const authors = parseCatalogList(row.authors);
-    // Otzaria supplies the display title (including volume) and the original
-    // catalogue identity separately. Never reconstruct the display title here.
+    // database.query exposes raw catalogue columns; the host's
+    // ExternalLibraryBook.title joins the volume into its display title.
+    // Mirror that constructor here, preserving the raw catalogTitle as bookId.
     const catalogTitle = clean(row.bookId || row.catalogTitle || row.title);
-    const displayTitle = clean(row.title || row.name || catalogTitle);
+    const rawTitle = clean(row.title || row.name || catalogTitle);
     const volume = clean(row.volume ?? row.volume_name ?? row.part ?? row.volumeTitle ?? '');
+    const displayTitle = volume && volume !== rawTitle && !rawTitle.endsWith(` – ${volume}`)
+      ? `${rawTitle} – ${volume}` : rawTitle;
     return normalizeHostBook({
       id: row.id,
       bookId: catalogTitle,
@@ -4741,11 +4744,13 @@
     const attachedDisplayNames = new Map();
     const genericAttachedCategoryNames = new Set(['ספרים אישיים', 'ספרים אישיים של אוצריא', 'אישי']);
     let workSinceYield = 0;
-    const yieldDuringTreeWalk = async () => {
+    // Avoid one needless async suspension per book in a large library tree.
+    // Yield to the browser every 400 visited nodes to preserve responsiveness.
+    const yieldDuringTreeWalk = () => {
       workSinceYield += 1;
-      if (workSinceYield < 400) return;
+      if (workSinceYield < 400) return false;
       workSinceYield = 0;
-      await new Promise(resolve => setTimeout(resolve, 0));
+      return true;
     };
 
     async function collectAttachedSources(category) {
@@ -4758,12 +4763,12 @@
       };
       for (const book of (Array.isArray(category.books) ? category.books : [])) {
         addBookSource(book);
-        await yieldDuringTreeWalk();
+        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
       }
       for (const child of (Array.isArray(category.categories) ? category.categories : [])) {
         const childSources = await collectAttachedSources(child);
         childSources.forEach(slug => result.add(slug));
-        await yieldDuringTreeWalk();
+        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
       }
       return result;
     }
@@ -4783,12 +4788,12 @@
             const slug = [...childSources][0];
             if (!attachedDisplayNames.has(slug)) attachedDisplayNames.set(slug, childTitle);
           }
-          await yieldDuringTreeWalk();
+          if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
         }
       }
       for (const child of children) {
         await collectAttachedDisplayNames(child);
-        await yieldDuringTreeWalk();
+        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
 
@@ -4822,12 +4827,12 @@
           }
         }
         books.push(normalized);
-        await yieldDuringTreeWalk();
+        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
       }
       const children = Array.isArray(category.categories) ? category.categories : [];
       for (const child of children) {
         await walkCategory(child, categorySource, categoryDatabase);
-        await yieldDuringTreeWalk();
+        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
     await walkCategory(payload);
@@ -12183,11 +12188,22 @@
     'title', 'extraTitles', 'author', 'topics', 'repository', 'serialNumber',
     'publisher', 'printingPlace', 'printingYear', 'path', 'type', 'note'
   ];
+  // A parsed clause can be evaluated against hundreds of thousands of books.
+  // Cache tokenization per clause, without holding old queries in memory.
+  const searchClauseWordCache = new WeakMap();
+  function searchClauseWords(clause) {
+    const value = clause.value;
+    const cached = searchClauseWordCache.get(clause);
+    if (cached && cached.value === value) return cached.words;
+    const words = value.split(' ').filter(Boolean);
+    searchClauseWordCache.set(clause, { value, words });
+    return words;
+  }
   function prepareMixedFieldTextVerification(parsedQuery, shortTextIndexed) {
     const clauses = [];
     for (const clause of parsedQuery.clauses) {
       if (clause.kind === 'text') {
-        const words = clause.value.split(' ').filter(Boolean).filter(word =>
+        const words = searchClauseWords(clause).filter(word =>
           !shortTextIndexed || Array.from(word).length > 2);
         if (words.length) clauses.push({ ...clause, words });
       } else if (clause.kind !== 'field' || Array.from(clause.value).length > 3 ||
@@ -12203,7 +12219,7 @@
   function matchesMixedFieldTextQuery(book, parsedQuery, stats) {
     return (parsedQuery?.clauses || []).every(clause => {
       if (clause.kind === 'text') {
-        const words = clause.words || clause.value.split(' ').filter(Boolean);
+        const words = clause.words || searchClauseWords(clause);
         return words.every(word => {
           for (const field of MIXED_TEXT_SEARCH_FIELDS) {
             if (stats) stats.fieldChecks += 1;
@@ -12232,7 +12248,7 @@
     return (parsedQuery?.clauses || []).every(clause => {
       if (clause.kind === 'text') {
         haystack ??= bookSearchHaystack(book);
-        return clause.value.split(' ').filter(Boolean).every(word => haystack.includes(word));
+        return searchClauseWords(clause).every(word => haystack.includes(word));
       }
       if (clause.kind === 'not') {
         haystack ??= bookSearchHaystack(book);
