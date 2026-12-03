@@ -3419,15 +3419,20 @@
     return changed;
   }
 
+  let lastCatalogCacheWriteError = null;
   async function writeCatalogCacheSnapshot({ books, complete }) {
     const recordKey = complete ? 'completeCatalog' : 'hostBooks', startedAt = searchDiagNow();
     let revision = hostBooksDirtyRevisions.get(books) || 0;
     const previous = lastCatalogWrites[recordKey];
+    lastCatalogCacheWriteError = null;
     if (previous?.books === books && previous.revision === revision && hostCatalogSnapshotCommitted(books) && (!complete || catalogSummaryReady)) return true;
     try {
       const store = await prepareCatalogProviderSources(books), { coordinator } = catalogStorageServices();
       return await coordinator.run('commit', async fence => {
-        if (state.hostBooks !== books) return false;
+        if (state.hostBooks !== books) {
+          lastCatalogCacheWriteError = 'Refresh superseded before saving';
+          return false;
+        }
         await reconcileProviderSnapshots();
         // A concurrent provider commit can extend the union. Its fresh snapshot
         // is committed together with this provider, never silently discarded.
@@ -3440,7 +3445,10 @@
         const isCurrent = () => state.hostBooks === books && revision === (hostBooksDirtyRevisions.get(books) || 0);
         const result = await runCatalogHeavyTask('storage:commit', task => store.save({ complete, snapshot, signature, savedAt, fence, isCurrent, task }),
           { priority: 20, optional: false, isCurrent });
-        if (!isCurrent()) return false;
+        if (!isCurrent()) {
+          lastCatalogCacheWriteError = 'Catalog changed while saving';
+          return false;
+        }
         markHostCatalogSnapshotCommitted(books, snapshot);
         lastCatalogWrites[recordKey] = { books, revision };
         hostBooksCacheStamp = savedAt; hostBooksCacheSignature = signature;
@@ -3451,7 +3459,8 @@
         return true;
       }, { deduplicate: false });
     } catch (error) {
-      diagLog('catalogue_cache_write_failed', { recordKey, bookCount: books.length, message: String(error?.message || error) });
+      lastCatalogCacheWriteError = String(error?.message || error);
+      diagLog('catalogue_cache_write_failed', { recordKey, bookCount: books.length, errorName: String(error?.name || ''), errorCode: String(error?.code || ''), message: lastCatalogCacheWriteError });
       console.warn('[book-catalog] catalogue cache write failed', error);
       return false;
     }
@@ -3498,7 +3507,10 @@
       await fence.assert();
       const savedSource = store.sources.get(source);
       if (savedSource && !savedSource.complete) store.replace(source, savedSource.books, { complete: true });
-      if (!await persistHostBooksCache(state.hostBooks)) throw new Error('שמירת המאגר לא הושלמה; העותק הקודם נשמר');
+      if (!await persistHostBooksCache(state.hostBooks)) {
+        const detail = clean(lastCatalogCacheWriteError).slice(0, 190);
+        throw new Error(`שמירת המאגר לא הושלמה; העותק הקודם נשמר${detail ? `: ${detail}` : ''}`);
+      }
       return result;
     }, options);
   }
