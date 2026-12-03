@@ -3434,7 +3434,12 @@
     if (previous?.books === books && previous.revision === revision && hostCatalogSnapshotCommitted(books) && (!complete || catalogSummaryReady)) return true;
     const { coordinator } = catalogStorageServices();
 
-    const attempt = (forceCleanup = false) => coordinator.run('commit', async fence => {
+    const attempt = async (forceCleanup = false) => {
+      // Capture the current source state before acquiring the commit lease.
+      // Reconciliation must see the dirty source to prevent a stale view from
+      // overwriting a newer publication of that same provider.
+      const store = await prepareCatalogProviderSources(books);
+      return coordinator.run('commit', async fence => {
       if (state.hostBooks !== books) {
         lastCatalogCacheWriteError = 'Catalog changed before the save began';
         return false;
@@ -3442,7 +3447,6 @@
       await reconcileProviderSnapshots();
       // Another view may have contributed a provider. Never discard it.
       books = state.hostBooks;
-      const store = await prepareCatalogProviderSources(books);
       adoptProviderBooks(store); books = state.hostBooks;
       revision = hostBooksDirtyRevisions.get(books) || 0;
       // Run under the exclusive commit lease. In particular, no other view
@@ -3477,7 +3481,8 @@
         storage: store.stats(), elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
       if (result.written) scheduleCatalogGarbageCollection(store, coordinator);
       return true;
-    }, { deduplicate: false });
+      }, { deduplicate: false });
+    };
 
     let failure = null;
     try {
