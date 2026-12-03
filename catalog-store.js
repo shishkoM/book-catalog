@@ -220,6 +220,113 @@
       } else for (const source of sources.values()) { source.dirty = true; source.dirtyRows.clear(); source.allRowsDirty = true; source.generation++; }
       mutation++;
     }
+    // Reconcile one provider against a newer, already published revision.
+    // Never overwrite concurrent edits: merge only changes that can be proven
+    // non-conflicting against the original published baseline.
+    async function rebasePublished(key, publishedBooks, descriptor) {
+      if (!descriptor || descriptor.source !== key || !Array.isArray(publishedBooks))
+        throw staleError('Invalid published provider revision');
+      const local = sources.get(key);
+      if (!local || !local.dirty) {
+        replace(key, publishedBooks, { complete: descriptor.complete, descriptor });
+        return { mode: 'adopted', changed: true };
+      }
+      const changedWhileBuilding = () => sources.get(key) !== local || sources.get(key)?.generation !== local.generation;
+      const indexed = (rows, label) => {
+        const index = new Map();
+        for (const book of rows) {
+          const id = identity(book);
+          if (id == null || id === '' || index.has(id))
+            throw staleError('Cannot reconcile a provider with missing or duplicated book identities: ' + label);
+          index.set(id, book);
+        }
+        return index;
+      };
+      const localIndex = indexed(local.books, 'local');
+      const publishedIndex = indexed(publishedBooks, 'published');
+      const baseIndex = local.baseBooks ? indexed(local.baseBooks, 'baseline') : null;
+      // Without a common published baseline, only exact equivalence is
+      // provable. Do not silently discard a refresh or resurrect old books.
+      if (!baseIndex) {
+        if (localIndex.size !== publishedIndex.size ||
+            [...localIndex].some(([id, book]) => !publishedIndex.has(id) || !equals(book, publishedIndex.get(id))))
+          throw staleError('Provider has no common baseline; refresh its latest revision');
+        if (changedWhileBuilding()) throw staleError();
+        replace(key, publishedBooks, { complete: descriptor.complete, descriptor });
+        return { mode: 'identical', changed: true };
+      }
+      const hasChanged = (before, presentBefore, after, presentAfter) =>
+        presentBefore !== presentAfter || (presentBefore && !equals(before, after));
+      // Merge distinct metadata edits within the same book as well; a title
+      // written differently by two views is an actual conflict, not a reason
+      // to pick an arbitrary winner.
+      function mergeFields(before, left, right) {
+        if (!before || !left || !right || before === left ||
+            typeof before !== 'object' || typeof left !== 'object' || typeof right !== 'object' ||
+            Array.isArray(before) || Array.isArray(left) || Array.isArray(right)) return null;
+        const merged = {};
+        const names = new Set([...Object.keys(before), ...Object.keys(left), ...Object.keys(right)]);
+        for (const name of names) {
+          const had = Object.prototype.hasOwnProperty.call(before, name);
+          const hasLeft = Object.prototype.hasOwnProperty.call(left, name);
+          const hasRight = Object.prototype.hasOwnProperty.call(right, name);
+          const leftChanged = had !== hasLeft || (had && !equals(before[name], left[name]));
+          const rightChanged = had !== hasRight || (had && !equals(before[name], right[name]));
+          if (leftChanged && rightChanged &&
+              (hasLeft !== hasRight || (hasLeft && !equals(left[name], right[name])))) return null;
+          const source = leftChanged ? left : right;
+          if (Object.prototype.hasOwnProperty.call(source, name)) merged[name] = source[name];
+        }
+        return merged;
+      }
+      const merged = [], seen = new Set();
+      let localChanges = 0, conflicts = 0, processed = 0;
+      for (const publishedBook of publishedBooks) {
+        const id = identity(publishedBook), hasBase = baseIndex.has(id), hasLocal = localIndex.has(id);
+        const before = baseIndex.get(id), localBook = localIndex.get(id);
+        const leftChanged = hasChanged(before, hasBase, localBook, hasLocal) ||
+          (hasLocal && (local.dirtyRows.has(localBook) || (local.allRowsDirty && before === localBook)));
+        const rightChanged = hasChanged(before, hasBase, publishedBook, true);
+        let chosen = publishedBook;
+        if (leftChanged && rightChanged && (!hasLocal || !equals(localBook, publishedBook))) {
+          chosen = mergeFields(before, localBook, publishedBook);
+          if (!chosen) conflicts += 1;
+        } else if (leftChanged) {
+          chosen = hasLocal ? localBook : null;
+        }
+        if (chosen) {
+          merged.push(chosen);
+          if (!equals(chosen, publishedBook)) localChanges += 1;
+        } else localChanges += 1;
+        seen.add(id);
+        if (++processed % 4096 === 0) await checkpoint();
+      }
+      for (const book of local.books) {
+        const id = identity(book);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (baseIndex.has(id)) {
+          const old = baseIndex.get(id);
+          if (!equals(book, old) || local.dirtyRows.has(book) || (local.allRowsDirty && book === old))
+            conflicts += 1; // The published revision deleted a locally modified book.
+          else localChanges += 1; // Both versions agree on the deletion.
+        } else { merged.push(book); localChanges += 1; }
+        if (++processed % 4096 === 0) await checkpoint();
+      }
+      if (changedWhileBuilding()) throw staleError('Provider changed while reconciling');
+      if (conflicts) throw staleError('Concurrent edits conflict in ' + key + ': ' + conflicts + ' books');
+      if (!localChanges && local.complete === descriptor.complete) {
+        replace(key, publishedBooks, { complete: descriptor.complete, descriptor });
+        return { mode: 'identical', changed: true };
+      }
+      sources.set(key, { key, books: merged, complete: local.complete,
+        descriptor: null, baseDescriptor: descriptor, baseBooks: publishedBooks,
+        baseRevision: descriptor.revision, dirty: true, dirtyRows: new Set(),
+        allRowsDirty: false, generation: local.generation + 1 });
+      cachedBooks = null;
+      mutation++;
+      return { mode: 'merged', changed: true, localChanges };
+    }
     function expandManifest(values, key) {
       const record = values.get(key), names = [];
       if (record?.ref) names.push(record.ref);
@@ -425,7 +532,7 @@
       }
       await flush(); return removed;
     }
-    return { sources, source: key => sources.get(key) || null, books, ingest, replace, compareAndReplace, dirty, read, save, collectGarbage,
+    return { sources, source: key => sources.get(key) || null, books, ingest, replace, compareAndReplace, rebasePublished, dirty, read, save, collectGarbage,
       stats: () => ({ sources: sources.size, dirtySources: [...sources.values()].filter(source => source.dirty).length,
         mutation, chunkWrites: writes, estimatedStagedBytes: stagedBytes }) };
   }

@@ -224,3 +224,57 @@ test('permanent quota failure never reports success or replaces the last good ca
   assert.deepEqual(h.records.get('completeCatalog'), saved);
   assert.deepEqual((await h.read()).books, original);
 });
+
+test('same-provider independent metadata edits rebase without replacing the newer title', async t => {
+  const memory = createMemoryStore(), a = storageHarness(t, memory);
+  a.c.state.hostBooks = [{ ...host(1, 'ראשון'), author: 'ישן', note: 'מקורי' }];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  const b = storageHarness(t, memory);
+  await b.c.loadCachedHostBooks();
+  a.c.state.hostBooks = [{ ...host(1, 'ראשון'), author: 'חדש', note: 'מקורי' }];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  b.c.state.hostBooks = [{ ...host(1, 'ראשון'), author: 'ישן', note: 'מקומי' }];
+  assert.equal(await b.c.persistCompleteCatalogCache(b.c.state.hostBooks), true);
+  assert.deepEqual((await b.read()).books, [{ ...host(1, 'ראשון'), author: 'חדש', note: 'מקומי' }]);
+});
+
+test('identical same-provider refresh adopts newer snapshot instead of perpetual stale error', async t => {
+  const memory = createMemoryStore(), a = storageHarness(t, memory);
+  a.c.state.hostBooks = [host(1, 'בסיס')];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  const b = storageHarness(t, memory);
+  await b.c.loadCachedHostBooks();
+  a.c.state.hostBooks = [host(1, 'מעודכן')];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  b.c.state.hostBooks = [host(1, 'מעודכן')];
+  assert.equal(await b.c.persistCompleteCatalogCache(b.c.state.hostBooks), true);
+  assert.equal((await b.read()).books[0].title, 'מעודכן');
+});
+
+test('independently added source rows are preserved when another view saves first', async t => {
+  const memory = createMemoryStore(), a = storageHarness(t, memory);
+  a.c.state.hostBooks = [external(1, 'otzar')];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  const b = storageHarness(t, memory);
+  await b.c.loadCachedHostBooks();
+  a.c.state.hostBooks = [external(1, 'otzar'), external(2, 'otzar')];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  b.c.state.hostBooks = [external(1, 'otzar'), external(3, 'otzar')];
+  assert.equal(await b.c.persistCompleteCatalogCache(b.c.state.hostBooks), true);
+  assert.deepEqual((await b.read()).books.map(book => String(book.id)), ['1', '2', '3']);
+});
+
+test('overlapping changes to the same title remain protected from accidental overwrite', async t => {
+  const memory = createMemoryStore(), a = storageHarness(t, memory);
+  a.c.state.hostBooks = [external(1, 'otzar')];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  const b = storageHarness(t, memory);
+  await b.c.loadCachedHostBooks();
+  a.c.state.hostBooks = [{ ...external(1, 'otzar'), title: 'הכותרת החדשה' }];
+  assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), true);
+  const published = structuredClone(memory.records.get('completeCatalog'));
+  b.c.state.hostBooks = [{ ...external(1, 'otzar'), title: 'שם אחר' }];
+  assert.equal(await b.c.persistCompleteCatalogCache(b.c.state.hostBooks), false);
+  assert.deepEqual(memory.records.get('completeCatalog'), published);
+  assert.equal((await b.read()).books[0].title, 'הכותרת החדשה');
+});
