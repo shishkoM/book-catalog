@@ -3410,10 +3410,21 @@
       const local = store.sources.get(key);
       const pointerKey = BookCatalogRuntime.store.sourcePointerKey(key);
       const latest = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey) }));
-      if (!latest || latest.revision === local?.baseRevision) continue;
-      if (local?.dirty) throw BookCatalogRuntime.store.staleError('A newer source is available; reload before refreshing again');
+      if (!latest) {
+        // A missing pointer means the source was cleared in another view.
+        // Never resurrect a locally staged copy of that source.
+        if (local?.baseRevision) throw BookCatalogRuntime.store.staleError('A provider was cleared in another view: ' + key);
+        continue;
+      }
+      if (latest.revision === local?.baseRevision) continue;
       const saved = await store.read({ source: key });
-      if (saved) { store.replace(key, saved.books, { complete: saved.descriptor.complete, descriptor: saved.descriptor }); changed = true; }
+      if (!saved) throw BookCatalogRuntime.store.staleError('Provider revision disappeared during reconciliation: ' + key);
+      const result = await store.rebasePublished(key, saved.books, saved.descriptor);
+      if (result.changed) {
+        changed = true;
+        diagLog('catalogue_source_rebased', { source: key, mode: result.mode, localChanges: result.localChanges || 0,
+          persistedRevision: saved.descriptor.revision });
+      }
     }
     if (changed) adoptProviderBooks(store);
     return changed;
