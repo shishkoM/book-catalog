@@ -316,3 +316,35 @@ test('search dispatch completes through the exact path when indexing is disabled
     assert.equal(c.getRenderCount(), 1);
   }
 });
+
+
+test('Otzar SQL rows display the volume once while retaining the catalogue identity', () => {
+  const c = loadSearchRuntime({ extraExports: 'otzarRowToBook, normalizeHostBook, bookDisplayTitle,' });
+  const first = c.otzarRowToBook({ id: 123, title: 'אור החיים', volume: 'חלק ב', authors: '[]' });
+  assert.equal(first.bookId, 'אור החיים');
+  assert.equal(first.title, 'אור החיים – חלק ב');
+  assert.equal(first.volume, 'חלק ב');
+  const alreadyJoined = c.otzarRowToBook({ id: 124, title: 'אור החיים – חלק ב', volume: 'חלק ב' });
+  assert.equal(alreadyJoined.title, 'אור החיים – חלק ב');
+  const oldCatalogue = c.otzarRowToBook({ id: 125, title: 'אור החיים' });
+  assert.equal(oldCatalogue.title, 'אור החיים');
+  // A host-provided BookMeta title has already been joined by Otzaria itself.
+  const fromHost = c.normalizeHostBook({ id: 126, title: 'אור החיים – חלק ג', volume: 'חלק ג' });
+  assert.equal(fromHost.title, 'אור החיים – חלק ג');
+  c.state.refreshSettings.indexesEnabled = false;
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks([first, alreadyJoined, oldCatalogue]);
+  assert.deepEqual(ids(c.filteredBooks(books, 'חלק ב')), [123, 124]);
+  assert.deepEqual(ids(c.filteredBooks(books, 'אור החיים')), [123, 124, 125]);
+});
+
+test('tokenized query words are reused per clause, and mutating a clause invalidates them', () => {
+  const c = loadSearchRuntime({ extraExports: 'searchClauseWords,' });
+  const clause = { kind: 'text', value: 'הלכות שבת' };
+  const original = c.searchClauseWords(clause);
+  assert.deepEqual(Array.from(original), ['הלכות', 'שבת']);
+  assert.equal(c.searchClauseWords(clause), original, 'repeat matching should reuse tokens');
+  clause.value = 'הלכות תפילה';
+  assert.deepEqual(Array.from(c.searchClauseWords(clause)), ['הלכות', 'תפילה']);
+  assert.notEqual(c.searchClauseWords(clause), original);
+});
