@@ -130,3 +130,41 @@ test('stale same-source writer cannot overwrite a newer source or resurrect a cl
   assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), false);
   assert.equal(memory.records.has('catalogSourceLatest:otzaria'), false);
 });
+
+test('failed publication rolls back only its staged chunks and keeps prior catalogue', async t => {
+  const h = storageHarness(t), original = [host(1, 'ישן')];
+  h.c.state.hostBooks = original;
+  assert.equal(await h.c.persistCompleteCatalogCache(original), true);
+  const lastGood = structuredClone(h.records.get('completeCatalog'));
+  const priorChunks = new Set([...h.records.keys()].filter(key => key.startsWith('catalogChunk:')));
+  const next = Array.from({ length: 1200 }, (_, i) => host(i + 100, 'חדש'));
+  h.c.state.hostBooks = next;
+  h.setFailure(({ puts }) => puts.some(record => record.key === 'completeCatalog') ? new Error('quota') : null);
+  assert.equal(await h.c.persistCompleteCatalogCache(next), false);
+  assert.deepEqual(h.records.get('completeCatalog'), lastGood);
+  assert.deepEqual(await h.read().then(record => record.books), original);
+  assert.deepEqual(new Set([...h.records.keys()].filter(key => key.startsWith('catalogChunk:'))), priorChunks,
+    'an unsuccessful attempt must not retain any newly staged chunks');
+  h.setFailure(null);
+  assert.equal(await h.c.persistCompleteCatalogCache(next), true);
+  assert.deepEqual((await h.read()).books, next);
+});
+
+test('staging failure after one successful chunk removes incomplete chunks', async t => {
+  const h = storageHarness(t), original = [host(1, 'קיים')];
+  h.c.state.hostBooks = original;
+  assert.equal(await h.c.persistCompleteCatalogCache(original), true);
+  const chunks = new Set([...h.records.keys()].filter(key => key.startsWith('catalogChunk:')));
+  let attempted = 0;
+  h.setFailure(({ puts }) => {
+    if (puts.some(record => record.key.startsWith('catalogChunk:')) && ++attempted === 2) {
+      return new Error('simulated quota during staging');
+    }
+    return null;
+  });
+  const incoming = Array.from({ length: 1300 }, (_, i) => host(2000 + i));
+  h.c.state.hostBooks = incoming;
+  assert.equal(await h.c.persistCompleteCatalogCache(incoming), false);
+  assert.deepEqual(new Set([...h.records.keys()].filter(key => key.startsWith('catalogChunk:'))), chunks);
+  assert.deepEqual((await h.read()).books, original);
+});
