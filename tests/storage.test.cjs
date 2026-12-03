@@ -130,3 +130,97 @@ test('stale same-source writer cannot overwrite a newer source or resurrect a cl
   assert.equal(await a.c.persistCompleteCatalogCache(a.c.state.hostBooks), false);
   assert.equal(memory.records.has('catalogSourceLatest:otzaria'), false);
 });
+
+test('failed publication rolls back only its staged chunks and keeps prior catalogue', async t => {
+  const h = storageHarness(t), original = [host(1, 'ישן')];
+  h.c.state.hostBooks = original;
+  assert.equal(await h.c.persistCompleteCatalogCache(original), true);
+  const lastGood = structuredClone(h.records.get('completeCatalog'));
+  const priorChunks = new Set([...h.records.keys()].filter(key => key.startsWith('catalogChunk:')));
+  const next = Array.from({ length: 1200 }, (_, i) => host(i + 100, 'חדש'));
+  h.c.state.hostBooks = next;
+  h.setFailure(({ puts }) => puts.some(record => record.key === 'completeCatalog') ? new Error('quota') : null);
+  assert.equal(await h.c.persistCompleteCatalogCache(next), false);
+  assert.deepEqual(h.records.get('completeCatalog'), lastGood);
+  assert.deepEqual(await h.read().then(record => record.books), original);
+  assert.deepEqual(new Set([...h.records.keys()].filter(key => key.startsWith('catalogChunk:'))), priorChunks,
+    'an unsuccessful attempt must not retain any newly staged chunks');
+  h.setFailure(null);
+  assert.equal(await h.c.persistCompleteCatalogCache(next), true);
+  assert.deepEqual((await h.read()).books, next);
+});
+
+test('staging failure after one successful chunk removes incomplete chunks', async t => {
+  const h = storageHarness(t), original = [host(1, 'קיים')];
+  h.c.state.hostBooks = original;
+  assert.equal(await h.c.persistCompleteCatalogCache(original), true);
+  const chunks = new Set([...h.records.keys()].filter(key => key.startsWith('catalogChunk:')));
+  let attempted = 0;
+  h.setFailure(({ puts }) => {
+    if (puts.some(record => record.key.startsWith('catalogChunk:')) && ++attempted === 2) {
+      return new Error('simulated non-retryable storage failure');
+    }
+    return null;
+  });
+  const incoming = Array.from({ length: 1300 }, (_, i) => host(2000 + i));
+  h.c.state.hostBooks = incoming;
+  assert.equal(await h.c.persistCompleteCatalogCache(incoming), false);
+  assert.deepEqual(new Set([...h.records.keys()].filter(key => key.startsWith('catalogChunk:'))), chunks);
+  assert.deepEqual((await h.read()).books, original);
+});
+
+test('large catalogue preflight reclaims only orphaned chunks, never the published ones', async t => {
+  const h = storageHarness(t);
+  const saved = [host(1, 'קודם')];
+  h.c.state.hostBooks = saved;
+  assert.equal(await h.c.persistCompleteCatalogCache(saved), true);
+  const published = [...h.records.keys()].filter(key => key.startsWith('catalogChunk:'));
+  const orphan = 'catalogChunk:' + (Date.now() - 86400000) + ':abandoned-refresh:0';
+  h.records.set(orphan, { key: orphan, version: 1, createdAt: Date.now() - 86400000, books: [host(99)] });
+  h.c.state.hostBooks = Array.from({ length: 10010 }, (_, index) => host(index + 100));
+  assert.equal(await h.c.persistCompleteCatalogCache(h.c.state.hostBooks), true);
+  assert.equal(h.records.has(orphan), false, 'stale unreferenced chunk is removed before staging the large save');
+  for (const key of published) assert.equal(h.records.has(key), true, 'last good chunks remain available for fallback');
+  assert.equal((await h.read()).books.length, 10010);
+});
+
+test('quota publication retries once after cleanup and keeps last good data safe', async t => {
+  const h = storageHarness(t);
+  const original = [host(1)];
+  h.c.state.hostBooks = original;
+  assert.equal(await h.c.persistCompleteCatalogCache(original), true);
+  const next = [host(2, 'אחרי התאוששות')];
+  h.c.state.hostBooks = next;
+  let publicationAttempts = 0;
+  h.setFailure(({ puts }) => {
+    if (puts.some(record => record.key === 'completeCatalog') && publicationAttempts++ === 0) {
+      return Object.assign(new Error('storage quota exceeded'), { name: 'QuotaExceededError' });
+    }
+    return null;
+  });
+  assert.equal(await h.c.persistCompleteCatalogCache(next), true);
+  assert.equal(publicationAttempts, 2, 'bounded retry after the first quota error');
+  assert.deepEqual((await h.read()).books, next);
+});
+
+test('permanent quota failure never reports success or replaces the last good catalogue', async t => {
+  const h = storageHarness(t);
+  const original = [host(1, 'שמור')];
+  h.c.state.hostBooks = original;
+  assert.equal(await h.c.persistCompleteCatalogCache(original), true);
+  const saved = structuredClone(h.records.get('completeCatalog'));
+  const latest = [host(2, 'חדש')];
+  h.c.state.hostBooks = latest;
+  let attempts = 0;
+  h.setFailure(({ puts }) => {
+    if (puts.some(record => record.key === 'completeCatalog')) {
+      attempts += 1;
+      return Object.assign(new Error('permanent quota exceeded'), { name: 'QuotaExceededError' });
+    }
+    return null;
+  });
+  assert.equal(await h.c.persistCompleteCatalogCache(latest), false);
+  assert.equal(attempts, 2, 'retry must not loop indefinitely');
+  assert.deepEqual(h.records.get('completeCatalog'), saved);
+  assert.deepEqual((await h.read()).books, original);
+});

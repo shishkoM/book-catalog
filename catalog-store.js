@@ -281,79 +281,105 @@
       fence = null, isCurrent = () => true, task = null } = {}) {
       const pause = task ? () => task.checkpoint() : checkpoint;
       const generation = mutation, candidates = [], captured = [];
-      for (const key of sourceOrder()) {
-        const source = sources.get(key); captured.push([key, source, source.generation]);
-        if (!source.dirty && source.descriptor) { candidates.push(source.descriptor); continue; }
-        const revision = newRevision(), chunks = [];
-        const oldChunks = new Map(); let oldOffset = 0;
-        for (const chunk of source.baseDescriptor?.chunks || []) { oldChunks.set(oldOffset, chunk); oldOffset += chunk.count; }
-        for (let offset = 0; offset < source.books.length; offset += chunkSize) {
-          if (mutation !== generation || !isCurrent()) throw staleError();
-          const count = Math.min(chunkSize, source.books.length - offset), old = oldChunks.get(offset);
-          let reuse = !source.allRowsDirty && old?.count === count && source.baseBooks;
-          if (reuse) for (let index = offset; index < offset + count; index++) {
-            const book = source.books[index];
-            if (book !== source.baseBooks[index] || source.dirtyRows.has(book)) { reuse = false; break; }
+      // Only keys staged by this attempt may be rolled back. Published or
+      // previously committed catalogue chunks must never be touched.
+      const stagedChunks = [];
+      let published = false;
+      try {
+        for (const key of sourceOrder()) {
+          const source = sources.get(key); captured.push([key, source, source.generation]);
+          if (!source.dirty && source.descriptor) { candidates.push(source.descriptor); continue; }
+          const revision = newRevision(), chunks = [];
+          const oldChunks = new Map(); let oldOffset = 0;
+          for (const chunk of source.baseDescriptor?.chunks || []) { oldChunks.set(oldOffset, chunk); oldOffset += chunk.count; }
+          for (let offset = 0; offset < source.books.length; offset += chunkSize) {
+            if (mutation !== generation || !isCurrent()) throw staleError();
+            const count = Math.min(chunkSize, source.books.length - offset), old = oldChunks.get(offset);
+            let reuse = !source.allRowsDirty && old?.count === count && source.baseBooks;
+            if (reuse) for (let index = offset; index < offset + count; index++) {
+              const book = source.books[index];
+              if (book !== source.baseBooks[index] || source.dirtyRows.has(book)) { reuse = false; break; }
+            }
+            if (reuse) chunks.push(old);
+            else {
+              const chunk = source.books.slice(offset, offset + count);
+              const key = 'catalogChunk:' + Date.now() + ':' + revision + ':' + offset;
+              const chunkBytes = chunk.reduce((sum, book) => sum + Object.values(book).reduce((size, value) => size + (typeof value === 'string' ? value.length * 2 : 16), 64), 0);
+              task?.accountMemory?.(chunkBytes + count * 8);
+              stagedChunks.push(key);
+              const writing = backend.transact([], () => ({ puts: [{ key, version: 1, createdAt: Date.now(), books: chunk }] }), { write: true });
+              if (task?.wait) await task.wait(writing); else await writing;
+              writes++; stagedBytes += chunkBytes;
+              chunks.push({ key, count });
+            }
+            await pause();
           }
-          if (reuse) chunks.push(old);
-          else {
-            const chunk = source.books.slice(offset, offset + count);
-            const key = 'catalogChunk:' + Date.now() + ':' + revision + ':' + offset;
-            const chunkBytes = chunk.reduce((sum, book) => sum + Object.values(book).reduce((size, value) => size + (typeof value === 'string' ? value.length * 2 : 16), 64), 0);
-            task?.accountMemory?.(chunkBytes + count * 8);
-            const writing = backend.transact([], () => ({ puts: [{ key, version: 1, createdAt: Date.now(), books: chunk }] }), { write: true });
-            if (task?.wait) await task.wait(writing); else await writing;
-            writes++; stagedBytes += chunkBytes;
-            chunks.push({ key, count });
-          }
-          await pause();
+          candidates.push({ key: sourceRecordKey(source.key, revision), source: source.key, version: 1, revision,
+            complete: source.complete, bookCount: source.books.length, chunks, savedAt });
         }
-        candidates.push({ key: sourceRecordKey(source.key, revision), source: source.key, version: 1, revision,
-          complete: source.complete, bookCount: source.books.length, chunks, savedAt });
-      }
-      const latestKeys = candidates.map(source => sourcePointerKey(source.source));
-      const result = await backend.transact([...manifestKeys, ...latestKeys, ...(fence ? [fence.leaseKey] : [])], values => {
-        if (mutation !== generation || !isCurrent() || (fence && !fence.validate(values))) throw staleError();
-        const puts = [], refs = [], sourceCompleteness = {};
-        const registry = new Set(values.get('catalogSourceRegistry')?.sources || []);
-        // A local view may predate a provider committed by another view. Never
-        // assemble a complete manifest that silently drops that provider; its
-        // snapshot token/count also needs reloading before this save can retry.
-        const publishedComplete = values.get('completeCatalog');
-        const publishedHost = values.get('hostBooks');
-        const publishedKeys = new Set([...registry, ...(publishedComplete?.sources || []).map(ref => ref.key), ...(publishedHost?.sources || []).map(ref => ref.key)]);
-        if (complete && [...publishedKeys].some(key => !sources.has(key))) throw staleError('Reload providers committed by another view before assembling the catalogue');
-        for (const descriptor of candidates) {
-          const local = sources.get(descriptor.source), latest = values.get(sourcePointerKey(descriptor.source));
-          const latestRevision = latest?.revision || null;
-          if (local.dirty && latestRevision !== (local.baseRevision || null)) throw staleError('Another view committed or cleared this source');
-          if (!local.dirty && latestRevision !== descriptor.revision) throw staleError('Reload the newly committed or cleared source before assembling the catalogue');
-          if (local.dirty) {
-            puts.push(descriptor, { key: sourcePointerKey(descriptor.source), recordKey: descriptor.key,
-              revision: descriptor.revision, complete: descriptor.complete, bookCount: descriptor.bookCount, savedAt });
+        const latestKeys = candidates.map(source => sourcePointerKey(source.source));
+        const result = await backend.transact([...manifestKeys, ...latestKeys, ...(fence ? [fence.leaseKey] : [])], values => {
+          if (mutation !== generation || !isCurrent() || (fence && !fence.validate(values))) throw staleError();
+          const puts = [], refs = [], sourceCompleteness = {};
+          const registry = new Set(values.get('catalogSourceRegistry')?.sources || []);
+          // A local view may predate a provider committed by another view. Never
+          // assemble a complete manifest that silently drops that provider; its
+          // snapshot token/count also needs reloading before this save can retry.
+          const publishedComplete = values.get('completeCatalog');
+          const publishedHost = values.get('hostBooks');
+          const publishedKeys = new Set([...registry, ...(publishedComplete?.sources || []).map(ref => ref.key), ...(publishedHost?.sources || []).map(ref => ref.key)]);
+          if (complete && [...publishedKeys].some(key => !sources.has(key))) throw staleError('Reload providers committed by another view before assembling the catalogue');
+          for (const descriptor of candidates) {
+            const local = sources.get(descriptor.source), latest = values.get(sourcePointerKey(descriptor.source));
+            const latestRevision = latest?.revision || null;
+            if (local.dirty && latestRevision !== (local.baseRevision || null)) throw staleError('Another view committed or cleared this source');
+            if (!local.dirty && latestRevision !== descriptor.revision) throw staleError('Reload the newly committed or cleared source before assembling the catalogue');
+            if (local.dirty) {
+              puts.push(descriptor, { key: sourcePointerKey(descriptor.source), recordKey: descriptor.key,
+                revision: descriptor.revision, complete: descriptor.complete, bookCount: descriptor.bookCount, savedAt });
+            }
+            refs.push({ key: descriptor.source, recordKey: descriptor.key, revision: descriptor.revision, bookCount: descriptor.bookCount });
+            sourceCompleteness[descriptor.source] = descriptor.complete;
           }
-          refs.push({ key: descriptor.source, recordKey: descriptor.key, revision: descriptor.revision, bookCount: descriptor.bookCount });
-          sourceCompleteness[descriptor.source] = descriptor.complete;
+          const old = values.get(complete ? 'completeCatalog' : 'hostBooks');
+          const same = old?.version === 3 && JSON.stringify(old.sources) === JSON.stringify(refs)
+            && JSON.stringify(old.snapshot) === JSON.stringify(snapshot);
+          if (same) return { value: { manifest: old, written: false } };
+          const manifest = { key: complete ? 'completeCatalog' : 'hostBooks', version: 3, savedAt, signature,
+            snapshot, sources: refs, bookCount: candidates.reduce((n, source) => n + source.bookCount, 0) };
+          for (const key of sourceOrder()) registry.add(key);
+          puts.push(manifest, { key: 'catalogSourceRegistry', version: 1, sources: [...registry].sort() });
+          if (complete) puts.push({ key: 'hostBooks', version: 2, ref: 'completeCatalog', savedAt },
+            { key: 'catalogSummary', version: 1, complete: true, savedAt, snapshot,
+              bookCount: manifest.bookCount, providers: refs.filter(ref => ref.key !== 'otzaria').map(ref => ref.key), sourceCompleteness });
+          return { puts, value: { manifest, written: true } };
+        }, { write: true });
+        published = true;
+        for (const [key, source, sourceGeneration] of captured) if (sources.get(key) === source && source.generation === sourceGeneration) {
+          const descriptor = candidates.find(item => item.source === key);
+          source.descriptor = descriptor; source.baseDescriptor = descriptor; source.baseBooks = source.books; source.baseRevision = descriptor.revision; source.dirty = false; source.dirtyRows.clear(); source.allRowsDirty = false;
         }
-        const old = values.get(complete ? 'completeCatalog' : 'hostBooks');
-        const same = old?.version === 3 && JSON.stringify(old.sources) === JSON.stringify(refs)
-          && JSON.stringify(old.snapshot) === JSON.stringify(snapshot);
-        if (same) return { value: { manifest: old, written: false } };
-        const manifest = { key: complete ? 'completeCatalog' : 'hostBooks', version: 3, savedAt, signature,
-          snapshot, sources: refs, bookCount: candidates.reduce((n, source) => n + source.bookCount, 0) };
-        for (const key of sourceOrder()) registry.add(key);
-        puts.push(manifest, { key: 'catalogSourceRegistry', version: 1, sources: [...registry].sort() });
-        if (complete) puts.push({ key: 'hostBooks', version: 2, ref: 'completeCatalog', savedAt },
-          { key: 'catalogSummary', version: 1, complete: true, savedAt, snapshot,
-            bookCount: manifest.bookCount, providers: refs.filter(ref => ref.key !== 'otzaria').map(ref => ref.key), sourceCompleteness });
-        return { puts, value: { manifest, written: true } };
-      }, { write: true });
-      for (const [key, source, sourceGeneration] of captured) if (sources.get(key) === source && source.generation === sourceGeneration) {
-        const descriptor = candidates.find(item => item.source === key);
-        source.descriptor = descriptor; source.baseDescriptor = descriptor; source.baseBooks = source.books; source.baseRevision = descriptor.revision; source.dirty = false; source.dirtyRows.clear(); source.allRowsDirty = false;
+        if (result.written) onCommitted?.(result.manifest);
+        return result;
+      } catch (error) {
+        if (!published && stagedChunks.length) {
+          // Commit is atomic: if it failed, none of these new keys is reachable.
+          // Roll back in small write transactions to avoid leaving many orphan
+          // copies after a quota error or interrupted large catalogue refresh.
+          for (let offset = 0; offset < stagedChunks.length; offset += 64) {
+            try {
+              const keys = stagedChunks.slice(offset, offset + 64);
+              await backend.transact([], () => ({ deletes: keys }), { write: true });
+            } catch (cleanupError) {
+              // Preserve the original failure; the background orphan collector
+              // can reclaim any remaining unreferenced chunks.
+              if (typeof console !== 'undefined') console.warn('[book-catalog] staged chunk rollback failed', cleanupError);
+              break;
+            }
+          }
+        }
+        throw error;
       }
-      if (result.written) onCommitted?.(result.manifest);
-      return result;
     }
     async function collectGarbage({ graceMs = 3600000, task = null } = {}) {
       if (!backend.keys) return 0;
