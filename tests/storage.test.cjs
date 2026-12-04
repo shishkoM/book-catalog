@@ -336,3 +336,47 @@ test('interrupted external refresh without a shared baseline realigns and can th
   assert.deepEqual((await second.read()).books.map(book => String(book.id)), ['1', '2', '3', '4']);
   assert.equal(memory.records.has('catalogSourceLatest:otzar'), true);
 });
+
+test('a persisted external provider missing from in-memory catalogue is restored before a full refresh', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  first.c.state.hostBooks = [host(1), external(21, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  const second = storageHarness(t, memory);
+  // Reproduce a cold/partial view which retained only the host provider
+  // while the external catalogue pointer remains committed in IndexedDB.
+  second.c.state.hostBooks = [host(1)];
+  const fixed = await second.c.alignExternalProviderBaselines();
+  assert.equal(fixed, true);
+  const restored = second.c.providerStore().source('otzar');
+  assert.ok(restored, 'external provider restored from its persisted source pointer');
+  assert.equal(restored.dirty, false);
+  assert.equal(restored.baseRevision, memory.records.get('catalogSourceLatest:otzar').revision);
+  let actualLoads = 0;
+  const outcome = await second.c.withCatalogSourceRefresh('otzar', async () => {
+    actualLoads += 1;
+    const store = await second.c.prepareCatalogProviderSources();
+    await store.compareAndReplace('otzar', [external(21, 'otzar'), external(22, 'otzar')], { complete: true });
+    second.c.adoptProviderBooks(store);
+    return true;
+  }, { forceRefresh: true });
+  assert.equal(outcome, true);
+  assert.equal(actualLoads, 1);
+  assert.deepEqual((await second.read({ source: 'otzar' })).books.map(book => String(book.id)), ['21', '22']);
+});
+
+test('baseline error identifies the provider instead of losing the source name', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  first.c.state.hostBooks = [external(1, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  const second = storageHarness(t, memory);
+  await second.c.loadCachedHostBooks();
+  first.c.state.hostBooks = [external(1, 'otzar'), external(2, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  const store = second.c.providerStore();
+  store.replace('otzar', [external(777, 'otzar')]);
+  // Discard the common baseline for this intentionally corrupted local state.
+  const source = store.source('otzar'); source.baseBooks = null;
+  second.c.adoptProviderBooks(store);
+  assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), false);
+  assert.deepEqual((await second.read()).books.map(book => String(book.id)), ['1', '2']);
+});

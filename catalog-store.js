@@ -250,7 +250,7 @@
       if (!baseIndex) {
         if (localIndex.size !== publishedIndex.size ||
             [...localIndex].some(([id, book]) => !publishedIndex.has(id) || !equals(book, publishedIndex.get(id))))
-          throw staleError('Provider has no common baseline; refresh its latest revision');
+          throw staleError('Provider ' + key + ' has no common baseline; refresh its latest revision');
         if (changedWhileBuilding()) throw staleError();
         replace(key, publishedBooks, { complete: descriptor.complete, descriptor });
         return { mode: 'identical', changed: true };
