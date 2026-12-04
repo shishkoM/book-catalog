@@ -3544,7 +3544,10 @@
         if (!local) continue;
         const pointerKey = BookCatalogRuntime.store.sourcePointerKey(key);
         const latest = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey) }));
-        if (!latest || latest.revision === local.baseRevision) continue;
+        if (!latest) continue;
+        // A failed prior refresh can retain the latest revision token but
+        // lose its in-memory baseline. Recover it before the fresh scan too.
+        if (latest.revision === local.baseRevision && (!local.dirty || local.baseBooks)) continue;
         const published = await store.read({ source: key });
         if (!published?.descriptor) continue;
         // There is no safe three-way merge without the original baseline.
