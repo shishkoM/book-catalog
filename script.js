@@ -3534,8 +3534,49 @@
       .catch(() => {}).finally(() => { catalogGarbageCollectionPromise = null; });
   }
 
+  // Before an explicit catalogue refresh, bring disposable external providers
+  // to a *published* baseline. A prior interrupted import may have left only
+  // uncommitted rows in memory, without a descriptor to rebase against.
+  // This changes no persisted data and never touches the user's Otzaria books.
+  async function alignExternalProviderBaselines() {
+    const store = await prepareCatalogProviderSources();
+    const { backend, coordinator } = catalogStorageServices();
+    return coordinator.run('commit', async fence => {
+      let changed = false;
+      for (const key of ['hebrewbooks', 'otzar', 'responsa']) {
+        const local = store.sources.get(key);
+        if (!local) continue;
+        const pointerKey = BookCatalogRuntime.store.sourcePointerKey(key);
+        const latest = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey) }));
+        if (!latest || latest.revision === local.baseRevision) continue;
+        const published = await store.read({ source: key });
+        if (!published?.descriptor) continue;
+        // There is no safe three-way merge without the original baseline.
+        // For regenerated external catalogues, reload the last confirmed
+        // snapshot before scanning again; do not pretend a partial import
+        // was committed. Normal source refresh will fetch any newer rows.
+        if (local.dirty && local.baseBooks) {
+          await store.rebasePublished(key, published.books, published.descriptor);
+        } else {
+          store.replace(key, published.books, {
+            complete: published.descriptor.complete, descriptor: published.descriptor
+          });
+        }
+        changed = true;
+        diagLog('catalogue_provider_baseline_aligned', {
+          provider: key, hadUnpublishedRows: Boolean(local.dirty),
+          publishedBooks: published.books.length
+        });
+      }
+      if (changed) adoptProviderBooks(store);
+      await fence.assert();
+      return changed;
+    }, { deduplicate: false });
+  }
+
   async function withCatalogSourceRefresh(key, loader, options = {}) {
     const source = key === 'printing' ? 'otzaria' : key;
+    const forceRefresh = options.forceRefresh === true;
     const store = await prepareCatalogProviderSources(), { backend, coordinator } = catalogStorageServices();
     const pointerKey = BookCatalogRuntime.store.sourcePointerKey(source);
     const before = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey)?.revision || null }));
@@ -3543,10 +3584,24 @@
       const latest = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey)?.revision || null }));
       if (latest && (latest !== before || latest !== store.sources.get(source)?.baseRevision)) {
         const saved = await store.read({ source });
-        if (saved?.descriptor.complete) {
-          store.replace(source, saved.books, { complete: true, descriptor: saved.descriptor });
-          adoptProviderBooks(store); await persistHostBooksCache(state.hostBooks);
-          return { shared: true };
+        if (saved?.descriptor) {
+          // The previous implementation returned "shared" even on a user
+          // requested full refresh, without calling the catalogue loader.
+          // Hydrate the baseline first so the full scan has a common revision.
+          if (forceRefresh || !store.sources.get(source)?.dirty) {
+            store.replace(source, saved.books, {
+              complete: saved.descriptor.complete, descriptor: saved.descriptor
+            });
+            adoptProviderBooks(store);
+          } else if (store.sources.get(source)?.baseBooks) {
+            await store.rebasePublished(source, saved.books, saved.descriptor);
+            adoptProviderBooks(store);
+          }
+          if (!forceRefresh && saved.descriptor.complete && !store.sources.get(source)?.dirty) {
+            if (!await persistHostBooksCache(state.hostBooks))
+              throw new Error('Could not preserve the shared source snapshot');
+            return { shared: true };
+          }
         }
       }
       await fence.assert();
@@ -3630,7 +3685,7 @@
         const showHostNow = !deferCommit || !['otzar', 'responsa', 'hebrewbooks'].some(key => state.refreshSettings.sources[key]);
         if (showHostNow && appRunMode !== 'background' && changed) { setCatalogLoadingStatus(false); rebuildTypeFilter(); render(); }
         return true;
-      });
+      }, { forceRefresh: options.refresh === true });
       if (!deferCommit && appRunMode !== 'background') void scheduleCategoryPathEnrichment();
       return true;
     } catch (error) {
@@ -4017,7 +4072,7 @@
       updateBackgroundStatusNotice();
       diagLog('catalogue_queue_source_start', { generation, source: key, hostBooks: sourceBefore.length });
       try {
-        const outcome = await withCatalogSourceRefresh(key, loader);
+        const outcome = await withCatalogSourceRefresh(key, loader, { forceRefresh: !onlyMissing });
         if (!isCurrent() || outcome?.cancelled) { sourceStatus = 'cancelled'; return { ok: false, cancelled: true }; }
         if (outcome === false) {
           const error = new Error(`${label}: השלב לא הושלם`);
@@ -4045,6 +4100,7 @@
     };
 
     try {
+      if (!onlyMissing) await alignExternalProviderBaselines();
       if (otzarCatalogueComplete === null) {
         const savedCompletion = await safeStorageGet('otzar_catalogue_complete_v1');
         if (!isCurrent()) return cancel('completion-marker-read');
