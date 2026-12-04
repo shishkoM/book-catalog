@@ -12,7 +12,8 @@ const storeModule = require('../catalog-store.js');
 function storageHarness(t, memory = createMemoryStore()) {
   const c = loadSearchRuntime({ file: path.join(sourceRoot, 'script.js'), extraExports: `
     persistHostBooksCache, persistCompleteCatalogCache, markHostBooksDirty, isCompleteCatalogCacheCurrent,
-    loadCachedHostBooks, withCatalogSourceRefresh, adoptProviderBooks,
+    loadCachedHostBooks, withCatalogSourceRefresh, alignExternalProviderBaselines, adoptProviderBooks,
+    prepareCatalogProviderSources,
     setupStore(backend, module) { BookCatalogRuntime.store = module; setCatalogStorageBackendForTests(backend); },
     providerStore() { return catalogStorageServices().store; },
     closeStore() { catalogSourceCoordinator?.dispose(); },
@@ -277,4 +278,61 @@ test('overlapping changes to the same title remain protected from accidental ove
   assert.equal(await b.c.persistCompleteCatalogCache(b.c.state.hostBooks), false);
   assert.deepEqual(memory.records.get('completeCatalog'), published);
   assert.equal((await b.read()).books[0].title, 'הכותרת החדשה');
+});
+
+test('manual refresh never skips a loader merely because another view published a newer source', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  first.c.state.hostBooks = [external(1, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  const second = storageHarness(t, memory);
+  await second.c.loadCachedHostBooks();
+  first.c.state.hostBooks = [external(1, 'otzar'), external(2, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  let called = 0;
+  await second.c.alignExternalProviderBaselines();
+  await second.c.withCatalogSourceRefresh('otzar', async () => {
+    called += 1;
+    const store = await second.c.prepareCatalogProviderSources();
+    store.replace('otzar', [...store.sources.get('otzar').books, external(3, 'otzar')], { complete: true });
+    second.c.adoptProviderBooks(store);
+    return true;
+  }, { forceRefresh: true });
+  assert.equal(called, 1, 'manual refresh must call the provider loader');
+  assert.deepEqual((await second.read({ source: 'otzar' })).books.map(book => String(book.id)), ['1', '2', '3']);
+  // A source refresh stores its provider first. The queue later publishes the
+  // complete snapshot; only then should the default startup read change.
+  assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), true);
+  assert.deepEqual((await second.read()).books.map(book => String(book.id)), ['1', '2', '3']);
+});
+
+test('interrupted external refresh without a shared baseline realigns and can then refresh twice', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  first.c.state.hostBooks = [external(1, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  const second = storageHarness(t, memory);
+  await second.c.loadCachedHostBooks();
+  const store = second.c.providerStore();
+  store.replace('otzar', [external(1, 'otzar'), external(88, 'otzar')]);
+  second.c.adoptProviderBooks(store);
+  first.c.state.hostBooks = [external(1, 'otzar'), external(2, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  let loaderCount = 0;
+  const refresh = async (bookId) => {
+    await second.c.alignExternalProviderBaselines();
+    const result = await second.c.withCatalogSourceRefresh('otzar', async () => {
+      loaderCount++;
+      const current = await second.c.prepareCatalogProviderSources();
+      current.replace('otzar', [...current.sources.get('otzar').books, external(bookId, 'otzar')], { complete: true });
+      second.c.adoptProviderBooks(current);
+      return true;
+    }, { forceRefresh: true });
+    assert.equal(result, true);
+  };
+  await refresh(3);
+  await refresh(4);
+  assert.equal(loaderCount, 2);
+  assert.deepEqual((await second.read({ source: 'otzar' })).books.map(book => String(book.id)), ['1', '2', '3', '4']);
+  assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), true);
+  assert.deepEqual((await second.read()).books.map(book => String(book.id)), ['1', '2', '3', '4']);
+  assert.equal(memory.records.has('catalogSourceLatest:otzar'), true);
 });
