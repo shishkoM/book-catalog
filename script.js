@@ -3564,7 +3564,7 @@
         });
         changed = true;
         diagLog('catalogue_provider_baseline_aligned', {
-          provider: key, hadUnpublishedRows: Boolean(local.dirty),
+          provider: key, hadUnpublishedRows: Boolean(local?.dirty),
           publishedBooks: published.books.length
         });
       }
