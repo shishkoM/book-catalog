@@ -1855,32 +1855,28 @@
       const warmStartedAt = searchDiagNow();
       diagLog('catalogue_warmup_start', { catalogueBooks: books.length, showEditions: state.refreshSettings.showEditions !== false, indexesEnabled: Boolean(state.refreshSettings.indexesEnabled) });
       try {
-        // Start loading the compact short-query index first. It is the only
-        // prerequisite for a fast first search; restoring the grouped view and
-        // preparing columns can continue afterwards without making the first
-        // submitted query wait several seconds for IndexedDB.
-        // Restore the compact short-query postings and the grouped base view in
-        // parallel. They are independent persisted records; serial awaits made
-        // the first search pay both cold-start costs even when either task could
-        // have progressed while the other was waiting on IndexedDB/decompression.
-        const warmTasks = [];
-        if (state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false && books === combinedBooks()) {
-          warmTasks.push((async () => {
-            const indexStartedAt = searchDiagNow();
-            const index = await ensureSearchIndex(books, { shortOnly: true });
-            if (index && searchIndexCache.books === combinedBooks()) {
-              diagLog('short_index_background_warm_complete', { catalogueBooks: books.length, elapsedMs: +(searchDiagNow() - indexStartedAt).toFixed(3), postingKeys: index.shortAnyBooks?.size ?? 0 });
-            }
-          })());
+        // Prioritize the compact index required for fast queries before
+        // preparing the much larger grouped view. Running both huge passes
+        // together competed for the same JS thread and pinned hundreds of MB
+        // (visible in diagnostics for a 260k-book catalogue).
+        if (state.refreshSettings.indexesEnabled &&
+            state.refreshSettings.indexes?.search !== false && books === combinedBooks()) {
+          const indexStartedAt = searchDiagNow();
+          const index = await ensureSearchIndex(books, { shortOnly: true });
+          if (index && searchIndexCache.books === combinedBooks()) {
+            diagLog('short_index_background_warm_complete', { catalogueBooks: books.length,
+              elapsedMs: +(searchDiagNow() - indexStartedAt).toFixed(3),
+              postingKeys: index.shortAnyBooks?.size ?? 0 });
+          }
         }
-        if (state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false && books === combinedBooks()) {
-          warmTasks.push((async () => {
-            const baseStartedAt = searchDiagNow();
-            const ready = await ensureShortQueryBaseView(books);
-            diagLog('catalogue_warmup_stage', { stage: 'base-view', ready, elapsedMs: +(searchDiagNow() - baseStartedAt).toFixed(3), catalogueBooks: books.length });
-          })());
+        if (state.refreshSettings.indexesEnabled &&
+            state.refreshSettings.indexes?.search !== false && books === combinedBooks()) {
+          const baseStartedAt = searchDiagNow();
+          const ready = await ensureShortQueryBaseView(books);
+          diagLog('catalogue_warmup_stage', { stage: 'base-view', ready,
+            elapsedMs: +(searchDiagNow() - baseStartedAt).toFixed(3),
+            catalogueBooks: books.length });
         }
-        if (warmTasks.length) await Promise.all(warmTasks);
         if (books === combinedBooks()) {
           const columnsStartedAt = searchDiagNow();
           const columns = activeColumnsForCatalogue(books);
