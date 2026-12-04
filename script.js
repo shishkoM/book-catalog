@@ -4182,7 +4182,17 @@
         diagLog('catalogue_queue_commit_complete', { generation, reason: commitReason, hostBooks: commitBooks.length, committed: result.committed, elapsedMs: +(searchDiagNow() - commitStartedAt).toFixed(3) });
         if (!isCurrent()) return cancel('during-cache-commit');
         if (state.hostBooks !== commitBooks) return cancel('snapshot-changed-during-cache-commit');
-        if (!result.committed) result.reason = 'cache-commit-failed';
+        if (!result.committed) {
+          // A successful provider query is not a completed refresh until the
+          // complete catalog is durable. Never report "complete" in this case.
+          result.status = 'failed';
+          result.reason = 'cache-commit-failed';
+          const detail = clean(lastCatalogCacheWriteError);
+          diagLog('catalogue_queue_failed', { generation, reason: result.reason,
+            message: detail || 'Complete catalog cache was not committed' });
+          if (appRunMode !== 'background')
+            showNotice(`רענון הספריות לא הושלם: השמירה נכשלה${detail ? `: ${detail.slice(0, 160)}` : ''}`, true);
+        }
         if (otzarLoadedThisRun && result.committed) {
           await safeStorageSet('otzar_catalogue_complete_v1', { complete: true, savedAt: new Date().toISOString() });
           if (!isCurrent()) return cancel('completion-marker-write');
