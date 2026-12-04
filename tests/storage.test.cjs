@@ -298,6 +298,10 @@ test('manual refresh never skips a loader merely because another view published 
     return true;
   }, { forceRefresh: true });
   assert.equal(called, 1, 'manual refresh must call the provider loader');
+  assert.deepEqual((await second.read({ source: 'otzar' })).books.map(book => String(book.id)), ['1', '2', '3']);
+  // A source refresh stores its provider first. The queue later publishes the
+  // complete snapshot; only then should the default startup read change.
+  assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), true);
   assert.deepEqual((await second.read()).books.map(book => String(book.id)), ['1', '2', '3']);
 });
 
@@ -327,6 +331,8 @@ test('interrupted external refresh without a shared baseline realigns and can th
   await refresh(3);
   await refresh(4);
   assert.equal(loaderCount, 2);
+  assert.deepEqual((await second.read({ source: 'otzar' })).books.map(book => String(book.id)), ['1', '2', '3', '4']);
+  assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), true);
   assert.deepEqual((await second.read()).books.map(book => String(book.id)), ['1', '2', '3', '4']);
   assert.equal(memory.records.has('catalogSourceLatest:otzar'), true);
 });
