@@ -3555,13 +3555,14 @@
         // For regenerated external catalogues, reload the last confirmed
         // snapshot before scanning again; do not pretend a partial import
         // was committed. Normal source refresh will fetch any newer rows.
-        if (local.dirty && local.baseBooks) {
-          await store.rebasePublished(key, published.books, published.descriptor);
-        } else {
-          store.replace(key, published.books, {
-            complete: published.descriptor.complete, descriptor: published.descriptor
-          });
-        }
+        // External catalogue rows are re-fetched on an explicit refresh.
+        // Their unpublished in-memory copy is disposable and may have no
+        // common three-way baseline after an interrupted import. Restoring
+        // the *published* source is safe; the loader immediately fetches the
+        // requested fresh version. Never do this for personal/Otzaria books.
+        store.replace(key, published.books, {
+          complete: published.descriptor.complete, descriptor: published.descriptor
+        });
         changed = true;
         diagLog('catalogue_provider_baseline_aligned', {
           provider: key, hadUnpublishedRows: Boolean(local.dirty),
@@ -4014,6 +4015,13 @@
   let completeCatalogSourceBooks = null;
 
   async function startCatalogBackgroundQueue(options = {}) {
+    // A manual refresh is an explicit request for a new complete scan.
+    // Do not return "already-running" as if it were a successful refresh.
+    // Wait for the previous queue to finish and then actually run the loader.
+    if (!options.onlyMissing && catalogQueueRunning) {
+      diagLog('catalogue_manual_refresh_queued', { reason: 'previous-refresh-running' });
+      while (catalogQueueRunning) await delay(100);
+    }
     if (standaloneMode || !window.Otzaria || catalogQueueRunning) {
       const reason = standaloneMode ? 'standalone' : !window.Otzaria ? 'sdk-unavailable' : 'already-running';
       diagLog('catalogue_queue_skipped', { reason });
