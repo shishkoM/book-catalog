@@ -13,7 +13,7 @@ function storageHarness(t, memory = createMemoryStore()) {
   const c = loadSearchRuntime({ file: path.join(sourceRoot, 'script.js'), extraExports: `
     persistHostBooksCache, persistCompleteCatalogCache, markHostBooksDirty, isCompleteCatalogCacheCurrent,
     loadCachedHostBooks, loadHostBooks, nativeProviderNeedsBaselineRecovery, withCatalogSourceRefresh, alignExternalProviderBaselines, adoptProviderBooks,
-    prepareCatalogProviderSources,
+    prepareCatalogProviderSources, persistRefreshedCatalogSource,
     mockNativeLibraryFetch(rows) { fetchLibraryBooks = async () => rows; },
     setupStore(backend, module) { BookCatalogRuntime.store = module; setCatalogStorageBackendForTests(backend); },
     providerStore() { return catalogStorageServices().store; },
@@ -420,4 +420,51 @@ test('native recovery rejects empty SDK result and leaves published books intact
   second.c.mockNativeLibraryFetch([]);
   assert.equal(await second.c.loadHostBooks({ silent: true, deferCommit: true, forceSourceReload: true }), false);
   assert.deepEqual((await second.read()).books, [host(1, 'שמור')]);
+});
+
+test('a native provider refresh commits independently of unbased dirty Otzar rows', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  first.c.state.hostBooks = [host(1, 'ספרים קודמים'), external(20, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  const originalManifest = structuredClone(memory.records.get('completeCatalog'));
+  const other = storageHarness(t, memory);
+  await other.c.loadCachedHostBooks();
+  const store = other.c.providerStore();
+  store.replace('otzar', [external(20, 'otzar'), external(21, 'otzar')]);
+  store.source('otzar').baseBooks = null;
+  other.c.adoptProviderBooks(store);
+  assert.equal(await other.c.nativeProviderNeedsBaselineRecovery(), false);
+  other.c.mockNativeLibraryFetch([host(1, 'ספרים קודמים'), host(2, 'ספר נוסף')]);
+  assert.equal(await other.c.loadHostBooks({ silent: true, deferCommit: true, forceSourceReload: true }), true,
+    'native source refresh must not attempt to persist dirty Otzar rows');
+  assert.deepEqual(memory.records.get('completeCatalog'), originalManifest,
+    'the last complete catalogue stays published until a successful queue-level commit');
+  assert.deepEqual((await other.read({ source: 'otzaria' })).books.map(book => String(book.id)), ['1', '2']);
+  assert.deepEqual((await other.read({ source: 'otzar' })).books.map(book => String(book.id)), ['20']);
+  // Complete snapshot publication requires resolving the external provider
+  // first, without discarding the newly refreshed native source.
+  const savedOtzar = await other.read({ source: 'otzar' });
+  store.replace('otzar', savedOtzar.books, { complete: true, descriptor: savedOtzar.descriptor });
+  other.c.adoptProviderBooks(store);
+  assert.equal(await other.c.persistCompleteCatalogCache(other.c.state.hostBooks), true);
+  assert.deepEqual((await other.read()).books.map(book => String(book.id)), ['1', '2', '20']);
+});
+
+test('source-only commits leave unrelated dirty sources and full manifest untouched', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  first.c.state.hostBooks = [host(1), external(20, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  const expected = structuredClone(memory.records.get('completeCatalog'));
+  const other = storageHarness(t, memory);
+  await other.c.loadCachedHostBooks();
+  const store = other.c.providerStore();
+  store.replace('otzar', [external(20, 'otzar'), external(21, 'otzar')]);
+  store.source('otzar').baseBooks = null;
+  store.replace('otzaria', [host(1), host(2)]);
+  other.c.adoptProviderBooks(store);
+  assert.equal(await other.c.persistRefreshedCatalogSource('otzaria'), true);
+  assert.deepEqual(memory.records.get('completeCatalog'), expected);
+  assert.equal(store.source('otzar').dirty, true);
+  assert.equal(store.source('otzaria').dirty, false);
+  assert.deepEqual((await other.read({ source: 'otzaria' })).books.map(book => String(book.id)), ['1', '2']);
 });
