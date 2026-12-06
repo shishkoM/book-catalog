@@ -385,7 +385,12 @@
       } });
     }
     async function save({ complete = true, snapshot, signature = null, savedAt = new Date().toISOString(),
-      fence = null, isCurrent = () => true, task = null } = {}) {
+      fence = null, isCurrent = () => true, task = null, sourceOnly = null } = {}) {
+      // A source refresh must commit only its own immutable chunks and latest
+      // pointer. Rewriting the combined manifest here forced every other dirty
+      // provider (which may have no common baseline) through reconciliation.
+      if (sourceOnly && (!sources.has(sourceOnly) || typeof sourceOnly !== 'string'))
+        throw new Error('A provider-specific save requires a known source');
       const pause = task ? () => task.checkpoint() : checkpoint;
       const generation = mutation, candidates = [], captured = [];
       // Only keys staged by this attempt may be rolled back. Published or
@@ -393,7 +398,7 @@
       const stagedChunks = [];
       let published = false;
       try {
-        for (const key of sourceOrder()) {
+        for (const key of (sourceOnly ? [sourceOnly] : sourceOrder())) {
           const source = sources.get(key); captured.push([key, source, source.generation]);
           if (!source.dirty && source.descriptor) { candidates.push(source.descriptor); continue; }
           const revision = newRevision(), chunks = [];
@@ -425,17 +430,21 @@
             complete: source.complete, bookCount: source.books.length, chunks, savedAt });
         }
         const latestKeys = candidates.map(source => sourcePointerKey(source.source));
-        const result = await backend.transact([...manifestKeys, ...latestKeys, ...(fence ? [fence.leaseKey] : [])], values => {
+        const requiredKeys = sourceOnly ? ['catalogSourceRegistry'] : manifestKeys;
+        const result = await backend.transact([...requiredKeys, ...latestKeys, ...(fence ? [fence.leaseKey] : [])], values => {
           if (mutation !== generation || !isCurrent() || (fence && !fence.validate(values))) throw staleError();
           const puts = [], refs = [], sourceCompleteness = {};
           const registry = new Set(values.get('catalogSourceRegistry')?.sources || []);
           // A local view may predate a provider committed by another view. Never
           // assemble a complete manifest that silently drops that provider; its
           // snapshot token/count also needs reloading before this save can retry.
-          const publishedComplete = values.get('completeCatalog');
-          const publishedHost = values.get('hostBooks');
-          const publishedKeys = new Set([...registry, ...(publishedComplete?.sources || []).map(ref => ref.key), ...(publishedHost?.sources || []).map(ref => ref.key)]);
-          if (complete && [...publishedKeys].some(key => !sources.has(key))) throw staleError('Reload providers committed by another view before assembling the catalogue');
+          if (!sourceOnly) {
+            const publishedComplete = values.get('completeCatalog');
+            const publishedHost = values.get('hostBooks');
+            const publishedKeys = new Set([...registry, ...(publishedComplete?.sources || []).map(ref => ref.key), ...(publishedHost?.sources || []).map(ref => ref.key)]);
+            if (complete && [...publishedKeys].some(key => !sources.has(key)))
+              throw staleError('Reload providers committed by another view before assembling the catalogue');
+          }
           for (const descriptor of candidates) {
             const local = sources.get(descriptor.source), latest = values.get(sourcePointerKey(descriptor.source));
             const latestRevision = latest?.revision || null;
@@ -447,6 +456,15 @@
             }
             refs.push({ key: descriptor.source, recordKey: descriptor.key, revision: descriptor.revision, bookCount: descriptor.bookCount });
             sourceCompleteness[descriptor.source] = descriptor.complete;
+          }
+          if (sourceOnly) {
+            // Leave completeCatalog, hostBooks and catalogSummary untouched.
+            // The full catalogue queue publishes those only after all sources
+            // have finished successfully. The last good view stays readable.
+            if (!puts.length) return { value: { manifest: null, written: false, sourceOnly } };
+            registry.add(sourceOnly);
+            puts.push({ key: 'catalogSourceRegistry', version: 1, sources: [...registry].sort() });
+            return { puts, value: { manifest: null, written: true, sourceOnly } };
           }
           const old = values.get(complete ? 'completeCatalog' : 'hostBooks');
           const same = old?.version === 3 && JSON.stringify(old.sources) === JSON.stringify(refs)
@@ -466,7 +484,7 @@
           const descriptor = candidates.find(item => item.source === key);
           source.descriptor = descriptor; source.baseDescriptor = descriptor; source.baseBooks = source.books; source.baseRevision = descriptor.revision; source.dirty = false; source.dirtyRows.clear(); source.allRowsDirty = false;
         }
-        if (result.written) onCommitted?.(result.manifest);
+        if (result.written && result.manifest) onCommitted?.(result.manifest);
         return result;
       } catch (error) {
         if (!published && stagedChunks.length) {
