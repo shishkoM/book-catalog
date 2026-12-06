@@ -12,8 +12,9 @@ const storeModule = require('../catalog-store.js');
 function storageHarness(t, memory = createMemoryStore()) {
   const c = loadSearchRuntime({ file: path.join(sourceRoot, 'script.js'), extraExports: `
     persistHostBooksCache, persistCompleteCatalogCache, markHostBooksDirty, isCompleteCatalogCacheCurrent,
-    loadCachedHostBooks, withCatalogSourceRefresh, alignExternalProviderBaselines, adoptProviderBooks,
+    loadCachedHostBooks, loadHostBooks, nativeProviderNeedsBaselineRecovery, withCatalogSourceRefresh, alignExternalProviderBaselines, adoptProviderBooks,
     prepareCatalogProviderSources,
+    mockNativeLibraryFetch(rows) { fetchLibraryBooks = async () => rows; },
     setupStore(backend, module) { BookCatalogRuntime.store = module; setCatalogStorageBackendForTests(backend); },
     providerStore() { return catalogStorageServices().store; },
     closeStore() { catalogSourceCoordinator?.dispose(); },
@@ -379,4 +380,43 @@ test('baseline error identifies the provider instead of losing the source name',
   second.c.adoptProviderBooks(store);
   assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), false);
   assert.deepEqual((await second.read()).books.map(book => String(book.id)), ['1', '2']);
+});
+
+test('diagnostic: native Otzaria source without baseline restores after fresh SDK read', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  first.c.state.hostBooks = [host(1, 'שמור'), external(4, 'otzar')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  const second = storageHarness(t, memory);
+  await second.c.loadCachedHostBooks();
+  const store = second.c.providerStore();
+  store.replace('otzaria', [host(1, 'שמור'), host(2, 'חדש')]);
+  store.source('otzaria').baseBooks = null;
+  second.c.adoptProviderBooks(store);
+  assert.equal(await second.c.nativeProviderNeedsBaselineRecovery(), true);
+  // A normal write would reject the provider as reported in the diagnostic.
+  assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), false);
+  const before = structuredClone(memory.records.get('completeCatalog'));
+  assert.equal(before.bookCount, 2);
+  second.c.mockNativeLibraryFetch([host(1, 'שמור'), host(2, 'חדש')]);
+  assert.equal(await second.c.loadHostBooks({ silent: true, deferCommit: true, forceSourceReload: true }), true);
+  assert.equal((await second.read({ source: 'otzaria' })).books.length, 2);
+  assert.equal((await second.read()).books.length, 2, 'old complete catalogue is preserved until final commit');
+  assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), true);
+  assert.deepEqual((await second.read()).books.map(book => String(book.id)), ['1', '2', '4']);
+  assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), true);
+});
+
+test('native recovery rejects empty SDK result and leaves published books intact', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  first.c.state.hostBooks = [host(1, 'שמור')];
+  assert.equal(await first.c.persistCompleteCatalogCache(first.c.state.hostBooks), true);
+  const second = storageHarness(t, memory);
+  await second.c.loadCachedHostBooks();
+  const store = second.c.providerStore();
+  store.replace('otzaria', [host(1, 'שמור'), host(2, 'לא שמור')]);
+  store.source('otzaria').baseBooks = null;
+  second.c.adoptProviderBooks(store);
+  second.c.mockNativeLibraryFetch([]);
+  assert.equal(await second.c.loadHostBooks({ silent: true, deferCommit: true, forceSourceReload: true }), false);
+  assert.deepEqual((await second.read()).books, [host(1, 'שמור')]);
 });
