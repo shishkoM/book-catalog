@@ -3618,7 +3618,10 @@
       await fence.assert();
       const savedSource = store.sources.get(source);
       if (savedSource && !savedSource.complete) store.replace(source, savedSource.books, { complete: true });
-      if (!await persistHostBooksCache(state.hostBooks)) {
+      // Save only the source loaded by this operation. A native refresh must
+      // never fail because an unrelated Otzar source has no baseline (or vice
+      // versa). Keep the last complete manifest until queue-level publication.
+      if (!await persistRefreshedCatalogSource(source)) {
         const detail = clean(lastCatalogCacheWriteError).slice(0, 190);
         throw new Error(`שמירת המאגר לא הושלמה; העותק הקודם נשמר${detail ? `: ${detail}` : ''}`);
       }
@@ -3660,6 +3663,40 @@
   function isCompleteCatalogCacheCurrent(books) {
     const saved = lastCatalogWrites.completeCatalog;
     return hostBooksCacheIsComplete && hostCatalogSnapshotCommitted(books) && completeCatalogSourceBooks === books && saved?.books === books && saved.revision === (hostBooksDirtyRevisions.get(books) || 0);
+  }
+
+  // Persist the source that was actually refreshed. Do not make a local
+  // source refresh also publish every unrelated dirty provider from this view.
+  // The queue publishes the combined manifest after all selected sources have
+  // been successfully saved; until then the previous complete snapshot stays
+  // readable and unaffected.
+  async function persistRefreshedCatalogSource(key) {
+    const { store, coordinator } = catalogStorageServices();
+    const source = store.sources.get(key);
+    if (!source) return false;
+    try {
+      return await coordinator.run('commit', async fence => {
+        const current = store.sources.get(key);
+        if (current !== source) return false;
+        const isCurrent = () => store.sources.get(key) === source;
+        const result = await runCatalogHeavyTask('storage:source-commit:' + key,
+          task => store.save({ sourceOnly: key, fence, isCurrent, task }),
+          { priority: 20, optional: false, isCurrent });
+        if (!isCurrent()) return false;
+        diagLog('catalogue_source_cache_write_complete', {
+          source: key, bookCount: source.books.length, written: result.written
+        });
+        return true;
+      }, { deduplicate: false });
+    } catch (error) {
+      lastCatalogCacheWriteError = String(error?.message || error);
+      diagLog('catalogue_source_cache_write_failed', {
+        source: key, message: lastCatalogCacheWriteError,
+        errorCode: String(error?.code || ''), errorName: String(error?.name || '')
+      });
+      console.warn('[book-catalog] failed to persist refreshed provider', key, error);
+      return false;
+    }
   }
 
   function persistHostBooksCache(books) {
