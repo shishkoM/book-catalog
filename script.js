@@ -3672,6 +3672,20 @@
     return catalogCacheWriter({ books, complete: true });
   }
 
+  // A cached/partial view can contain a dirty native provider without the
+  // immutable baseline needed to rebase it. Check before committing external
+  // sources: the native book tree must be re-read rather than falsely treating
+  // an unrelated cached provider as a common baseline.
+  async function nativeProviderNeedsBaselineRecovery() {
+    const store = await prepareCatalogProviderSources();
+    const local = store.sources.get('otzaria');
+    if (local && (!local.dirty || local.baseBooks)) return false;
+    const { backend } = catalogStorageServices();
+    const pointerKey = BookCatalogRuntime.store.sourcePointerKey('otzaria');
+    const published = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey) }));
+    return Boolean(published?.revision);
+  }
+
   async function loadHostBooks(options = {}) {
     const deferCommit = options.deferCommit === true;
     detailsEnrichmentGeneration += 1;
@@ -3682,14 +3696,38 @@
         const previousBooks = store.sources.get('otzaria')?.books || [];
         if (options.refresh === true) options.refreshResult = unwrap(await sdkCall('library.refreshUserBooks')) || {};
         const books = await fetchLibraryBooks();
-        const incoming = deduplicateBooks(mergeCachedHostMetadata(books, previousBooks));
+        // Only a successful fresh SDK read may repair a native source with no
+        // common published baseline. Preserve the last known good provider and
+        // fill missing metadata first from that committed copy, then from the
+        // interrupted local attempt. Never replace personal/native data with
+        // an external catalog snapshot.
+        let restoredBaseline = false;
+        const local = store.sources.get('otzaria');
+        if ((!local || (local.dirty && !local.baseBooks))) {
+          const saved = await store.read({ source: 'otzaria' });
+          if (saved?.descriptor) {
+            if (!books.length && saved.books.length)
+              throw new Error('Native library returned no books; previous saved catalogue was kept');
+            store.replace('otzaria', saved.books, {
+              complete: saved.descriptor.complete, descriptor: saved.descriptor
+            });
+            restoredBaseline = true;
+            diagLog('catalogue_native_baseline_restored', {
+              publishedRevision: saved.descriptor.revision,
+              publishedBooks: saved.books.length, reloadedBooks: books.length
+            });
+          }
+        }
+        const persistedNativeBooks = store.sources.get('otzaria')?.books || [];
+        const incoming = deduplicateBooks(mergeCachedHostMetadata(
+          mergeCachedHostMetadata(books, persistedNativeBooks), previousBooks));
         const changed = await store.compareAndReplace('otzaria', incoming, { complete: true });
-        if (changed) adoptProviderBooks(store);
+        if (changed || restoredBaseline) adoptProviderBooks(store);
         state.loading = false;
         const showHostNow = !deferCommit || !['otzar', 'responsa', 'hebrewbooks'].some(key => state.refreshSettings.sources[key]);
         if (showHostNow && appRunMode !== 'background' && changed) { setCatalogLoadingStatus(false); rebuildTypeFilter(); render(); }
         return true;
-      }, { forceRefresh: options.refresh === true });
+      }, { forceRefresh: options.refresh === true || options.forceSourceReload === true });
       if (!deferCommit && appRunMode !== 'background') void scheduleCategoryPathEnrichment();
       return true;
     } catch (error) {
@@ -4111,6 +4149,15 @@
     };
 
     try {
+      // A partial/legacy startup can load external rows while the native
+      // source exists only as an immutable pointer. Rehydrate it from the
+      // authoritative host tree once before any cross-source cache commit.
+      if (await nativeProviderNeedsBaselineRecovery()) {
+        diagLog('catalogue_native_baseline_recovery_start', { generation });
+        if (!await loadHostBooks({ silent: true, deferCommit: true, forceSourceReload: true }))
+          throw new Error('Could not restore the native library baseline before external refresh');
+        diagLog('catalogue_native_baseline_recovery_complete', { generation, hostBooks: state.hostBooks.length });
+      }
       if (!onlyMissing) await alignExternalProviderBaselines();
       if (otzarCatalogueComplete === null) {
         const savedCompletion = await safeStorageGet('otzar_catalogue_complete_v1');
