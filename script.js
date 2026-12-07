@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 260;
+  const BUILD_TRACKING_ID = 261;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -496,6 +496,9 @@
     trackCatalogMemory('related:biographies', authorBiographyCache, authorBiographyCacheBytes, authorBiographyCache.size,
       () => { authorBiographyCache.clear(); authorBiographyCacheSizes.clear(); authorBiographyCacheBytes = 0; });
     trackCatalogMemory('view:visible', visibleColumnCache, visibleColumnCacheBytes, visibleColumnCache.size, clearVisibleColumnValues);
+    const prefix = incrementalTextMatches;
+    trackCatalogMemory('query:incremental', prefix, prefix ? prefix.positions.byteLength + 256 : 0, prefix ? 1 : 0,
+      () => { if (incrementalTextMatches === prefix) incrementalTextMatches = null; }, () => true);
     const scratch = queryScratchPool.stats();
     trackCatalogMemory('query:scratch', queryScratchPool, scratch.retainedBytes + scratch.activeBytes,
       scratch.retainedBuffers + scratch.activeBuffers, () => queryScratchPool.trim(), () => queryScratchPool.stats().activeBytes > 0);
@@ -2752,6 +2755,9 @@
 
   const queryScratchPool = BookCatalogQuery.createScratchPool();
   let numericQueryViewCache = null;
+  // Physical (not edition-expanded) exact matches enable incremental typing
+  // without rescanning the catalogue. One bounded, snapshot-specific entry.
+  let incrementalTextMatches = null;
 
   function* numericWordPositions(index, word, field, books, scratch) {
     if (!field && Array.from(word).length <= 2) return index.shortAnyBooks.get(word) || EMPTY_SEARCH_POSITIONS;
@@ -2866,8 +2872,18 @@
     const selectedTypes = getSelectedBookTypesSet(), hiddenRepositories = ensureHiddenRepositoriesSet();
     const eligible = book => (!hiddenRepositories.size || repositoryIsVisible(book, hiddenRepositories)) && (!selectedTypes.size || selectedTypes.has(book.type));
     const strictGroups = query.clauses.some(clause => clause.kind === 'field' && ['repository', 'type'].includes(clause.field));
-    const candidates = yield* numericSearchCandidatePositions(books, query, scratch, useIndexes);
-    const directShortProof = useIndexes && candidates !== null && query.clauses.length === 1 && query.clauses[0].kind === 'text' &&
+    let candidates = yield* numericSearchCandidatePositions(books, query, scratch, useIndexes);
+    const text = query.clauses.length === 1 && query.clauses[0].kind === 'text' ? query.clauses[0].value : '';
+    const previous = incrementalTextMatches;
+    // Adding characters to a plain query cannot introduce a new matching
+    // physical book. Never use this for field, negative, or missing queries.
+    const narrowed = Boolean(text && previous?.books === books && previous.viewKey === viewKey &&
+      text.startsWith(previous.text) && (!candidates || previous.positions.length < candidates.length));
+    if (narrowed) {
+      scratch.release(candidates);
+      candidates = previous.positions;
+    }
+    const directShortProof = !narrowed && useIndexes && candidates !== null && query.clauses.length === 1 && query.clauses[0].kind === 'text' &&
       !query.clauses[0].value.includes(' ') && Array.from(query.clauses[0].value).length <= 2 &&
       state.refreshSettings.indexes?.search !== false && searchIndexCache.books === books &&
       recordMatchesCatalogSnapshot(searchIndexCache.index, books) && searchIndexCache.index.shortAnyBooks.has(query.clauses[0].value);
@@ -2879,6 +2895,12 @@
       if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
     }
     const matches = found.subarray(0, matched);
+    // This independent copy cannot be recycled by the query scratch pool.
+    // Keep up to 2 MiB; only publish after the complete physical scan.
+    if (text && matches.byteLength <= 2 * 1024 * 1024 && books === combinedBooks() && viewKey === unfilteredViewKey()) {
+      incrementalTextMatches = { books, viewKey, text, positions: new Uint32Array(matches) };
+      scheduleCatalogMemorySync();
+    }
     if (candidates !== matches) scratch.release(candidates);
     const baseRows = unfilteredViewCache.source === books && unfilteredViewCache.key === viewKey ? unfilteredViewCache.books : null;
     if (baseRows) {
@@ -3534,7 +3556,7 @@
   // to a *published* baseline. A prior interrupted import may have left only
   // uncommitted rows in memory, without a descriptor to rebase against.
   // This changes no persisted data and never touches the user's Otzaria books.
-  async function alignExternalProviderBaselines() {
+  async function alignExternalProviderBaselines({ onlyUnbased = false } = {}) {
     const store = await prepareCatalogProviderSources();
     const { backend, coordinator } = catalogStorageServices();
     return coordinator.run('commit', async fence => {
@@ -3548,6 +3570,7 @@
         const latest = await backend.transact([pointerKey], values => ({ value: values.get(pointerKey) }));
         if (!latest) continue;
         if (local && latest.revision === local.baseRevision && (!local.dirty || local.baseBooks)) continue;
+        if (onlyUnbased && local?.baseBooks) continue;
         const published = await store.read({ source: key });
         if (!published?.descriptor) continue;
         // There is no safe three-way merge without the original baseline.
@@ -3602,8 +3625,7 @@
             adoptProviderBooks(store);
           }
           if (!forceRefresh && saved.descriptor.complete && !store.sources.get(source)?.dirty) {
-            if (!await persistHostBooksCache(state.hostBooks))
-              throw new Error('Could not preserve the shared source snapshot');
+            // This exact source is already durable. Leave union publication to the queue.
             return { shared: true };
           }
         }
@@ -3674,14 +3696,25 @@
     const { store, coordinator } = catalogStorageServices();
     const source = store.sources.get(key);
     if (!source) return false;
+    lastCatalogCacheWriteError = null;
     try {
       return await coordinator.run('commit', async fence => {
         const current = store.sources.get(key);
         if (current !== source) return false;
         const isCurrent = () => store.sources.get(key) === source;
-        const result = await runCatalogHeavyTask('storage:source-commit:' + key,
+        const saveSource = () => runCatalogHeavyTask('storage:source-commit:' + key,
           task => store.save({ sourceOnly: key, fence, isCurrent, task }),
           { priority: 20, optional: false, isCurrent });
+        let result;
+        try { result = await saveSource(); }
+        catch (error) {
+          if (!catalogStorageQuotaError(error) || !isCurrent()) throw error;
+          // A provider-specific save needs the same safe quota recovery as
+          // the full manifest. Only unreachable staged chunks are reclaimed.
+          await store.collectGarbage({ graceMs: 0 });
+          await fence.assert();
+          result = await saveSource();
+        }
         if (!isCurrent()) return false;
         diagLog('catalogue_source_cache_write_complete', {
           source: key, bookCount: source.books.length, written: result.written
@@ -4195,7 +4228,7 @@
           throw new Error('Could not restore the native library baseline before external refresh');
         diagLog('catalogue_native_baseline_recovery_complete', { generation, hostBooks: state.hostBooks.length });
       }
-      if (!onlyMissing) await alignExternalProviderBaselines();
+      await alignExternalProviderBaselines({ onlyUnbased: onlyMissing });
       if (otzarCatalogueComplete === null) {
         const savedCompletion = await safeStorageGet('otzar_catalogue_complete_v1');
         if (!isCurrent()) return cancel('completion-marker-read');
@@ -4262,13 +4295,13 @@
         const commitBooks = state.hostBooks;
         const commitStartedAt = searchDiagNow();
         diagLog('catalogue_queue_commit_start', { generation, reason: commitReason, hostBooks: commitBooks.length });
-        await persistCompleteCatalogCache(commitBooks);
+        const saved = await persistCompleteCatalogCache(commitBooks);
         // Persistence catches storage failures internally. Only its committed
         // snapshot marker authorizes publishing the Otzar completion marker.
-        result.committed = isCompleteCatalogCacheCurrent(commitBooks);
+        result.committed = saved && isCompleteCatalogCacheCurrent(state.hostBooks);
         diagLog('catalogue_queue_commit_complete', { generation, reason: commitReason, hostBooks: commitBooks.length, committed: result.committed, elapsedMs: +(searchDiagNow() - commitStartedAt).toFixed(3) });
         if (!isCurrent()) return cancel('during-cache-commit');
-        if (state.hostBooks !== commitBooks) return cancel('snapshot-changed-during-cache-commit');
+        if (result.committed && state.hostBooks !== commitBooks) renderCurrentSnapshot('reconciled-source-snapshot');
         if (!result.committed) {
           // A successful provider query is not a completed refresh until the
           // complete catalog is durable. Never report "complete" in this case.
@@ -4280,7 +4313,7 @@
           if (appRunMode !== 'background')
             showNotice(`רענון הספריות לא הושלם: השמירה נכשלה${detail ? `: ${detail.slice(0, 160)}` : ''}`, true);
         }
-        if (otzarLoadedThisRun && result.committed) {
+        if (otzarLoadedThisRun && result.committed && !result.failedSources.includes('otzar')) {
           await safeStorageSet('otzar_catalogue_complete_v1', { complete: true, savedAt: new Date().toISOString() });
           if (!isCurrent()) return cancel('completion-marker-write');
           otzarCatalogueComplete = true;
@@ -4303,6 +4336,9 @@
         if (!isCurrent()) return cancel('during-printing');
         if (result.metadataChanged) renderCurrentSnapshot('metadata-changed');
         updateBackgroundStatusNotice();
+      }
+      if (result.failedSources.length && result.status === 'complete') {
+        result.status = 'failed'; result.reason = 'provider-refresh-failed';
       }
       return result;
     } catch (error) {
@@ -5899,6 +5935,7 @@
     fieldQueryResultCache = null;
     shortQueryRowLookupCache = null;
     numericQueryViewCache = null;
+    incrementalTextMatches = null;
     authorTitleSetCache.clear();
     editionGroupKeyCache.clear();
     scheduleCatalogMemorySync();
@@ -12100,9 +12137,9 @@
   function normalizeText(value) {
     return clean(value).normalize('NFKD')
       .replace(/[\u0591-\u05c7]/g, '')
-      .replace(/[ךםןףץ]/g, letter => ({ ך: 'כ', ם: 'מ', ן: 'נ', ף: 'פ', ץ: 'צ' })[letter])
+      .replace(/[ךםןףץ]/g, letter => 'כמנפצ'['ךםןףץ'.indexOf(letter)])
       .replace(/['\"׳״.,;:()\[\]{}\-_/\\]+/g, ' ')
-      .replace(/\s+/g, ' ').trim().toLocaleLowerCase('he');
+      .replace(/\s+/g, ' ').trim().toLowerCase();
   }
   function normalizeAuthorKey(value) {
     const original = normalizeText(value);
@@ -12470,23 +12507,24 @@
     // searchable field for nearly 200k candidates, although only repository
     // metadata was needed.
     let haystack;
-    return (parsedQuery?.clauses || []).every(clause => {
+    for (const clause of parsedQuery?.clauses || []) {
       if (clause.kind === 'text') {
         haystack ??= bookSearchHaystack(book);
-        return searchClauseWords(clause).every(word => haystack.includes(word));
-      }
-      if (clause.kind === 'not') {
+        for (const word of searchClauseWords(clause)) if (!haystack.includes(word)) return false;
+      } else if (clause.kind === 'not') {
         haystack ??= bookSearchHaystack(book);
-        return !haystack.includes(clause.value);
+        if (haystack.includes(clause.value)) return false;
+      } else if (clause.kind === 'missing') {
+        if (advancedFieldValue(book, clause.field)) return false;
+      } else {
+        const fieldValue = advancedFieldValue(book, clause.field);
+        if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue)) {
+          const [start, end] = clause.rawValue.split(/\s*[-–—]\s*/).map(Number);
+          if (!(fieldValue.match(/\d{3,4}/g) || []).some(year => Number(year) >= start && Number(year) <= end)) return false;
+        } else if (!fieldValue.includes(clause.value)) return false;
       }
-      if (clause.kind === 'missing') return !clean(advancedFieldValue(book, clause.field));
-      const fieldValue = advancedFieldValue(book, clause.field);
-      if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue)) {
-        const [start, end] = clause.rawValue.split(/\s*[-–—]\s*/).map(Number);
-        return (clean(fieldValue).match(/\d{3,4}/g) || []).some(year => Number(year) >= start && Number(year) <= end);
-      }
-      return fieldValue.includes(clause.value);
-    });
+    }
+    return true;
   }
   function titleSortValue(value) {
     const text = clean(value);

@@ -348,3 +348,37 @@ test('tokenized query words are reused per clause, and mutating a clause invalid
   assert.deepEqual(Array.from(c.searchClauseWords(clause)), ['הלכות', 'תפילה']);
   assert.notEqual(c.searchClauseWords(clause), original);
 });
+
+test('fast normalizer retains old Hebrew and multilingual search semantics', () => {
+  const c = loadSearchRuntime({extraExports: 'normalizeText,'});
+  const original = value => String(value ?? '').trim().normalize('NFKD')
+    .replace(/[\u0591-\u05c7]/g, '')
+    .replace(/[ךםןףץ]/g, letter => ({ ך: 'כ', ם: 'מ', ן: 'נ', ף: 'פ', ץ: 'צ' })[letter])
+    .replace(/['"׳״.,;:()\[\]{}\-_/\\]+/g, ' ')
+    .replace(/\s+/g, ' ').trim().toLocaleLowerCase('he');
+  const examples = ['שָׁלוֹם ךםןףץ', 'İ I ı Σ ΟΣ', 'ＡＢＣ ﬃ', '  A/B\nC״ד  ', 'ספר–א', '\u200fabc', 'שָׁלוֹם', ''];
+  for (let cp = 0; cp < 0x10000; cp += 7) examples.push(String.fromCodePoint(cp) + ' Σ ' + String.fromCodePoint(cp));
+  for (const value of examples) assert.equal(c.normalizeText(value), original(value), value);
+});
+
+test('incremental text search narrows physical candidates and handles edits, backspace and filters', () => {
+  const c = loadSearchRuntime({
+    extraExports: 'incrementalMatches: () => incrementalTextMatches, calls: () => calls,',
+    setup: 'let calls = 0; const original = matchesAdvancedQuery; matchesAdvancedQuery = (...args) => { calls++; return original(...args); };'
+  });
+  c.state.refreshSettings.indexesEnabled = false;
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(Array.from({length: 12000}, (_, i) => ({
+    id: String(i), title: i % 10 === 0 ? 'הלכה למעשה' : 'ספר אחר', type: i % 2 ? 'pdf' : 'text'
+  })));
+  assert.equal(c.filteredBooks(books, 'הלכ').length, 1200);
+  const before = c.calls();
+  assert.equal(c.filteredBooks(books, 'הלכה למ').length, 1200);
+  assert.equal(c.calls() - before, 1200);
+  assert.equal(c.filteredBooks(books, 'הלכה למשה').length, 0);
+  assert.equal(c.filteredBooks(books, 'הלכה').length, 1200, 'backspace must expand again');
+  c.setTypes(['pdf']);
+  assert.equal(c.filteredBooks(books, 'הלכה למ').length, 0, 'view filter invalidates incremental candidates');
+  const replacement = c.setBooks([{id:'new',title:'הלכה למעשה',type:'pdf'}]);
+  assert.equal(c.filteredBooks(replacement,'הלכה למ').length,1, 'snapshot replacement invalidates candidates');
+});
