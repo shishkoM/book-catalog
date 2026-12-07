@@ -433,3 +433,13 @@ test('layout frame batches reads before writes, caches geometry during scrolling
   assert.equal(frames.size, 0); assert.ok(observers.every(observer => observer.disconnected));
   assert.equal(ui.layoutStats().listeners, 0); assert.equal(ui.layoutStats().ancestorListeners, 0);
 });
+
+test('catalogue with no editable records does not scan hundreds of thousands of display rows for selection', () => {
+  const ui = loadUi();
+  const rows = [{ title: 'ספר' }];
+  rows[Symbol.iterator] = () => { throw new Error('unnecessary selection scan'); };
+  ui.state.manualBooks = [];
+  ui.setRows(rows);
+  ui.prepareCatalogSelection();
+  assert.equal(ui.getSelection().ids.size, 0);
+});

@@ -62,14 +62,15 @@ test('shared production budget evicts across full/field caches and exact fallbac
   c.catalogHeavyScheduler.dispose();
 });
 
-test('active production queries pin their indexes and trim deferred owners when finished', async () => {
+test('active production queries pin only the indexes they actually lease', async () => {
   const c = runtime(), books = c.setBooks([{ id: 'a', title: 'alpha' }]);
   const full = await c.build(books), field = await c.buildFieldSearchIndex('title', books, 0);
   full.estimateMemoryBytes = field.estimateMemoryBytes = 80 * 1024 * 1024;
+  const releaseFull = c.catalogMemoryBudget.pin('index:search'), releaseField = c.catalogMemoryBudget.pin('index:field:title');
   c.setBusy(true); c.setIndex(books, full); c.setFieldIndex('title', books, field); c.syncCatalogMemoryBudget();
   assert.equal(c.catalogMemoryBudget.stats().overBudget, true);
   assert.ok(c.catalogMemoryBudget.stats().pinnedBytes >= 160 * 1024 * 1024);
-  c.setBusy(false); c.syncCatalogMemoryBudget();
+  releaseFull(); releaseField(); c.setBusy(false); c.syncCatalogMemoryBudget();
   assert.equal(c.catalogMemoryBudget.stats().overBudget, false);
   assert.ok(c.catalogMemoryBudget.stats().evictions > 0); c.catalogHeavyScheduler.dispose();
 });
@@ -131,5 +132,19 @@ test('memory accounting does not coalesce same-time serialized records from diff
   const result = await Promise.all([c.accountStoredIndexMemory(first, { optional: false }), c.accountStoredIndexMemory(second, { optional: false })]);
   assert.equal(result[0], first); assert.equal(result[1], second);
   assert.ok(second.estimateMemoryBytes > first.estimateMemoryBytes);
+  c.catalogHeavyScheduler.dispose();
+});
+
+test('superseded paused catalogue task releases all actual memory pins', async () => {
+  const c = runtime(); let current = true, entered;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const task = c.runCatalogHeavyTask('obsolete:query', async ctx => {
+    ctx.accountMemory(300 * 1024 * 1024); entered(); await ctx.checkpoint();
+  }, { optional: false, isCurrent: () => current });
+  await ready;
+  current = false;
+  await assert.rejects(task, { name: 'AbortError' });
+  assert.equal(c.catalogMemoryBudget.stats().pinnedBytes, 0);
+  assert.equal(c.catalogHeavyScheduler.stats().retained, 0);
   c.catalogHeavyScheduler.dispose();
 });

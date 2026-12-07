@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 262;
+  const BUILD_TRACKING_ID = 263;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -321,7 +321,7 @@
       format: 'book-catalog-diagnostics-v2', exportedAt: new Date().toISOString(),
       session: { startedAt: rows[0]?.time || null, endedAt: rows[rows.length - 1]?.time || new Date().toISOString(), eventCount: rows.length, aggregatedScrollWindowCount: diagAggregates.virtualWindow.count, totalDiagnosticActivity: rows.length + diagAggregates.virtualWindow.count, eventsTruncated: diagBuffer.stats().dropped > 0, detailed: detailedDiagnosticsEnabled, buffer: diagBuffer.stats() },
       runtime: { userAgent: navigator.userAgent || null, language: navigator.language || null, platform: navigator.platform || null, online: navigator.onLine, memory: performance?.memory ? { usedJSHeapSize: performance.memory.usedJSHeapSize, totalJSHeapSize: performance.memory.totalJSHeapSize, jsHeapSizeLimit: performance.memory.jsHeapSizeLimit } : null },
-      work: { scheduler: catalogHeavyScheduler.stats(), caches: catalogMemoryBudget.stats(), sources: catalogProviderStore?.stats() || null },
+      work: { scheduler: catalogHeavyScheduler.stats(), caches: catalogMemoryBudget.stats(), largestCacheOwners: catalogMemoryBudget.describe(), sources: catalogProviderStore?.stats() || null },
       requests: { metadata: metadataRequestGate.stats(), database: databaseRequestGate.stats(), responsa: responsaRequestGate.stats() },
       build: { trackingId: BUILD_TRACKING_ID, manifestVersion: PLUGIN_RELEASE_VERSION },
       startup: { firstRowsCommittedMs: catalogueStartupMetrics.firstRowsCommittedMs, firstRows: catalogueStartupMetrics.firstRows, elapsedSinceStartMs: +(searchDiagNow() - catalogueStartupMetrics.startedAt).toFixed(3) },
@@ -375,7 +375,28 @@
     updateSearchDiagnosticsPanel();
     updateDiagLogSummary();
   }
-  const catalogHeavyScheduler = BookCatalogRuntime.work.createScheduler({ sliceMs: 8, maxRetained: 2, setTimer: setTimeout, clearTimer: clearTimeout, now: searchDiagNow });
+  // Chromium clamps nested setTimeout(0) to ~4ms; thousands of cooperative
+  // checkpoints can therefore spend seconds doing nothing. MessageChannel
+  // delivers immediate CPU turns without that timer floor. Delayed idle
+  // work still uses real timers and remains cancellable.
+  function createCatalogTaskTimers() {
+    if (typeof MessageChannel === 'undefined') return { setTimer: setTimeout, clearTimer: clearTimeout };
+    const channel = new MessageChannel(), pending = new Map();
+    let sequence = 0;
+    channel.port1.onmessage = event => {
+      const callback = pending.get(event.data);
+      if (!callback) return;
+      pending.delete(event.data); callback();
+    };
+    return {
+      setTimer(callback, wait) {
+        if (wait > 0) return { timeout: setTimeout(callback, wait) };
+        const id = ++sequence; pending.set(id, callback); channel.port2.postMessage(id); return { id };
+      },
+      clearTimer(token) { if (token?.timeout !== undefined) clearTimeout(token.timeout); else if (token) pending.delete(token.id); }
+    };
+  }
+  const catalogHeavyScheduler = BookCatalogRuntime.work.createScheduler({ sliceMs: 8, maxRetained: 2, ...createCatalogTaskTimers(), now: searchDiagNow });
   const catalogMemoryBudget = BookCatalogRuntime.work.createMemoryBudget({ maxBytes: 128 * 1024 * 1024, maxEntries: 20000 });
   const catalogMemoryOwners = new Map();
   let catalogMemorySyncPending = false;
@@ -463,13 +484,13 @@
     const owner = searchIndexCache, index = owner.index;
     trackCatalogMemory('index:search', index, index?.estimateMemoryBytes || 0, index ? 1 : 0,
       () => { if (searchIndexCache === owner && owner.index === index) owner.index = null; },
-      () => Boolean(owner.promise) || searchInProgress);
+      () => Boolean(owner.promise));
     const liveFieldKeys = new Set();
     for (const [field, fieldOwner] of fieldSearchIndexCaches) {
       const key = `index:field:${field}`, fieldIndex = fieldOwner.index; liveFieldKeys.add(key);
       trackCatalogMemory(key, fieldIndex, fieldIndex?.estimateMemoryBytes || 0, fieldIndex ? 1 : 0,
         () => { if (fieldSearchIndexCaches.get(field) === fieldOwner) fieldSearchIndexCaches.delete(field); },
-        () => Boolean(fieldOwner.promise) || searchInProgress);
+        () => Boolean(fieldOwner.promise));
     }
     for (const key of catalogMemoryOwners.keys()) if (key.startsWith('index:field:') && !liveFieldKeys.has(key)) { catalogMemoryOwners.delete(key); catalogMemoryBudget.remove(key); }
     for (const kind of ['topic', 'author', 'repository']) {
@@ -481,20 +502,20 @@
     const base = unfilteredViewCache;
     trackCatalogMemory('view:base', base.books && base, base.books ? catalogRowsMemoryBytes(base.books, base.source?.length, base.key) : 0, base.books ? 1 : 0,
       () => { if (unfilteredViewCache === base) unfilteredViewCache = { source: null, key: '', books: null }; if (numericQueryViewCache?.rows === base.books) { numericQueryViewCache = null; catalogMemoryOwners.delete('view:numeric'); catalogMemoryBudget.remove('view:numeric'); } },
-      () => searchInProgress || Boolean(shortQueryBasePreparation) || base.books === renderedBooks);
+      () => Boolean(shortQueryBasePreparation) || base.books === renderedBooks);
     const lookup = numericQueryViewCache;
     trackCatalogMemory('view:numeric', lookup, lookup?.estimateMemoryBytes || 0, lookup ? 1 : 0,
-      () => { if (numericQueryViewCache === lookup) numericQueryViewCache = null; }, () => searchInProgress);
+      () => { if (numericQueryViewCache === lookup) numericQueryViewCache = null; });
     for (const [key, cached, clear] of [
       ['query:exact', exactSearchResultCache, () => { exactSearchResultCache = null; }],
       ['query:sync', queryResultCache, () => { queryResultCache = null; }]
     ]) trackCatalogMemory(key, cached, cached ? catalogRowsMemoryBytes(cached.rows, cached.rows.length, cached.viewKey) : 0, cached ? 1 : 0,
-      clear, () => searchInProgress || cached?.rows === renderedBooks);
+      clear, () => (key === 'query:exact' && searchInProgress) || cached?.rows === renderedBooks);
     for (const [key, record, clear] of [
       ['stored:search', persistedSearchIndexRecord, () => { persistedSearchIndexRecord = null; persistedSearchIndexLoaded = false; }],
       ['stored:short', persistedShortSearchIndexRecord, () => { persistedShortSearchIndexRecord = null; persistedShortSearchIndexLoaded = false; }]
     ]) trackCatalogMemory(key, record, record?.estimateMemoryBytes || 0, record ? 1 : 0, clear,
-      () => searchIndexRestoreInProgress || searchInProgress || Boolean(searchIndexCache.promise));
+      () => searchIndexRestoreInProgress || Boolean(searchIndexCache.promise));
     const packedView = persistedUnfilteredView;
     const viewBytes = packedView ? 256 + (packedView.sortedPositions?.byteLength || 0) +
       (packedView.grouped?.positions?.byteLength || 0) + (packedView.grouped?.offsets?.byteLength || 0) +
@@ -913,9 +934,7 @@
     const label = el.catalogLoadingStatus.querySelector('span:not(.catalog-loading-spinner)');
     // The cache may contain an index for an older catalogue snapshot. Only call
     // the index ready when it belongs to the exact current combined book list.
-    const currentBooks = searchInProgress ? combinedBooks() : null;
-    const currentIndexReady = Boolean(currentBooks && searchIndexCache.books === currentBooks && searchIndexCache.index);
-    if (label) label.textContent = searchInProgress ? (currentIndexReady ? 'מחפש…' : (searchIndexRestoreInProgress ? 'טוען אינדקס שמור…' : 'בודק אינדקס חיפוש…')) : 'מציג מאגרים';
+    if (label) label.textContent = searchInProgress ? 'מחפש ספרים…' : 'מכין תצוגת ספרים…';
     el.catalogLoadingStatus.classList.toggle('hidden', !shouldShow);
     el.catalogLoadingStatus.setAttribute('aria-hidden', String(!shouldShow));
   }
@@ -1304,7 +1323,6 @@
         searchInProgress = false;
         setCatalogLoadingStatus(false);
         showNotice(`החיפוש נכשל: ${clean(error?.message || error)}`, true, true);
-        resetAndRender();
       }
     });
   }
@@ -1343,7 +1361,6 @@
         searchInProgress = false;
         setCatalogLoadingStatus(false);
         showNotice(`החיפוש נכשל: ${clean(error?.message || error)}`, true, true);
-        resetAndRender();
       }
     });
   }
@@ -3010,8 +3027,10 @@
   async function prepareExactSearchResults(books, queryText, generation, { useIndexes = false, task = null } = {}) {
     if (!task) {
       const cached = exactSearchRows(books, queryText); if (cached) { catalogMemoryBudget.touch('query:exact'); return cached; }
+      const usedFields = useIndexes ? [...new Set(parseAdvancedQuery(queryText).clauses
+        .filter(clause => clause.kind === 'field').map(clause => clause.field))] : [];
       return runCatalogHeavyTask(`query:${generation}`, owned => prepareExactSearchResults(books, queryText, generation, { useIndexes, task: owned }),
-        { optional: false, priority: 10, memoryPins: ['index:search', 'view:base', 'view:numeric', 'query:scratch', ...[...fieldSearchIndexCaches.keys()].map(field => `index:field:${field}`)], isCurrent: () => generation === searchRunGeneration && books === combinedBooks() && queryText === appliedSearchQuery })
+        { optional: false, priority: 10, memoryPins: ['index:search', 'view:base', 'view:numeric', 'query:scratch', ...usedFields.map(field => `index:field:${field}`)], isCurrent: () => generation === searchRunGeneration && books === combinedBooks() && queryText === appliedSearchQuery })
         .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
     }
     const viewKey = unfilteredViewKey(), cached = exactSearchRows(books, queryText, viewKey);
@@ -5818,9 +5837,8 @@
         if (cleaned) cleanedViewBooks += 1;
         if (cleaned === 2) restoredPhysicalTitles += 1;
       }
-      const path = normalizePath(host.path || host.categoryPath);
-      if (!path) return host;
-      const matchingFolder = selectedFolders.find(([folder]) => path === folder || path.startsWith(`${folder} /`));
+      const path = selectedFolders.length ? normalizePath(host.path || host.categoryPath) : '';
+      const matchingFolder = path && selectedFolders.find(([folder]) => path === folder || path.startsWith(`${folder} /`));
       if (matchingFolder) {
         const [folder, config] = matchingFolder;
         if (!personalFolderBooks.has(folder)) personalFolderBooks.set(folder, []);
@@ -5829,13 +5847,14 @@
         // the catalogue. The optional folder display is represented separately.
         return null;
       }
-      const overlay = overlays.get(hostIdentityKey(host));
+      const overlay = overlays.size ? overlays.get(hostIdentityKey(host)) : null;
       const merged = overlay ? { ...host, _baseBook: host, _overlayUid: overlay.uid } : host;
       if (overlay) {
         editableFields.forEach(field => { if (clean(overlay[field])) merged[field] = overlay[field]; });
         merged.displayTitle = merged.title;
       }
-      delete merged._personalFolderGroupKey; delete merged._personalFolderGroupTitle;
+      if (merged._personalFolderGroupKey !== undefined) delete merged._personalFolderGroupKey;
+      if (merged._personalFolderGroupTitle !== undefined) delete merged._personalFolderGroupTitle;
       return merged;
     }).filter(Boolean);
     if (cleanLegacyViewMetadata) {
@@ -9133,7 +9152,8 @@
     return result;
   }
   function repositoryIsVisible(book, hiddenRepositories = state.hiddenRepositories) {
-    return !ensureHiddenRepositoriesSet(hiddenRepositories).has(repositoryKey(book));
+    const hidden = ensureHiddenRepositoriesSet(hiddenRepositories);
+    return !hidden.size || !hidden.has(repositoryKey(book));
   }
   function safeFilename(value) { return clean(value).replace(/[^a-zA-Z0-9\u0590-\u05ff_-]+/g, '_').replace(/^_+|_+$/g, '') || 'catalog'; }
 
@@ -9658,6 +9678,7 @@
     // after the matching index is ready.
     const searchIndexEnabled = state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false;
     const exactRows = queryNeedsIndex ? exactSearchRows(allBooks, appliedSearchQuery) : null;
+    if (queryNeedsIndex && searchInProgress && !exactRows) { setCatalogLoadingStatus(true); return; }
     if (queryNeedsIndex && !exactRows && !searchIndexEnabled && !searchInProgress) {
       searchInProgress = true;
       showSearchPendingView();
@@ -9676,7 +9697,7 @@
     const filterStartedAt = searchDiagNow();
     const books = exactRows || (queryNeedsIndex && searchInProgress ? [] : filteredBooks(allBooks));
     if (hasSearchQuery && searchDiagnostics.generation === searchRunGeneration && !searchInProgress) {
-      searchDiagnostics.filterMs = searchDiagNow() - filterStartedAt;
+      if (searchDiagnostics.filterMs == null) searchDiagnostics.filterMs = searchDiagNow() - filterStartedAt;
       searchDiagnostics.resultCount = books.length;
     }
     const renderWorkStartedAt = searchDiagNow();
@@ -9917,6 +9938,7 @@
       if (appliedSearchQuery.trim() && !parseAdvancedQuery(appliedSearchQuery).clauses.length && searchDiagnostics.generation === searchRunGeneration && activeSearchLog) {
         activeSearchLog.baseViewWaitMs = elapsedMs;
       }
+      setCatalogLoadingStatus(false);
       // Re-enter the normal render path once the cache is ready. This also
       // completes result counts and paint diagnostics for unfinished prefixes.
       render();
@@ -9939,7 +9961,7 @@
     }
     el.bookList.replaceChildren();
     el.emptyState.classList.add('hidden');
-    setCatalogLoadingStatus(false);
+    setCatalogLoadingStatus(true);
     // Never paint the raw cache/source order as a temporary preview: source order
     // puts the entire Otzaria library first and external repositories afterwards.
     // The persisted prepared view is restored below; if it is genuinely stale,
@@ -9952,7 +9974,7 @@
       if (!stillCurrent()) return;
       if (restored) {
         unfilteredViewCache = { source: allBooks, key: viewKey, books: restored }; scheduleCatalogMemorySync();
-        const visibleBooks = restored.flatMap(row => row?._editionGroup?.length ? row._editionGroup : [row]);
+        const visibleBooks = (function* () { for (const row of restored) { if (row?._editionGroup?.length) yield* row._editionGroup; else yield row; } })();
         const availableKeys = columnDataKeys(visibleBooks);
         const columns = columnsWithData(availableKeys);
         activeColumnsCache = { source: combinedBooks(), sourceCount: combinedBooks().length, hostStamp: hostBooksCacheStamp, hostBooksRef: state.hostBooks, manualBooks: state.manualBooks, visibleKey: [...state.hiddenRepositories].sort().join('\u001f'), hiddenKey: [...state.hiddenColumns].sort().join('\u001f'), orderKey: state.columnOrder.join('\u001f'), availableKeys, columns };
@@ -9976,12 +9998,20 @@
       const grouped = await groupCatalogEditionsAsync(sorted, generation, stillCurrent);
       if (!grouped || !stillCurrent()) return;
       unfilteredViewCache = { source: allBooks, key: viewKey, books: grouped }; scheduleCatalogMemorySync();
-      persistUnfilteredView(allBooks, viewKey, grouped, sorted);
       const availableKeys = columnDataKeys(visible);
       const columns = columnsWithData(availableKeys);
       if (!stillCurrent()) return;
       activeColumnsCache = { source: combinedBooks(), sourceCount: combinedBooks().length, hostStamp: hostBooksCacheStamp, hostBooksRef: state.hostBooks, manualBooks: state.manualBooks, visibleKey: [...state.hiddenRepositories].sort().join('\u001f'), hiddenKey: [...state.hiddenColumns].sort().join('\u001f'), orderKey: state.columnOrder.join('\u001f'), availableKeys, columns };
       finishPreparation('rebuilt-view', grouped);
+      // Persist after the first paint, not in the critical rendering path.
+      requestAnimationFrame(() => {
+        const saveWhenIdle = () => {
+          if (allBooks !== combinedBooks() || viewKey !== unfilteredViewKey() || pluginSuspended) return;
+          if (searchInProgress || catalogRefreshInProgress || catalogExportRunning) { setTimeout(saveWhenIdle, 500); return; }
+          persistUnfilteredView(allBooks, viewKey, grouped, sorted);
+        };
+        setTimeout(saveWhenIdle, 0);
+      });
     } catch (error) {
       console.error('[book-catalog] async initial catalogue preparation failed', error);
       if (stillCurrent()) {
@@ -10578,7 +10608,7 @@
     const valid = validManualSelectionIds();
     if (catalogSelection.source === renderedBooks && catalogSelection.validIds === valid) return;
     const ids = new Set();
-    for (const book of renderedBooks) {
+    if (valid.size) for (const book of renderedBooks) {
       for (const id of deletableRecordIds(book)) if (valid.has(id)) ids.add(id);
     }
     let selectedCount = 0;
@@ -12743,8 +12773,8 @@
   }
   function columnValue(book, key) {
     if (book?._personalFolderPlaceholder) return key === 'title' ? clean(book.displayTitle || book.title) : '';
-    const editions = book?._editionGroup?.length > 1 ? book._editionGroup : [book];
-    if (editions.length <= 1) {
+    const editions = book?._editionGroup;
+    if (!editions || editions.length <= 1) {
       if (key === 'repository') return repositoryDisplayValue(book);
       if (key === 'title') return bookDisplayTitle(book);
       if (key === 'author') return clean(book?.author);
@@ -12810,12 +12840,19 @@
     return values.join('\n');
   }
   function columnHasData(key, books) { return books.some(book => columnValue(book, key) !== ''); }
+  const CATALOG_DERIVED_COLUMN_KEYS = new Set(['repository', 'title', 'type', 'subject', 'additionalSubjects']);
   function columnDataKeys(books, visibleOnly = false) {
     const pending = new Set(columnDefinitions().map(column => column.key));
     const available = new Set();
     for (const book of books) {
       if (visibleOnly && !repositoryIsVisible(book)) continue;
       for (const key of pending) {
+        // The source catalogue is usually made of physical rows, most
+        // optional metadata columns are empty. Avoid constructing an array
+        // of editions or invoking column rendering for an absent scalar.
+        if (!book?._editionGroup?.length && !book?._personalFolderPlaceholder &&
+            !CATALOG_DERIVED_COLUMN_KEYS.has(key) &&
+            !clean(book?.[key])) continue;
         if (columnValue(book, key) === '') continue;
         available.add(key); pending.delete(key);
       }
