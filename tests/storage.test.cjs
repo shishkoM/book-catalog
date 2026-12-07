@@ -468,3 +468,26 @@ test('source-only commits leave unrelated dirty sources and full manifest untouc
   assert.equal(store.source('otzaria').dirty, false);
   assert.deepEqual((await other.read({ source: 'otzaria' })).books.map(book => String(book.id)), ['1', '2']);
 });
+
+test('native merge skips empty baselines and cooperative dedupe preserves first occurrence and precedence', async () => {
+  const c=loadSearchRuntime({extraExports:'mergeCachedHostMetadata, deduplicateBooks, deduplicateBooksAsync,'});
+  const fresh=[{bookUid:'a',title:'חדש',author:''},{bookUid:'a',title:'duplicate'},{bookUid:'b',title:'ב',author:'מפורש'}];
+  assert.equal(await c.mergeCachedHostMetadata(fresh,[]),fresh);
+  const persisted=[{bookUid:'a',author:'מחבר שמור',_detailsFetchedAt:'1'},{bookUid:'b',author:'ישן'}];
+  const interrupted=[{bookUid:'a',author:'לא להחליף',topics:'נושא',_detailsFetchedAt:'2'}];
+  assert.equal(await c.mergeCachedHostMetadata(fresh,persisted),fresh);
+  await c.mergeCachedHostMetadata(fresh,interrupted);
+  assert.equal(fresh[0].author,'מחבר שמור'); assert.equal(fresh[0].topics,'נושא');
+  assert.equal(fresh[0]._detailsFetchedAt,'2'); assert.equal(fresh[2].author,'מפורש');
+  const rows=await c.deduplicateBooksAsync(fresh);
+  assert.deepEqual(Array.from(rows),Array.from(c.deduplicateBooks(fresh)));
+  assert.equal(rows[0],fresh[0]); assert.equal(rows[1],fresh[2]);
+});
+
+test('large branch assembly does not spread a catalogue into function arguments', async () => {
+  const c=loadSearchRuntime({extraExports:'fetchLibraryBooks,',
+    setup:`sdkCall=async (method,args)=> args.includeBooks ? {books:[]} : {categories:[{path:'/big'}]};
+      extractBooks=async () => Array.from({length:140000},(_,i)=>({bookUid:String(i)}));`});
+  const rows=await c.fetchLibraryBooks();
+  assert.equal(rows.length,140000); assert.equal(rows[0].bookUid,'0'); assert.equal(rows.at(-1).bookUid,'139999');
+});

@@ -3949,8 +3949,12 @@
           }
         }
         const persistedNativeBooks = store.sources.get('otzaria')?.books || [];
-        const incoming = deduplicateBooks(mergeCachedHostMetadata(
-          mergeCachedHostMetadata(books, persistedNativeBooks), previousBooks));
+        // The common cold path has no former records. The usual refresh has
+        // the same committed array in both references. Neither needs two
+        // passes, two identity maps or two full array copies.
+        let enriched = await mergeCachedHostMetadata(books, persistedNativeBooks);
+        if (previousBooks !== persistedNativeBooks) enriched = await mergeCachedHostMetadata(enriched, previousBooks);
+        const incoming = await deduplicateBooksAsync(enriched);
         const changed = await store.compareAndReplace('otzaria', incoming, { complete: true });
         if (changed || restoredBaseline) adoptProviderBooks(store);
         state.loading = false;
@@ -3968,16 +3972,24 @@
     }
   }
 
-  function mergeCachedHostMetadata(freshBooks, cachedBooks) {
-    const cachedByIdentity = new Map(cachedBooks.map(book => [hostIdentityKey(book), book]));
+  async function mergeCachedHostMetadata(freshBooks, cachedBooks) {
+    if (!cachedBooks.length || !freshBooks.length || freshBooks === cachedBooks) return freshBooks;
+    const cachedByIdentity = new Map();
+    let deadline = searchDiagNow() + 8, work = 0;
     const fields = ['author', 'additionalAuthors', 'topics', 'printingPlace', 'printingYear', 'generation', 'era', 'publisher', 'extraTitles'];
-    return freshBooks.map(book => {
+    for (const book of cachedBooks) {
+      cachedByIdentity.set(hostIdentityKey(book), book);
+      if (++work % 128 === 0 && searchDiagNow() >= deadline) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
+    }
+    for (const book of freshBooks) {
       const cached = cachedByIdentity.get(hostIdentityKey(book));
-      if (!cached) return book;
-      fields.forEach(field => { if (!clean(book[field]) && clean(cached[field])) book[field] = cached[field]; });
-      if (clean(cached._detailsFetchedAt)) book._detailsFetchedAt = clean(cached._detailsFetchedAt);
-      return book;
-    });
+      if (cached) {
+        for (const field of fields) if (!clean(book[field]) && clean(cached[field])) book[field] = cached[field];
+        if (clean(cached._detailsFetchedAt)) book._detailsFetchedAt = clean(cached._detailsFetchedAt);
+      }
+      if (++work % 128 === 0 && searchDiagNow() >= deadline) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
+    }
+    return freshBooks;
   }
 
   async function enrichAllBookMetadataInBackground() {
@@ -5149,9 +5161,14 @@
       }
     };
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    for (const branchBooks of branchResults) if (branchBooks?.length) allBooks.push(...branchBooks);
-
-    return deduplicateBooks(allBooks);
+    let work = 0, deadline = searchDiagNow() + 8;
+    for (const branchBooks of branchResults) {
+      for (const book of branchBooks || []) {
+        allBooks.push(book);
+        if (++work % 768 === 0 && searchDiagNow() >= deadline) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
+      }
+    }
+    return allBooks;
   }
 
   async function extractBooksFromSearch(payload) {
@@ -5164,13 +5181,12 @@
     const books = [];
     const attachedDisplayNames = new Map();
     const genericAttachedCategoryNames = new Set(['ספרים אישיים', 'ספרים אישיים של אוצריא', 'אישי']);
-    let workSinceYield = 0;
-    // Avoid one needless async suspension per book in a large library tree.
-    // Yield to the browser every 400 visited nodes to preserve responsiveness.
+    let workSinceYield = 0, deadline = searchDiagNow() + 8;
+    // Time-bound slices rather than a clamped timer every 400 cheap rows.
+    // Keep the UI responsive when a book carries unusually heavy metadata.
     const yieldDuringTreeWalk = () => {
-      workSinceYield += 1;
-      if (workSinceYield < 400) return false;
-      workSinceYield = 0;
+      if (++workSinceYield % 32 !== 0 || searchDiagNow() < deadline) return false;
+      deadline = searchDiagNow() + 8;
       return true;
     };
 
@@ -5184,12 +5200,12 @@
       };
       for (const book of (Array.isArray(category.books) ? category.books : [])) {
         addBookSource(book);
-        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
+        if (yieldDuringTreeWalk()) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
       }
       for (const child of (Array.isArray(category.categories) ? category.categories : [])) {
         const childSources = await collectAttachedSources(child);
         childSources.forEach(slug => result.add(slug));
-        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
+        if (yieldDuringTreeWalk()) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
       }
       return result;
     }
@@ -5209,12 +5225,12 @@
             const slug = [...childSources][0];
             if (!attachedDisplayNames.has(slug)) attachedDisplayNames.set(slug, childTitle);
           }
-          if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
+          if (yieldDuringTreeWalk()) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
         }
       }
       for (const child of children) {
         await collectAttachedDisplayNames(child);
-        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
+        if (yieldDuringTreeWalk()) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
       }
     }
 
@@ -5248,12 +5264,12 @@
           }
         }
         books.push(normalized);
-        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
+        if (yieldDuringTreeWalk()) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
       }
       const children = Array.isArray(category.categories) ? category.categories : [];
       for (const child of children) {
         await walkCategory(child, categorySource, categoryDatabase);
-        if (yieldDuringTreeWalk()) await new Promise(resolve => setTimeout(resolve, 0));
+        if (yieldDuringTreeWalk()) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
       }
     }
     await walkCategory(payload);
@@ -5269,6 +5285,17 @@
       if (!result.has(key)) result.set(key, book);
     });
     return [...result.values()];
+  }
+
+  async function deduplicateBooksAsync(books) {
+    const result = [], seen = new Set();
+    let work = 0, deadline = searchDiagNow() + 8;
+    for (const book of books) {
+      const key = book.bookUid || `${book.source}:${book.id ?? ''}:${book.type}:${book.bookId}`;
+      if (!seen.has(key)) { seen.add(key); result.push(book); }
+      if (++work % 128 === 0 && searchDiagNow() >= deadline) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
+    }
+    return result;
   }
 
   async function enrichCategoryPaths(books) {
@@ -12168,7 +12195,9 @@
     const currentSelection = getSelectedBookTypes();
     const selected = new Set(currentSelection.length ? currentSelection : savedSelectedBookTypes);
     const focusedType = el.typeFilterOptions.contains(document.activeElement) ? document.activeElement.value : null;
-    const types = [...new Set(combinedBooks().map(book => book.type).filter(Boolean))].sort(catalogCompare);
+    const uniqueTypes = new Set();
+    for (const book of combinedBooks()) if (book.type) uniqueTypes.add(book.type);
+    const types = [...uniqueTypes].sort(catalogCompare);
     el.typeFilter.replaceChildren();
     el.typeFilterOptions.replaceChildren();
     for (const type of types) {
