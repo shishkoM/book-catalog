@@ -95,13 +95,14 @@ test('per-book weak memos account overwritten values and release their counters 
   c.catalogHeavyScheduler.dispose();
 });
 
-test('sort and edition memos share the entry cap without retaining book keys strongly', () => {
+test('sort and edition weak memos are byte-budgeted as aggregate owners', () => {
   const c = runtime(), books = c.setBooks(Array.from({ length: 7000 }, (_, i) => ({ id: String(i), title: `Title ${i}`, author: 'Author' })));
   for (const book of books) { c.sortValue(book, 'title'); c.editionGroupKey(book); }
   assert.ok(c.memoStats().reduce((sum, stats) => sum + stats.entries, 0) > 20000);
   c.syncCatalogMemoryBudget();
   assert.ok(c.catalogMemoryBudget.stats().entries <= 20000);
-  assert.ok(c.memoStats().reduce((sum, stats) => sum + stats.entries, 0) <= 20000);
+  assert.ok(c.memoStats().reduce((sum, stats) => sum + stats.entries, 0) > 20000, 'weak entries are not independent cache owners');
+  assert.ok(c.catalogMemoryBudget.stats().bytes <= 128 * 1024 * 1024);
   assert.equal(c.sortValue(books[0], 'title'), 'Title 0');
   assert.ok(c.editionGroupKey(books[0]).includes('title 0'));
   c.catalogHeavyScheduler.dispose();

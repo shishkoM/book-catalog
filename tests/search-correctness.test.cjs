@@ -382,3 +382,37 @@ test('incremental text search narrows physical candidates and handles edits, bac
   const replacement = c.setBooks([{id:'new',title:'הלכה למעשה',type:'pdf'}]);
   assert.equal(c.filteredBooks(replacement,'הלכה למ').length,1, 'snapshot replacement invalidates candidates');
 });
+
+test('optimized Hebrew/ASCII normalization exactly matches the prior Unicode rules', () => {
+  const runtime = loadSearchRuntime({ extraExports: 'normalizeText,' });
+  const legacy = value => String(value ?? '').trim().normalize('NFKD')
+    .replace(/[\u0591-\u05c7]/g, '')
+    .replace(/[ךםןףץ]/g, letter => 'כמנפצ'['ךםןףץ'.indexOf(letter)])
+    .replace(/['"׳״.,;:()\[\]{}\-_/\\]+/g, ' ')
+    .replace(/\s+/g, ' ').trim().toLowerCase();
+  for (let cp = 0; cp <= 0x10ffff; cp += 119) {
+    const sample = '  אֶבך-\t' + String.fromCodePoint(cp) + ' / ΣὈΣ \n';
+    assert.equal(runtime.normalizeText(sample), legacy(sample), 'code point ' + cp);
+  }
+  for (const sample of ['A b C_  D', 'ספרים. מלך / אבץ', 'א״ב-ג׳', 'ﬁ Ａ שׁ', 'א\u05b0\t/ ב']) {
+    assert.equal(runtime.normalizeText(sample), legacy(sample));
+  }
+});
+
+test('ordinary singleton editions remain original source rows while actual groups are isolated', async () => {
+  const runtime = loadSearchRuntime({ extraExports: 'groupCatalogEditionsAsync, catalogRowsMemoryBytes,' });
+  runtime.state.refreshSettings.showEditions = true;
+  const books = runtime.setBooks([
+    { id: 'a', title: 'יחיד', author: 'משה' },
+    { id: 'b', title: 'כפול', author: 'משה' },
+    { id: 'c', title: 'כפול', author: 'משה' }
+  ]);
+  const sync = runtime.groupCatalogEditions(books);
+  const asyncRows = await runtime.groupCatalogEditionsAsync(books, null);
+  for (const rows of [sync, asyncRows]) {
+    assert.equal(rows[0], books[0]);
+    assert.deepEqual(Array.from(rows[1]._editionGroup, book => book.id), ['b', 'c']);
+    assert.equal(books[1]._editionGroup, undefined);
+    assert.ok(runtime.catalogRowsMemoryBytes(rows) < 1500);
+  }
+});

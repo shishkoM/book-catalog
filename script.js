@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 261;
+  const BUILD_TRACKING_ID = 262;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -429,9 +429,19 @@
       catalogMemoryOwners.delete(key); evict();
     } });
   }
+  const catalogRowMemoryEstimates = new WeakMap();
   function catalogRowsMemoryBytes(rows, sourceCount = rows?.length || 0, viewKey = '') {
-    // Reference arrays and row shells, not a duplicate of catalogue book text.
-    return rows ? 256 + rows.length * 8 + (String(viewKey).endsWith('|flat') ? 0 : rows.length * 768 + sourceCount * 8) : 0;
+    if (!rows) return 0;
+    const cached = catalogRowMemoryEstimates.get(rows);
+    if (cached !== undefined) return cached;
+    let bytes = 256 + rows.length * 8;
+    for (const row of rows) {
+      // Raw singleton source rows are shared, not new row shells. Actual
+      // grouped rows own a shallow clone, membership and label arrays.
+      if (row?._editionGroup?.length) bytes += 768 + row._editionGroup.length * 8 + (row._repositoryLabels?.length || 0) * 8;
+    }
+    catalogRowMemoryEstimates.set(rows, bytes);
+    return bytes;
   }
   function syncCatalogMemoryBudget() {
     catalogMemorySyncPending = false;
@@ -448,7 +458,7 @@
     trackCatalogMemory('text:fields', searchFieldCache, fields.estimatedBytes, fields.entries, () => searchFieldCache.clear());
     for (const [key, memo] of [['memo:sort', sortCache], ['memo:author-title', authorTitleSetCache], ['memo:edition', editionGroupKeyCache]]) {
       const stats = memo.stats();
-      trackCatalogMemory(key, memo, stats.estimatedBytes, stats.entries, () => memo.clear());
+      trackCatalogMemory(key, memo, stats.estimatedBytes, stats.entries ? 1 : 0, () => memo.clear());
     }
     const owner = searchIndexCache, index = owner.index;
     trackCatalogMemory('index:search', index, index?.estimateMemoryBytes || 0, index ? 1 : 0,
@@ -2800,13 +2810,13 @@
   function* numericSearchCandidatePositions(books, query, scratch, useIndexes = true, providedIndex = undefined) {
     if (!useIndexes || !state.refreshSettings.indexesEnabled) return null;
     const index = providedIndex !== undefined ? providedIndex : state.refreshSettings.indexes?.search !== false && searchIndexCache.books === books &&
-      recordMatchesCatalogSnapshot(searchIndexCache.index, books) ? searchIndexCache.index : null;
+      recordMatchesCatalogSnapshot(searchIndexCache.index, books) && !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
     const plans = [];
     for (const clause of query.clauses) {
       if (clause.kind === 'not' || clause.kind === 'missing' ||
           (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) continue;
       const fieldOwner = clause.kind === 'field' && state.refreshSettings.indexes?.fieldSearch !== false ? fieldSearchIndexCaches.get(clause.field) : null;
-      if (fieldOwner?.books === books && recordMatchesCatalogSnapshot(fieldOwner.index, books)) {
+      if (fieldOwner?.books === books && recordMatchesCatalogSnapshot(fieldOwner.index, books) && !indexNeedsTitleRepair(fieldOwner.index, clause.field)) {
         const fieldIndex = fieldOwner.index, normalized = normalizeText(clause.value);
         let lists;
         if (Array.from(normalized).length < 3) {
@@ -3035,7 +3045,7 @@
     return rows;
   }
 
-  async function runExactSearch(generation) {
+  async function runExactSearch(generation, { useIndexes = false } = {}) {
     if (generation !== searchRunGeneration || !appliedSearchQuery) return;
     if (exactSearchPreparation?.generation === generation) return exactSearchPreparation.promise;
     const promise = (async () => {
@@ -3043,7 +3053,7 @@
       for (let attempt = 0; attempt < 6; attempt += 1) {
         if (generation !== searchRunGeneration || !appliedSearchQuery) return;
         const books = combinedBooks(), query = appliedSearchQuery;
-        const rows = await prepareExactSearchResults(books, query, generation);
+        const rows = await prepareExactSearchResults(books, query, generation, { useIndexes });
         if (generation !== searchRunGeneration) return;
         if (!rows) { await yieldCatalogThread(); continue; }
         searchDiagnostics.filterMs = searchDiagNow() - startedAt;
@@ -3113,10 +3123,38 @@
     // restore/build. The existing exact, cooperative path can show correct
     // results while startup's low-priority index warmup proceeds separately.
     // Subsequent searches use the numeric index as soon as it is ready.
-    const isFieldQuery = state.refreshSettings.indexes?.fieldSearch !== false &&
+    const fieldPlan = state.refreshSettings.indexes?.fieldSearch !== false &&
       (isFieldIndexOnlyQuery(appliedSearchQuery) || isMixedFieldTextIndexQuery(appliedSearchQuery));
+    const isFieldQuery = Boolean(fieldPlan);
     const readySearchIndex = searchIndexCache.books === cachedBooks && searchIndexCache.index &&
       indexRecordMatchesRelease(searchIndexCache.index, 'searchIndex', { log: false, books: cachedBooks });
+    if (fieldPlan) {
+      // An index is an accelerator, not a prerequisite for a correct result.
+      // Use whichever columns are already ready; never make the user wait for
+      // multiple serialized restores/builds or a short-posting sidecar.
+      const missing = fieldPlan.fields.filter(field => {
+        const owner = fieldSearchIndexCaches.get(field);
+        return owner?.books !== cachedBooks || !recordMatchesCatalogSnapshot(owner.index, cachedBooks) ||
+          indexNeedsTitleRepair(owner.index, field);
+      });
+      if (missing.length || !unfilteredViewCache.books || unfilteredViewCache.source !== cachedBooks ||
+          fieldPlan.clauses.some(clause => {
+            const index = fieldSearchIndexCaches.get(clause.field)?.index;
+            return Array.from(clause.value).length < 3 && !index?.shortPostingsComplete && !index?.shortQueries?.has(clause.value);
+          })) {
+        const result = await runExactSearch(generation, { useIndexes: true });
+        // The generation guard prevents stale keystrokes from enqueueing work.
+        if (missing.length && generation === searchRunGeneration && cachedBooks === combinedBooks() && !pluginSuspended) {
+          setTimeout(() => {
+            if (generation !== searchRunGeneration || searchInProgress || pluginSuspended || cachedBooks !== combinedBooks()) return;
+            void ensureRequestedFieldIndexes(missing, cachedBooks, generation).catch(error =>
+              diagLog('field_index_post_search_warmup_failed', { message: String(error?.message || error) }));
+          }, 0);
+        }
+        return result;
+      }
+      return runExactSearch(generation, { useIndexes: true });
+    }
     if (!isFieldQuery && !readySearchIndex) {
       // Prefer a valid, already persisted compact index instead of needlessly
       // rescanning every book. Bound the disk probe so a missing or slow record
@@ -3163,66 +3201,6 @@
         await delay(100);
         continue;
       }
-      // Field-qualified searches use an independent index for only the named
-      // column. This path never loads/decompresses the monolithic full-text index;
-      // ordinary text searches continue through the unchanged search index path.
-      const fieldQuery = state.refreshSettings.indexes?.fieldSearch !== false && isFieldIndexOnlyQuery(appliedSearchQuery);
-      if (fieldQuery) {
-        const fieldStartedAt = searchDiagNow();
-        const fieldIndexes = await ensureRequestedFieldIndexes(fieldQuery.fields, books, generation);
-        if (generation !== searchRunGeneration || !appliedSearchQuery) return;
-        if (fieldIndexes.length !== fieldQuery.fields.length || fieldIndexes.some(index => !index || index.bookCount !== combinedBooks().length)) return runExactSearch(generation);
-        for (const clause of fieldQuery.clauses) {
-          const index = fieldIndexes.find(item => item.field === clause.field);
-          const shortReady = await ensureFieldShortQuery(clause.field, books, index, clause.value, generation);
-          if (generation !== searchRunGeneration || !appliedSearchQuery) return;
-          if (shortReady === false) { await delay(50); continue; }
-        }
-        // Field searches also need the already sorted/grouped base view. Without
-        // it, broad one-character repository/type queries fall through to a full
-        // candidate sort + edition regroup, which can take minutes for a large
-        // catalogue. Join the same persisted-view restore used by startup.
-        {
-          const baseReady = await ensureShortQueryBaseView(books);
-          if (generation !== searchRunGeneration || !appliedSearchQuery) return;
-          if (!baseReady) { await delay(50); continue; }
-        }
-        searchDiagnostics.indexMs = searchDiagNow() - fieldStartedAt;
-        if (activeSearchLog) { activeSearchLog.indexWaitMs = searchDiagnostics.indexMs; activeSearchLog.indexReady = true; activeSearchLog.indexBookCount = books.length; }
-        diagLog('field_index_wait_complete', { fields: fieldQuery.fields, searchId: activeSearchLog?.id, elapsedMs: +searchDiagnostics.indexMs.toFixed(3), catalogueBooks: books.length });
-        if (await completeIndexedSearch(books, generation)) return;
-        continue;
-      }
-      const mixedQuery = state.refreshSettings.indexes?.fieldSearch !== false && isMixedFieldTextIndexQuery(appliedSearchQuery);
-      if (mixedQuery) {
-        const mixedStartedAt = searchDiagNow();
-        const fieldIndexes = await ensureRequestedFieldIndexes(mixedQuery.fields, books, generation);
-        if (generation !== searchRunGeneration || !appliedSearchQuery) return;
-        if (fieldIndexes.length !== mixedQuery.fields.length || fieldIndexes.some(index => !index || index.bookCount !== combinedBooks().length)) return runExactSearch(generation);
-        for (const clause of mixedQuery.clauses) {
-          const index = fieldIndexes.find(item => item.field === clause.field);
-          const shortReady = await ensureFieldShortQuery(clause.field, books, index, clause.value, generation);
-          if (generation !== searchRunGeneration || !appliedSearchQuery) return;
-          if (shortReady === false) { await delay(50); continue; }
-        }
-        const baseReady = await ensureShortQueryBaseView(books);
-        if (generation !== searchRunGeneration || !appliedSearchQuery) return;
-        if (!baseReady) { await delay(50); continue; }
-        searchDiagnostics.indexMs = searchDiagNow() - mixedStartedAt;
-        if (activeSearchLog) {
-          activeSearchLog.indexWaitMs = searchDiagnostics.indexMs;
-          activeSearchLog.indexReady = true;
-          activeSearchLog.indexBookCount = books.length;
-          activeSearchLog.indexStrategy = 'field-index-only-for-mixed-text';
-        }
-        diagLog('mixed_field_text_index_wait_complete', {
-          fields: mixedQuery.fields, searchId: activeSearchLog?.id,
-          elapsedMs: +searchDiagnostics.indexMs.toFixed(3),
-          catalogueBooks: books.length, fullTextIndexRequired: false
-        });
-        if (await completeIndexedSearch(books, generation)) return;
-        continue;
-      }
       let ensuredIndex = null;
       try {
         const cacheBefore = searchIndexCache;
@@ -3231,7 +3209,13 @@
           : cacheBefore?.promise ? 'restore-or-build-in-progress' : persistedSearchIndexLoaded ? 'restore-or-build-needed' : 'storage-load-needed';
         const indexStartedAt = searchDiagNow();
         const shortOnly = canUsePartialSearchIndex(appliedSearchQuery);
-        ensuredIndex = await ensureSearchIndex(books, { shortOnly });
+        const pendingIndex = ensureSearchIndex(books, { shortOnly });
+        const indexTimeout = Symbol('index-timeout');
+        ensuredIndex = await Promise.race([pendingIndex, delay(300).then(() => indexTimeout)]);
+        if (ensuredIndex === indexTimeout) {
+          void pendingIndex.catch(error => diagLog('search_background_restore_failed', { message: String(error?.message || error) }));
+          return runExactSearch(generation, { useIndexes: true });
+        }
         if (!ensuredIndex && searchIndexCache.invalidForBooks === books) return runExactSearch(generation);
         const indexElapsed = searchDiagNow() - indexStartedAt;
         if (generation === searchRunGeneration) {
@@ -3261,9 +3245,9 @@
       // one/two-character queries; a cold 3+ character query could therefore
       // fall through to a 254k-book compatibility scan (20+ seconds).
       if (needsPartialSearchBaseView(appliedSearchQuery) && searchIndexCache.books === currentBooks && searchIndexCache.index?.partial) {
-        const baseReady = await ensureShortQueryBaseView(currentBooks);
+        const baseReady = unfilteredViewCache.source === currentBooks && unfilteredViewCache.key === unfilteredViewKey() && unfilteredViewCache.books;
         if (generation !== searchRunGeneration || !appliedSearchQuery) return;
-        if (!baseReady) { await delay(50); continue; }
+        if (!baseReady) return runExactSearch(generation, { useIndexes: true });
       }
       if (searchIndexCache.books === currentBooks && searchIndexCache.index) {
         if (await completeIndexedSearch(currentBooks, generation)) return;
@@ -9813,8 +9797,17 @@
     // Bottom-up stable merge sort, yielding after a bounded number of comparisons
     // rather than after an entire O(n) merge pass. This is the key to avoiding
     // multi-second UI stalls on large catalogues.
+    const initialRun = 256;
+    for (let start = 0; start < decorated.length; start += initialRun) {
+      const run = decorated.slice(start, start + initialRun).sort(compare);
+      for (let i = 0; i < run.length; i++) decorated[start + i] = run[i];
+      if ((start + initialRun) % CATALOG_PREPARE_CHUNK === 0) {
+        await catalogTaskCheckpoint(task, false);
+        if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
+      }
+    }
     let source = decorated, target = new Array(decorated.length);
-    for (let width = 1; width < source.length; width *= 2) {
+    for (let width = initialRun; width < source.length; width *= 2) {
       let work = 0;
       for (let left = 0; left < source.length; left += width * 2) {
         const mid = Math.min(left + width, source.length);
@@ -9851,53 +9844,67 @@
     return ordered;
   }
 
+  function appendCatalogGroup(book, groupedMode, result, groups, owned) {
+    const special = groupedMode ? authorTitleSetGroup(book) : null;
+    const key = book?._personalFolderGroupKey || (groupedMode ? editionGroupKey(book, special) : '');
+    if (!key) { result.push(groupedMode ? book : flatCatalogRow(book)); return; }
+    const existing = groups.get(key);
+    if (existing) {
+      if (!existing.members) {
+        const first = result[existing.index];
+        existing.members = [first, book];
+        const grouped = { ...first, _editionGroup: existing.members };
+        owned.add(grouped);
+        result[existing.index] = grouped;
+      } else existing.members.push(book);
+      return;
+    }
+    const title = bookDisplayTitle(book), normalizedTitle = normalizedEditionTitle(title);
+    const needsShell = Boolean(book?._personalFolderGroupTitle || special || normalizedTitle !== title);
+    const entry = { index: result.length, members: null };
+    groups.set(key, entry);
+    if (!needsShell) { result.push(book); return; }
+    const grouped = { ...book, _editionGroup: [book] };
+    if (book?._personalFolderGroupTitle) {
+      grouped._editionKind = 'personal-folder';
+      grouped.displayTitle = grouped._groupDisplayTitle = book._personalFolderGroupTitle;
+    } else if (special) {
+      grouped._editionKind = special.kind;
+      grouped.displayTitle = grouped._groupDisplayTitle = special.title;
+    } else grouped._groupDisplayTitle = normalizedTitle;
+    entry.members = grouped._editionGroup;
+    owned.add(grouped);
+    result.push(grouped);
+  }
+
+  function finalizeCatalogGroup(book, owned) {
+    if (!book._editionGroup?.length) return book;
+    const row = owned.has(book) ? book : { ...book, _editionGroup: [...book._editionGroup] };
+    row._repositoryLabels = uniqueRepositoryLabels(row._editionGroup);
+    return row;
+  }
+
   async function groupCatalogEditionsAsync(sorted, generation, isCurrent = () => true, task = null) {
     if (!task) return runCatalogHeavyTask(`view:group:${++catalogHeavySequence}`,
       owned => groupCatalogEditionsAsync(sorted, generation, isCurrent, owned), { optional: false, priority: 10, isCurrent })
       .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
     const groupedMode = state.refreshSettings.showEditions !== false;
     const stillCurrent = () => groupedMode === (state.refreshSettings.showEditions !== false) && isCurrent() && (generation == null || generation === renderGeneration);
-    const result = [], groups = new Map();
-    for (let i = 0; i < sorted.length; i += 1) {
-      const book = sorted[i];
-      const special = !groupedMode ? null : authorTitleSetGroup(book);
-      const key = book?._personalFolderGroupKey || (!groupedMode ? '' : editionGroupKey(book, special));
-      if (!key) result.push(groupedMode ? book : flatCatalogRow(book));
-      else {
-        const existing = groups.get(key);
-        if (!existing) {
-          const grouped = { ...book, _editionGroup: [book] };
-          if (book?._personalFolderGroupTitle) { grouped._editionKind = 'personal-folder'; grouped.displayTitle = book._personalFolderGroupTitle; grouped._groupDisplayTitle = book._personalFolderGroupTitle; }
-          else if (special) { grouped._editionKind = special.kind; grouped.displayTitle = special.title; grouped._groupDisplayTitle = special.title; }
-          else if (normalizedEditionTitle(bookDisplayTitle(book)) !== bookDisplayTitle(book)) grouped._groupDisplayTitle = normalizedEditionTitle(bookDisplayTitle(book));
-          groups.set(key, { index: result.length, books: grouped._editionGroup, special });
-          result.push(grouped);
-        } else {
-          existing.books.push(book);
-          const grouped = result[existing.index];
-          grouped._editionGroup = existing.books;
-          if (grouped._personalFolderGroupTitle) { grouped._editionKind = 'personal-folder'; grouped.displayTitle = grouped._personalFolderGroupTitle; grouped._groupDisplayTitle = grouped._personalFolderGroupTitle; }
-          else if (existing.special) { grouped._editionKind = existing.special.kind; grouped.displayTitle = existing.special.title; grouped._groupDisplayTitle = existing.special.title; }
-        }
-      }
+    const result = [], groups = new Map(), owned = new WeakSet();
+    for (let i = 0; i < sorted.length; i++) {
+      appendCatalogGroup(sorted[i], groupedMode, result, groups, owned);
       if (i && i % CATALOG_PREPARE_CHUNK === 0) {
         await catalogTaskCheckpoint(task, false);
         if (!stillCurrent()) return null;
       }
     }
-    const finalized = new Array(result.length);
     for (let start = 0; start < result.length; start += CATALOG_PREPARE_CHUNK) {
       const end = Math.min(start + CATALOG_PREPARE_CHUNK, result.length);
-      for (let i = start; i < end; i += 1) {
-        const book = result[i];
-        finalized[i] = book._editionGroup?.length
-          ? { ...book, _editionGroup: [...book._editionGroup], _repositoryLabels: uniqueRepositoryLabels(book._editionGroup) }
-          : book;
-      }
+      for (let i = start; i < end; i++) result[i] = finalizeCatalogGroup(result[i], owned);
       if (end < result.length) await catalogTaskCheckpoint(task, false);
       if (!stillCurrent()) return null;
     }
-    return finalized;
+    return result;
   }
 
   async function renderInitialCatalogAsync(generation, allBooks, viewKey) {
@@ -12135,11 +12142,14 @@
   function numericId(value) { const result = Number(value); return Number.isInteger(result) && result >= 0 ? result : null; }
   function clean(value) { return value === null || value === undefined ? '' : String(value).trim(); }
   function normalizeText(value) {
-    return clean(value).normalize('NFKD')
-      .replace(/[\u0591-\u05c7]/g, '')
-      .replace(/[ךםןףץ]/g, letter => 'כמנפצ'['ךםןףץ'.indexOf(letter)])
-      .replace(/['\"׳״.,;:()\[\]{}\-_/\\]+/g, ' ')
-      .replace(/\s+/g, ' ').trim().toLowerCase();
+    // ASCII and unpointed Hebrew are already NFKD-stable. Keep the full
+    // Unicode fallback for compatibility characters, marks and other scripts.
+    let text = clean(value);
+    if (/[^\x00-\x7f\u05d0-\u05ea]/.test(text)) {
+      text = text.normalize('NFKD').replace(/[\u0591-\u05c7]/g, '');
+    }
+    return text.replace(/[ךםןףץ]/g, letter => 'כמנפצ'['ךםןףץ'.indexOf(letter)])
+      .replace(/['"׳״.,;:()\[\]{}\-_/\\\s]+/g, ' ').trim().toLowerCase();
   }
   function normalizeAuthorKey(value) {
     const original = normalizeText(value);
@@ -12233,31 +12243,11 @@
     return key;
   }
   function groupCatalogEditions(books) {
-    const result = [], groups = new Map();
-    for (const book of books || []) {
-      const special = state.refreshSettings.showEditions === false ? null : authorTitleSetGroup(book);
-      const key = book?._personalFolderGroupKey || (state.refreshSettings.showEditions === false ? '' : editionGroupKey(book, special));
-      if (!key) { result.push(book); continue; }
-      const existing = groups.get(key);
-      if (!existing) {
-        const grouped = { ...book, _editionGroup: [book] };
-        if (book?._personalFolderGroupTitle) { grouped.displayTitle = book._personalFolderGroupTitle; grouped._groupDisplayTitle = book._personalFolderGroupTitle; grouped._editionKind = 'personal-folder'; }
-        else if (special) { grouped._editionKind = special.kind; grouped.displayTitle = special.title; grouped._groupDisplayTitle = special.title; }
-        else if (normalizedEditionTitle(bookDisplayTitle(book)) !== bookDisplayTitle(book)) grouped._groupDisplayTitle = normalizedEditionTitle(bookDisplayTitle(book));
-        groups.set(key, { index: result.length, books: grouped._editionGroup, special });
-        result.push(grouped);
-        continue;
-      }
-      existing.books.push(book);
-      const grouped = result[existing.index];
-      grouped._editionGroup = existing.books;
-      if (grouped._personalFolderGroupTitle) { grouped._editionKind = 'personal-folder'; grouped.displayTitle = grouped._personalFolderGroupTitle; grouped._groupDisplayTitle = grouped._personalFolderGroupTitle; }
-      else if (existing.special) { grouped._editionKind = existing.special.kind; grouped.displayTitle = existing.special.title; grouped._groupDisplayTitle = existing.special.title; }
-    }
-    return result.map(book => {
-      if (!book._editionGroup?.length) return book;
-      return { ...book, _editionGroup: [...book._editionGroup], _repositoryLabels: uniqueRepositoryLabels(book._editionGroup) };
-    });
+    const result = [], groups = new Map(), owned = new WeakSet();
+    const groupedMode = state.refreshSettings.showEditions !== false;
+    for (const book of books || []) appendCatalogGroup(book, groupedMode, result, groups, owned);
+    for (let i = 0; i < result.length; i++) result[i] = finalizeCatalogGroup(result[i], owned);
+    return result;
   }
 
   let repositoryRankSource = null;
@@ -12296,7 +12286,7 @@
       haystack = normalizeText([bookDisplayTitle(book), book.extraTitles, book.author, book.additionalAuthors,
         book.topics, book.repository, repositoryLabel(book), book.serialNumber, book.publisher,
         book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type), book.note].join(' '));
-      searchCache.set(book, haystack);
+      if (coldQueryDocBytes + haystack.length * 2 + 32 > COLD_QUERY_DOC_LIMIT) searchCache.set(book, haystack);
     }
     const cost = haystack.length * 2 + 32; // string and weak-entry overhead
     if (coldQueryDocBytes + cost <= COLD_QUERY_DOC_LIMIT) {
@@ -12629,14 +12619,17 @@
     return compareRepositorySortInfo(repositorySortInfo(a), repositorySortInfo(b));
   }
   function repositorySortInfo(book) {
-    const ranks = repositoryRanks();
-    let rank = Number.MAX_SAFE_INTEGER;
-    const editions = book?._editionGroup?.length ? book._editionGroup : [book];
-    for (const item of editions) {
-      const value = ranks.get(repositoryKey(item));
+    const ranks = repositoryRanks(), label = repositoryKey(book);
+    const editions = book?._editionGroup;
+    if (!editions?.length) return { rank: ranks.get(label) ?? Number.MAX_SAFE_INTEGER, label, firstLabel: label };
+    let rank = Number.MAX_SAFE_INTEGER, firstLabel = '';
+    for (let i = 0; i < editions.length; i++) {
+      const itemLabel = editions[i] === book ? label : repositoryKey(editions[i]);
+      if (i === 0) firstLabel = itemLabel;
+      const value = ranks.get(itemLabel);
       if (value !== undefined && value < rank) rank = value;
     }
-    return { rank, label: repositoryKey(book), firstLabel: repositoryKey(editions[0]) };
+    return { rank, label, firstLabel };
   }
   function compareRepositorySortInfo(a, b) {
     return a.rank - b.rank || naturalCollator.compare(a.label, b.label);
@@ -12988,22 +12981,26 @@
       .replace(/(?:sqlite3?|db)$/u, '');
   }
 
+  // Database identities repeat across hundreds of thousands of rows. Cache
+  // only the pure string classification, never a mutable source/book object.
+  const canonicalDatabaseLabels = new Map();
   function canonicalAttachedDatabaseLabel(...values) {
-    const candidates = values.flat().filter(value => value !== null && value !== undefined).map(clean).filter(Boolean);
-    for (const candidate of candidates) {
-      const key = compactDatabaseIdentity(candidate);
-      if (
-        /^(?:otzaria)?userbooks$/u.test(key) ||
-        /^(?:otzaria)?userbox$/u.test(key) ||
-        /^(?:אוצריא)?userbooks$/u.test(key) ||
-        /^(?:אוצריא)?userbox$/u.test(key)
-      ) return 'אוצריא אישי';
-      if (
-        key.includes('otzaryaunofficialbooks') ||
-        key.includes('otzariaunofficialbooks') ||
-        key.includes('unofficialbooks') ||
-        (key.includes('מאגרספריםלארשמי') || key.includes('מאגרספריםלארשמי'))
-      ) return 'אוצריא - מאגר ספרים לא רשמי';
+    const candidates = values.flat();
+    for (const value of candidates) {
+      const candidate = clean(value);
+      if (!candidate) continue;
+      let label = canonicalDatabaseLabels.get(candidate);
+      if (label === undefined) {
+        const key = compactDatabaseIdentity(candidate);
+        label = /^(?:otzaria)?(?:userbooks|userbox)$/u.test(key) ||
+          /^(?:אוצריא)?(?:userbooks|userbox)$/u.test(key) ? 'אוצריא אישי' :
+          key.includes('unofficialbooks') || key.includes('מאגרספריםלארשמי') ? 'אוצריא - מאגר ספרים לא רשמי' : '';
+        if (candidate.length <= 512) {
+          if (canonicalDatabaseLabels.size >= 512) canonicalDatabaseLabels.delete(canonicalDatabaseLabels.keys().next().value);
+          canonicalDatabaseLabels.set(candidate, label);
+        }
+      }
+      if (label) return label;
     }
     return '';
   }
@@ -13023,13 +13020,20 @@
   function repositoryLabel(book) {
     const explicit = clean(book?.repository);
     const source = normalizeBookSource(book);
-    const database = book?.attachedDatabase || normalizeAttachedDatabase(book) || {};
-    const candidates = attachedDatabaseCandidates(book, database);
-    const canonical = canonicalAttachedDatabaseLabel(candidates);
+    if (source === 'user') return 'אוצריא אישי';
+    // Most rows have only a repository string, not attached database
+    // metadata. Skip building candidate arrays for those rows, but retain
+    // all canonical aliases and precedence for attached databases.
+    const simple = source !== 'attached' && !book?._database && !book?.database &&
+      !book?.attachedDatabase && !book?.sourceDatabase && !book?.repositoryMetadata &&
+      !book?.databaseName && !book?.database_name && !book?.databaseFile && !book?.database_file &&
+      !book?.libraryName && !book?.library_name && !extractAttachedSlug(book);
+    const database = simple ? null : book?.attachedDatabase || normalizeAttachedDatabase(book) || {};
+    const canonical = simple ? canonicalAttachedDatabaseLabel(explicit) :
+      canonicalAttachedDatabaseLabel(attachedDatabaseCandidates(book, database));
 
     // The source marker is authoritative for the personal library; attached
     // databases use their metadata/slug, not whichever raw filename is present.
-    if (source === 'user') return 'אוצריא אישי';
     if (canonical === 'אוצריא אישי') return canonical;
     if (canonical) {
       return /^אוצריא\s*[-–—:：]/u.test(canonical)
