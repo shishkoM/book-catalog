@@ -524,6 +524,8 @@
     trackCatalogMemory('text:cold-query', coldOwner, coldQueryDocBytes, 1,
       () => { if (coldQueryDocs === coldOwner) clearColdQueryDocuments(); });
     trackCatalogMemory('text:fields', searchFieldCache, fields.estimatedBytes, fields.entries, () => searchFieldCache.clear());
+    const editionTitles = editionTitleCache.stats();
+    trackCatalogMemory('text:edition-title', editionTitleCache, editionTitles.estimatedBytes, editionTitles.entries ? 1 : 0, () => editionTitleCache.clear());
     const authorKeys = authorKeyCache.stats();
     trackCatalogMemory('text:author-key', authorKeyCache, authorKeys.estimatedBytes, authorKeys.entries ? 1 : 0, () => authorKeyCache.clear());
     for (const [key, memo] of [['memo:sort', sortCache], ['memo:author-title', authorTitleSetCache], ['memo:edition', editionGroupKeyCache]]) {
@@ -9945,13 +9947,13 @@
       .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
     task.accountMemory?.(books.length * 320);
     const factor = direction === 'desc' ? -1 : 1;
-    const decorated = new Array(books.length);
+    const decorated = new Array(books.length), repositoryMemo = new Map();
     for (let start = 0; start < books.length; start += CATALOG_PREPARE_CHUNK) {
       const end = Math.min(start + CATALOG_PREPARE_CHUNK, books.length);
       for (let i = start; i < end; i += 1) {
         const book = books[i];
         const title = catalogSortTitle(book);
-        decorated[i] = decorateCatalogSortRow(book, i, key, title);
+        decorated[i] = decorateCatalogSortRow(book, i, key, title, repositoryMemo);
       }
       if (end < books.length) await catalogTaskCheckpoint(task, false);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
@@ -10053,6 +10055,21 @@
       .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
     const groupedMode = state.refreshSettings.showEditions !== false;
     const stillCurrent = () => groupedMode === (state.refreshSettings.showEditions !== false) && isCurrent() && (generation == null || generation === renderGeneration);
+    if (!groupedMode) {
+      // For ordinary physical rows, flattening is just a bounded copy.
+      // Folder placeholders and legacy grouped rows still use the full path.
+      let ordinary = true;
+      for (let i = 0; i < sorted.length; i++) {
+        const book = sorted[i];
+        if (book?._personalFolderGroupKey || book?._editionGroup || book?._editionKind ||
+            book?._groupDisplayTitle || book?._repositoryLabels) { ordinary = false; break; }
+        if ((i + 1) % CATALOG_PREPARE_CHUNK === 0) {
+          await catalogTaskCheckpoint(task, false);
+          if (!stillCurrent()) return null;
+        }
+      }
+      if (ordinary && stillCurrent()) return sorted.slice();
+    }
     const result = [], groups = new Map(), owned = new WeakSet();
     for (let i = 0; i < sorted.length; i++) {
       appendCatalogGroup(sorted[i], groupedMode, result, groups, owned);
@@ -12373,6 +12390,7 @@
     let title = clean(value);
     // These catalogue annotations describe notes attached to a work, not a
     // different work. Keep the original title on each edition record.
+    if (!title.startsWith('הערות')) return title;
     title = title.replace(/^\s*(?:הערות\s+בא[וּו]?תיות\s+על|הערות\s+במספרים\s+על|הערות\s+על)\s*/u, '');
     return clean(title);
   }
@@ -12386,11 +12404,25 @@
   // Derived edition keys are expensive to normalize for hundreds of thousands of records.
   // Cache by book object and discard the cache whenever catalogue data are invalidated.
   let editionGroupKeyCache = createCatalogWeakMemo('memo:edition');
+  const editionTitleCache = createSearchTextCache(1024, 128 * 1024);
+  function normalizedEditionKeyTitle(raw) {
+    let title = editionTitleCache.get(raw);
+    if (title === undefined) {
+      title = normalizeText(titleSortValue(normalizedEditionTitle(raw)));
+      editionTitleCache.set(raw, title);
+    }
+    return title;
+  }
   function authorTitleSetGroup(book) {
     if (!book || typeof book !== 'object') return null;
     if (authorTitleSetCache.has(book)) return authorTitleSetCache.get(book);
+    const rawPath = clean(book.path || book.categoryPath || '');
+    // For NFKD-stable ASCII/unpointed Hebrew, a required word cannot be
+    // introduced by normalization. Do not allocate a negative memo entry
+    // for ordinary catalogue books. Unusual Unicode follows the exact path.
+    if (!/גאוני[מם]/u.test(rawPath) && !/[^\x00-\x7f\u05d0-\u05ea]/u.test(rawPath)) return null;
     const result = computeAuthorTitleSetGroup(book);
-    authorTitleSetCache.set(book, result);
+    if (result) authorTitleSetCache.set(book, result);
     return result;
   }
   const UNOFFICIAL_LETTER_PATH = normalizeText('שו״ת גאונים איגרות');
@@ -12420,7 +12452,7 @@
     else if (special) key = special.key;
     else {
       const author = normalizeAuthorKey(book?.author);
-      const title = normalizeText(titleSortValue(normalizedEditionTitle(bookDisplayTitle(book))));
+      const title = normalizedEditionKeyTitle(bookDisplayTitle(book));
       key = title && author ? `title:${title}\u0000${author}` : '';
     }
     editionGroupKeyCache.set(book, key);
@@ -12467,14 +12499,16 @@
       // Normalizing the whole document once is dramatically cheaper for
       // uncached full-catalogue searches than 15 field-cache lookups per book.
       // Field-qualified searches continue using their own normalized cache.
-      const fields = [bookDisplayTitle(book), book.extraTitles, book.author, book.additionalAuthors,
-        book.topics, book.repository, repositoryLabel(book), book.serialNumber, book.publisher,
-        book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type)];
+      const lead = [bookDisplayTitle(book), book.extraTitles].join(' ');
+      const shared = [book.author, book.additionalAuthors, book.topics, book.repository, repositoryLabel(book)].join(' ');
+      const tail = [book.serialNumber, book.publisher, book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type)].join(' ');
       const note = book.note;
-      if (typeof note === 'string' && note.length >= 64) {
-        const head = normalizeText(fields.join(' ')), tail = normalizedSearchValue(note);
-        haystack = head && tail ? head + ' ' + tail : head || tail;
-      } else { fields.push(note); haystack = normalizeText(fields.join(' ')); }
+      // Metadata repeats heavily across editions. Reuse only pure string
+      // normalization of the repeated middle, using the existing bounded
+      // field cache; unique serial/path strings remain uncached.
+      const parts = [normalizeText(lead), normalizedSearchValue(shared), normalizeText(tail),
+        typeof note === 'string' ? normalizedSearchValue(note) : normalizeText([note].join(' '))];
+      haystack = parts.filter(Boolean).join(' ');
       if (coldQueryDocBytes + haystack.length * 2 + 32 > COLD_QUERY_DOC_LIMIT) searchCache.set(book, haystack);
     }
     const cost = haystack.length * 2 + 32; // string and weak-entry overhead
@@ -12706,7 +12740,13 @@
       } else {
         const fieldValue = advancedFieldValue(book, clause.field);
         if (range) {
-          if (!(fieldValue.match(/\d{3,4}/g) || []).some(year => Number(year) >= range[0] && Number(year) <= range[1])) return false;
+          // Most catalogue years are a single decimal year. Avoid allocating
+          // a regex match array and callback for every record in these scans.
+          const simpleYear = fieldValue.length >= 3 && fieldValue.length <= 4 && /^[0-9]+$/.test(fieldValue);
+          if (simpleYear) {
+            const year = Number(fieldValue);
+            if (year < range[0] || year > range[1]) return false;
+          } else if (!(fieldValue.match(/\d{3,4}/g) || []).some(year => Number(year) >= range[0] && Number(year) <= range[1])) return false;
         } else if (!fieldValue.includes(clause.value)) return false;
       }
     }
@@ -12717,6 +12757,7 @@
     // A leading catalogue sequence number remains visible, but does not decide
     // the book's alphabetical position. Numbers elsewhere use Explorer-style
     // natural comparison (2 before 10).
+    if (!/^[0-9\s\u200e\u200f\u202a-\u202e]/u.test(text)) return text;
     return text.replace(/^[\s\u200e\u200f\u202a-\u202e]*[0-9]+\s*[-_.:–—]?\s*/u, '').trim() || text;
   }
   function inferBookType(book, path = '') {
@@ -12831,13 +12872,24 @@
     return a.rank - b.rank || (a.label === b.label ? 0 : naturalCollator.compare(a.label, b.label));
   }
 
-  function decorateCatalogSortRow(book, index, key, title = catalogSortTitle(book)) {
+  function decorateCatalogSortRow(book, index, key, title = catalogSortTitle(book), repositoryMemo = null) {
     const primary = key === 'title' ? title : sortValue(book, key);
     const identity = clean(book.bookUid || book.uid || book.id);
     const titleBucket = languageSortBucket(title);
     return { book, index, primary, title, identity, titleBucket,
       primaryBucket: key === 'title' ? titleBucket : languageSortBucket(primary),
-      identityBucket: languageSortBucket(identity), repositorySort: repositorySortInfo(book) };
+      identityBucket: languageSortBucket(identity), repositorySort: repositoryMemo && !book?._editionGroup?.length
+        ? physicalRepositorySortInfo(book, repositoryMemo) : repositorySortInfo(book) };
+  }
+
+  function physicalRepositorySortInfo(book, memo) {
+    const label = repositoryKey(book);
+    let info = memo.get(label);
+    if (!info) {
+      info = { rank: repositoryRanks().get(label) ?? Number.MAX_SAFE_INTEGER, label, firstLabel: label };
+      if (memo.size < 512) memo.set(label, info);
+    }
+    return info;
   }
 
   function compareDecoratedCatalogRows(a, b, factor) {
@@ -12851,7 +12903,8 @@
 
   function sortBookList(books, key = 'title', direction = 'asc', inPlace = false) {
     const factor = direction === 'desc' ? -1 : 1;
-    const decorated = books.map((book, index) => decorateCatalogSortRow(book, index, key));
+    const repositoryMemo = new Map();
+    const decorated = books.map((book, index) => decorateCatalogSortRow(book, index, key, catalogSortTitle(book), repositoryMemo));
     decorated.sort((a, b) => compareDecoratedCatalogRows(a, b, factor));
     const result = decorated.map(item => item.book);
     if (inPlace) {
@@ -13206,7 +13259,7 @@
   // only the pure string classification, never a mutable source/book object.
   const canonicalDatabaseLabels = new Map();
   function canonicalAttachedDatabaseLabel(...values) {
-    const candidates = values.flat();
+    const candidates = values.length === 1 && !Array.isArray(values[0]) ? values : values.flat();
     for (const value of candidates) {
       const candidate = clean(value);
       if (!candidate) continue;
@@ -13250,7 +13303,7 @@
       !book?.databaseName && !book?.database_name && !book?.databaseFile && !book?.database_file &&
       !book?.libraryName && !book?.library_name && !extractAttachedSlug(book);
     const database = simple ? null : book?.attachedDatabase || normalizeAttachedDatabase(book) || {};
-    const canonical = simple ? canonicalAttachedDatabaseLabel(explicit) :
+    const canonical = simple ? (canonicalDatabaseLabels.get(explicit) ?? canonicalAttachedDatabaseLabel(explicit)) :
       canonicalAttachedDatabaseLabel(attachedDatabaseCandidates(book, database));
 
     // The source marker is authoritative for the personal library; attached

@@ -75,3 +75,18 @@ test('isolated long note normalization preserves cross-field phrases and Unicode
     assert.equal(c.bookSearchHaystack(book),expected);
   }
 });
+
+test('shared normalization preserves the entire document across metadata boundaries', () => {
+  const c=loadSearchRuntime({extraExports:'normalizeText, bookDisplayTitle, repositoryLabel, displayFileType,'});
+  const values=['', 'הַסֵּפֶר', 'ΣὈΣ', 'ＡＢＣ', 'ךםןףץ', '  /  ', 'א\u200fב', 'Straße', '\u0301α', 'א׳ ב', ' 123 ', null, 123];
+  for (let i=0;i<values.length;i++) for(let j=0;j<values.length;j++){
+    const book={id:i+':'+j,title:values[i],extraTitles:values[j],author:values[(i+2)%values.length],
+      additionalAuthors:values[(j+3)%values.length],topics:values[(i+j)%values.length],repository:'בדיקה',
+      serialNumber:values[j],publisher:values[i],printingPlace:values[j],printingYear:values[i],path:values[j],
+      type:'pdf',note:values[(i+4)%values.length]};
+    const expected=c.normalizeText([c.bookDisplayTitle(book),book.extraTitles,book.author,book.additionalAuthors,
+      book.topics,book.repository,c.repositoryLabel(book),book.serialNumber,book.publisher,book.printingPlace,
+      book.printingYear,book.path,book.type,c.displayFileType(book.type),book.note].join(' '));
+    assert.equal(c.bookSearchHaystack(book),expected);
+  }
+});

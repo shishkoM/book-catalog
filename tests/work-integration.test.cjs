@@ -97,7 +97,7 @@ test('per-book weak memos account overwritten values and release their counters 
 });
 
 test('sort and edition weak memos are byte-budgeted as aggregate owners', () => {
-  const c = runtime(), books = c.setBooks(Array.from({ length: 7000 }, (_, i) => ({ id: String(i), title: `Title ${i}`, author: 'Author' })));
+  const c = runtime(), books = c.setBooks(Array.from({ length: 11000 }, (_, i) => ({ id: String(i), title: `Title ${i}`, author: 'Author' })));
   for (const book of books) { c.sortValue(book, 'title'); c.editionGroupKey(book); }
   assert.ok(c.memoStats().reduce((sum, stats) => sum + stats.entries, 0) > 20000);
   c.syncCatalogMemoryBudget();
@@ -161,5 +161,16 @@ test('shared grouped search results charge only new arrays while the base remain
   c.catalogMemoryBudget.track('test:pressure',{bytes:128*1024*1024,entries:1});
   assert.ok(c.catalogMemoryBudget.stats().bytes<=128*1024*1024);
   assert.equal(c.filteredBooks(books,''),base,'memory pressure must not discard the current browsing model');
+  c.catalogHeavyScheduler.dispose();
+});
+
+test('ordinary titles avoid negative special-group memos without changing pointed-path grouping', () => {
+  const c=runtime();
+  for(let i=0;i<10000;i++) assert.equal(c.authorTitleSetGroup({path:'הלכות / שבת '+i}),null);
+  assert.equal(c.memoStats()[1].entries,0);
+  const book={path:'שו״ת גאונִים איגרות',repository:'unofficialbooks',author:'רבי ישראל'};
+  const special=c.authorTitleSetGroup(book);
+  assert.equal(special?.kind,'author-title-set');
+  assert.equal(c.authorTitleSetGroup(book),special);
   c.catalogHeavyScheduler.dispose();
 });

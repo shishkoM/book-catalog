@@ -96,6 +96,6 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
   finally {
     await fs.mkdir(path.dirname(path.resolve(options.output)), { recursive: true }); await fs.writeFile(options.output, JSON.stringify(report, null, 2));
     await browser.close(); await Promise.all(servers.map(server => server.close()));
-    console.log(JSON.stringify({ status: report.status, output: options.output, versions: report.results.map(row => ({ label: row.label, coldMedianMs: row.coldBootToPaintMs.median, warmMedianMs: row.warmBootToPaintMs.median, switchingMedianMs: Object.fromEntries(Object.entries(row.queries).map(([q, m]) => [q,m.switchingToPaintMs.median])) })) }));
+    console.log(JSON.stringify({ status: report.status, output: options.output, versions: report.results.map(row => ({ label: row.label, coldMedianMs: row.coldBootToPaintMs.median, warmMedianMs: row.warmBootToPaintMs.median, firstQueryMs: row.firstQuery?.elapsedMs, switchingMedianMs: Object.fromEntries(Object.entries(row.queries).map(([q, m]) => [q,m.switchingToPaintMs.median])) })) }));
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
