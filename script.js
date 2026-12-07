@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 265;
+  const BUILD_TRACKING_ID = 270;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -3063,13 +3063,33 @@
       return !words.length || !words.every(word => Array.from(word).length <= 2 && proofIndex.shortAnyBooks.has(word));
     }) } : query;
     const count = candidates?.length ?? books.length;
+    // Broad single-word scans with a partial index often match a repeated
+    // repository label. Do not allocate a full normalized document per book.
+    const sole = residual.clauses.length === 1 && residual.clauses[0].kind === 'text' ? searchClauseWords(residual.clauses[0]) : null;
+    const broadWord = count >= 20000 && sole?.length === 1 ? sole[0] : null;
+    const broadMatcher = broadWord ? compileRawWordMatcher(broadWord) : null;
+    // Choose the low-allocation route only when sampled candidates show
+    // that repository metadata is a common match. Other words benefit more
+    // from the existing reusable document cache. Sampling affects performance,
+    // never membership, and reads at most 64 records.
+    let useBroadVerifier = false;
+    if (broadMatcher) {
+      let hits = 0;
+      for (let sample = 0; sample < 64; sample++) {
+        const position = Math.floor(sample * count / 64);
+        const book = books[candidates ? candidates[position] : position];
+        if (broadMatcher.test(book.repository || '') || broadMatcher.test(repositoryLabel(book))) hits++;
+      }
+      useBroadVerifier = hits >= 8;
+    }
+    const verify = useBroadVerifier ? createBroadWordVerifier(broadMatcher, broadWord) : book => matchesAdvancedQuery(book, residual);
     let matches, matched = 0, deadline = searchDiagNow() + 8;
     if (history.exact) { matches = candidates; matched = matches.length; }
     else {
       const found = scratch.take(count);
       for (let i = 0; i < count; i++) {
         const position = candidates ? candidates[i] : i, book = books[position];
-        if (eligible(book) && matchesAdvancedQuery(book, residual)) found[matched++] = position;
+        if (eligible(book) && verify(book)) found[matched++] = position;
         if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
       }
       matches = found.subarray(0, matched);
@@ -3147,11 +3167,19 @@
     return { rows, grouped: Boolean(base), candidateCount: books.length, matchCount: rows.length, membership: 'streaming-budget-fallback' };
   }
 
+  function fastTitlePrefix(title, prefix, rawPrefix) {
+    // A stable title starting with an alphanumeric character requires no
+    // stripping or Unicode normalization before comparing a simple prefix.
+    if (rawPrefix && /^[a-z0-9\u05d0-\u05ea]/i.test(title) && !/[^\x00-\x7f\u05d0-\u05ea]/.test(title)) return rawPrefix.test(title);
+    return normalizedSearchValue(title).startsWith(prefix);
+  }
+
   function* prioritizeNumericSearchRows(rows, query) {
     if (query.clauses.length !== 1 || query.clauses[0].kind !== 'text') return rows;
     const prefix = normalizeText(query.clauses[0].value), leading = [], remaining = [];
+    const raw = compileRawWordMatcher(prefix), rawPrefix = raw ? new RegExp('^' + raw.source, 'i') : null;
     for (let i = 0; i < rows.length; i++) {
-      (normalizedSearchValue(bookDisplayTitle(rows[i])).startsWith(prefix) ? leading : remaining).push(rows[i]);
+      (fastTitlePrefix(bookDisplayTitle(rows[i]), prefix, rawPrefix) ? leading : remaining).push(rows[i]);
       if ((i + 1) % 768 === 0) yield;
     }
     const prioritized = leading.concat(remaining);
@@ -12809,6 +12837,31 @@
       contains(book.extraTitles) || contains(book.note) || contains(book.path) || contains(book.publisher) ||
       contains(book.printingPlace) || contains(book.printingYear) || contains(book.serialNumber) ||
       contains(book.type) || contains(displayFileType(book.type));
+  }
+  function createBroadWordVerifier(matcher, word) {
+    // Local, bounded memo for repeated catalogue metadata; never retains book
+    // objects or survives the query. Unique titles/path strings are not cached.
+    const test = value => {
+      const raw = value == null ? '' : String(value);
+      return matcher.test(raw) || (/[^\x00-\x7f\u05d0-\u05ea]/.test(raw) && normalizeText(raw).includes(word));
+    };
+    const repeated = new Map(); let units = 0;
+    const memo = value => {
+      const raw = value == null ? '' : String(value);
+      if (repeated.has(raw)) return repeated.get(raw);
+      const matched = test(raw);
+      if (repeated.size < 512 && units + raw.length <= 8192) { repeated.set(raw, matched); units += raw.length; }
+      return matched;
+    };
+    return book => {
+      const cached = coldQueryDocs.get(book) ?? searchCache.get(book);
+      if (cached !== undefined) return cached.includes(word);
+      return memo(book.repository) || memo(book.topics) || memo(book.author) ||
+        test(bookDisplayTitle(book)) || memo(book.additionalAuthors) || memo(book.note) ||
+        test(book.path) || memo(book.publisher) || memo(book.printingPlace) ||
+        memo(book.extraTitles) || memo(book.printingYear) || test(book.serialNumber) ||
+        memo(book.type) || memo(displayFileType(book.type)) || memo(repositoryLabel(book));
+    };
   }
   const advancedVerificationCache = new WeakMap();
   function matchesAdvancedQuery(book, parsedQuery) {

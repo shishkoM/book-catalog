@@ -54,9 +54,9 @@ jobs:
         run: |
           npm install --prefix .ci-deps --no-package-lock --ignore-scripts playwright@1.62.1
           .ci-deps/node_modules/.bin/playwright install --with-deps chromium
-      - name: Compare against Build 268
+      - name: Compare against Build 269
         run: |
-          node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --baseline-ref 787b5a8b2e7dd077a9cde40421a50e0818548ec6 ${{ matrix.mode == 'grouped' && '--grouped' || '' }} --output artifacts/search-${{ matrix.books }}-${{ matrix.mode }}.json
+          node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --baseline-ref 08fa7abd1abb73255b488611a6bbd823e57accb6 ${{ matrix.mode == 'grouped' && '--grouped' || '' }} --output artifacts/search-${{ matrix.books }}-${{ matrix.mode }}.json
       - name: Upload complete measured results
         if: always()
         uses: actions/upload-artifact@v4

@@ -117,3 +117,20 @@ test('cold mixed single words match the exact full document across fields and Un
     }
   }
 });
+
+test('broad query verifier and raw prefix agree with exact normalization on mixed metadata', () => {
+  const c=loadSearchRuntime({extraExports:'createBroadWordVerifier, compileRawWordMatcher, fastTitlePrefix, normalizeText, bookDisplayTitle,'});
+  const words=['אוצ','מלך','אב','abc','1','צ','הלכה'];
+  const values=['אוצר החכמה','ספר מֶלֶךְ','ךםןףץ','ＡＢＣ','a-b','a\u0301b','א״ב','אב','aΣ','123',null,42,' / הלכה','הלכה-א','\u200fהלכה'];
+  const fields=['title','author','additionalAuthors','topics','repository','extraTitles','note','path','publisher','printingPlace','printingYear','serialNumber','type'];
+  for(const raw of words) {
+    const word=c.normalizeText(raw), matcher=c.compileRawWordMatcher(word);
+    const verify=c.createBroadWordVerifier(matcher,word), prefix=new RegExp('^'+matcher.source,'i');
+    for(const field of fields) for(const value of values) {
+      const book={id:field+String(value),[field]:value};
+      assert.equal(verify({...book}),c.bookSearchHaystack(book).includes(word),field+': '+value+' / '+word);
+      const title=c.bookDisplayTitle(book);
+      assert.equal(c.fastTitlePrefix(title,word,prefix),c.normalizeText(title).startsWith(word),title+' / '+word);
+    }
+  }
+});

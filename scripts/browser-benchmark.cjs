@@ -22,7 +22,7 @@ function parseArgs() {
   return result;
 }
 const queries = ['הלכה', 'שנה:1900-1999', 'לא:נדירה', 'מאגר:בדיקה,הלכה', 'הלכה,מחבר:יעקב', 'מאגר:בדיקה ב,הלכה'];
-const mixedShortQueries = ['מאגר:בדיקה ב,א', 'מחבר:יעקב,ה', 'נושא:תורה,מ', 'שם:סדרה,א'];
+const mixedShortQueries = ['מאגר:בדיקה ב,א', 'מחבר:יעקב,ה', 'נושא:תורה,מ', 'שם:סדרה,א', 'בדי', 'בדיקה', 'א'];
 const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'ScriptDuration', 'LayoutDuration', 'RecalcStyleDuration', 'LayoutCount', 'RecalcStyleCount'].map(name => [name, Math.max(0, (after.metrics[name] || 0) - (before.metrics[name] || 0))]));
 (async () => {
   const options = parseArgs(), browser = await launch(), servers = [], versions = [];
