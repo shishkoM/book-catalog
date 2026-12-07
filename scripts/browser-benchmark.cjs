@@ -22,6 +22,7 @@ function parseArgs() {
   return result;
 }
 const queries = ['הלכה', 'שנה:1900-1999', 'לא:נדירה', 'מאגר:בדיקה,הלכה', 'הלכה,מחבר:יעקב', 'מאגר:בדיקה ב,הלכה'];
+const mixedShortQueries = ['מאגר:בדיקה ב,א', 'מחבר:יעקב,ה', 'נושא:תורה,מ', 'שם:סדרה,א'];
 const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'ScriptDuration', 'LayoutDuration', 'RecalcStyleDuration', 'LayoutCount', 'RecalcStyleCount'].map(name => [name, Math.max(0, (after.metrics[name] || 0) - (before.metrics[name] || 0))]));
 (async () => {
   const options = parseArgs(), browser = await launch(), servers = [], versions = [];
@@ -74,7 +75,15 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
               result.rows = switching.rows; result.ids = switching.ids;
               result.switching.push(switching.elapsedMs); result.repeat.push(repeat.elapsedMs); result.indexReady.push({ switching: switching.indexReady, repeat: repeat.indexReady });
             }
+            version.mixedShort = {};
+            for (const query of mixedShortQueries) { const result = await page.evaluate(query => __catalogTest.query(query), query);
+              version.mixedShort[query] = { ms: result.elapsedMs, rows: result.rows, digest: await page.evaluate(() => __catalogTest.resultDigest()) }; }
             const after = await cdp.sample(true);
+            await page.evaluate(() => __catalogTest.query(''));
+            version.related = {};
+            for (const [kind, value] of [['author', 'רבי יעקב הבודק'], ['topic', 'הלכה']]) {
+              version.related[kind] = await page.evaluate(([kind, value]) => __catalogTest.relatedLookup(kind, value), [kind, value]);
+            }
             version.resources = { timeDomain: cdp.timeDomain, wallMs: Date.now() - startedAt, before, after, deltas: metricDelta(before, after),
               observations: await page.evaluate(start => ({ longTasks: __host.longTasks.slice(start), heapSamples: __host.heapSamples, worker: __host.worker, layout: __catalogTest.snapshot().layout, mountedRows: __catalogTest.snapshot().mounted }), longTaskStart) };
           }
@@ -85,18 +94,20 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
     for (const version of versions) {
       const resources = version.resources;
       report.results.push({ label: version.label, source: version.server.metadata, coldBootToPaintMs: summary(version.cold), warmBootToPaintMs: summary(version.warm), bootRuns: version.bootRuns,
-        firstQuery: version.firstQuery, firstPassMs: version.firstPass, queries: Object.fromEntries(Object.entries(version.queries).map(([query, result]) => [query, { rows: result.rows, firstIds: result.ids, orderedPhysicalDigest: result.digest, switchingToPaintMs: summary(result.switching), repeatToPaintMs: summary(result.repeat), indexReady: result.indexReady }])),
+        firstQuery: version.firstQuery, firstPassMs: version.firstPass, mixedShort: version.mixedShort, related: version.related, queries: Object.fromEntries(Object.entries(version.queries).map(([query, result]) => [query, { rows: result.rows, firstIds: result.ids, orderedPhysicalDigest: result.digest, switchingToPaintMs: summary(result.switching), repeatToPaintMs: summary(result.repeat), indexReady: result.indexReady }])),
         resources: { ...resources, sampledMainHeapPeakBytes: Math.max(0, ...(resources?.observations.heapSamples || []).map(item => item.usedJSHeapSize)), longTaskDurationsMs: summary((resources?.observations.longTasks || []).map(item => item.duration)) } });
     }
     report.resultAgreement = report.results.length < 2 ? null : queries.every(query => {
       const [a, b] = report.results.map(version => version.queries[query]); return a.rows === b.rows && a.orderedPhysicalDigest === b.orderedPhysicalDigest && JSON.stringify(a.firstIds) === JSON.stringify(b.firstIds);
     });
+    if (report.results.length === 2 && mixedShortQueries.some(q => report.results[0].mixedShort[q].digest !== report.results[1].mixedShort[q].digest)) throw new Error('Mixed short query result mismatch');
+    if (report.results.length === 2 && ['author', 'topic'].some(kind => report.results[0].related[kind].digest !== report.results[1].related[kind].digest)) throw new Error('Related lookup result mismatch');
     if (report.resultAgreement === false) throw new Error('Compared versions produced different result rows/leading IDs');
     report.status = 'passed';
   } catch (error) { report.status = 'failed'; report.error = error.stack || error.message; throw error; }
   finally {
     await fs.mkdir(path.dirname(path.resolve(options.output)), { recursive: true }); await fs.writeFile(options.output, JSON.stringify(report, null, 2));
     await browser.close(); await Promise.all(servers.map(server => server.close()));
-    console.log(JSON.stringify({ status: report.status, output: options.output, versions: report.results.map(row => ({ label: row.label, coldMedianMs: row.coldBootToPaintMs.median, warmMedianMs: row.warmBootToPaintMs.median, firstQueryMs: row.firstQuery?.elapsedMs, firstPassMs: row.firstPassMs, switchingMedianMs: Object.fromEntries(Object.entries(row.queries).map(([q, m]) => [q,m.switchingToPaintMs.median])) })) }));
+    console.log(JSON.stringify({ status: report.status, output: options.output, versions: report.results.map(row => ({ label: row.label, coldMedianMs: row.coldBootToPaintMs.median, warmMedianMs: row.warmBootToPaintMs.median, firstQueryMs: row.firstQuery?.elapsedMs, firstPassMs: row.firstPassMs, mixedShortMs: Object.fromEntries(Object.entries(row.mixedShort || {}).map(([q,v]) => [q,v.ms])), related: row.related, switchingMedianMs: Object.fromEntries(Object.entries(row.queries).map(([q, m]) => [q,m.switchingToPaintMs.median])) })) }));
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

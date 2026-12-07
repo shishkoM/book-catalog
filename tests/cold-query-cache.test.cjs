@@ -105,3 +105,15 @@ test('overflow raw word verifier agrees with normalized documents across Hebrew 
     }
   }
 });
+
+test('cold mixed single words match the exact full document across fields and Unicode', () => {
+  const c=loadSearchRuntime({extraExports:'compileRawWordMatcher, exactIndependentWordMatch, normalizeText,'});
+  const fields=['title','author','additionalAuthors','topics','repository','extraTitles','note','path','publisher','printingPlace','printingYear','serialNumber','type'];
+  for(const field of fields) for(const value of ['מֶלֶךְ','ךםןףץ','ＡＢＣ','a-b','a\u0301b','א״ב','אב','aΣ','123',null,42]) {
+    const book={id:field+String(value),[field]:value};
+    for (const raw of ['מ','לך','אב','a','ab','b','1','42','צ','מלך','abc','לאנמצא']) {
+      const word=c.normalizeText(raw);
+      assert.equal(c.exactIndependentWordMatch({...book},c.compileRawWordMatcher(word),word),c.bookSearchHaystack(book).includes(word),field+': '+value+' / '+word);
+    }
+  }
+});

@@ -244,6 +244,7 @@ test('related-result cache is bounded by reference bytes and drops old snapshots
   const ui = loadUi();
   const records = Array.from({ length: 10000 }, (_, i) => book(i));
   ui.state.manualBooks = records;
+  ui.state.hiddenRepositories.add('not-present');
   for (let i = 0; i < 50; i += 1) ui.filterRelatedBooks(records.slice());
   assert.ok(ui.relatedCache().bytes <= 2 * 1024 * 1024);
   assert.ok(ui.relatedCache().size < 40, 'byte cap applies before entry cap for large results');
@@ -252,6 +253,8 @@ test('related-result cache is bounded by reference bytes and drops old snapshots
   assert.equal(ui.relatedCache().size, 0, 'a new catalogue render drops closed-dialog references immediately');
   ui.filterRelatedBooks(ui.state.manualBooks);
   assert.equal(ui.relatedCache().size, 1);
+  ui.state.hiddenRepositories.clear();
+  assert.equal(ui.filterRelatedBooks(ui.state.manualBooks), ui.state.manualBooks, "unfiltered list shares the indexed array");
 });
 
 const restoreState = values => ({ schemaVersion: 1, query: 'הלכה', draftQuery: 'טיוטה שלא נשלחה', undoQuery: 'תורה', scrollRow: 123.5, selectedManualIds: ['0', 'missing'], ...values });

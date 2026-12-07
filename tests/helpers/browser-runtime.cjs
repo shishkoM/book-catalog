@@ -65,6 +65,21 @@ function instrument(source) {
       focus: focusBookRowByIndex, zoom: setCatalogZoom,
       metrics: () => typeof catalogViewportMetrics === 'function' ? catalogViewportMetrics() : null,
       invalidateLayout: () => { if (typeof invalidateCatalogGeometry === 'function') invalidateCatalogGeometry(); else { paintCatalogWindow(); scheduleStickyHeader(); } },
+      async relatedLookup(kind, value) {
+        const author = kind === 'author', title = author ? el.authorTitle : el.topicTitle;
+        const start = performance.now();
+        const pending = author ? openAuthorDialog(value) : openTopicDialog(value);
+        const painted = await Promise.race([
+          testPaint(() => title.textContent.endsWith(' ספרים')),
+          pending.then(() => testPaint(() => title.textContent.endsWith(' ספרים')))
+        ]);
+        const rows = author ? authorDialogBooks : topicDialogBooks;
+        const bytes = new TextEncoder().encode(JSON.stringify(rows.map(book => String(book.bookUid || book.uid || book.id))));
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('');
+        if (author) closeAuthorDialog(); else closeTopicDialog();
+        await pending;
+        return { ms: painted - start, rows: rows.length, digest };
+      },
       openRelated(kind) {
         const books = combinedBooks();
         if (kind === 'author') { authorDialogBooks = books; if (!el.authorDialog.open) el.authorDialog.showModal(); renderRelatedBooks(el.authorBookList, books); }

@@ -139,3 +139,11 @@ test('adaptive intersection agrees for dense, skewed and repeated multi-way post
   } finally {session.close();}
   assert.equal(pool.stats().activeBytes,0);
 });
+
+test('mixed field and one-letter searches use exact short postings without document scans', async () => {
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, forbidDocuments() { bookSearchHaystack = () => { throw new Error("document scan"); }; },' });
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks([{ id: 'yes', title: 'z אלף', author: 'רבי דוד' }, { id: 'wrong-field', title: 'z אלף', author: 'משה' }, { id: 'wrong-letter', title: 'ספר', author: 'רבי דוד' }]);
+  c.setBase(books, c.filteredBooks(books, '')); await c.build(books); c.forbidDocuments();
+  assert.deepEqual(output(await c.prepareExactSearchResults(books, 'מחבר:דוד,z', c.setQuery('מחבר:דוד,z'), { useIndexes: true })), ['yes']);
+});

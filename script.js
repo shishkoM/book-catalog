@@ -3049,10 +3049,19 @@
     let candidates = history.exact ? history.record.positions : yield* numericSearchCandidatePositions(books, query, scratch, useIndexes);
     const narrowed = Boolean(!history.exact && history.record && (!candidates || history.record.positions.length < candidates.length));
     if (narrowed) { scratch.release(candidates); candidates = history.record.positions; }
-    const directShortProof = !narrowed && useIndexes && candidates !== null && query.clauses.length === 1 && query.clauses[0].kind === 'text' &&
-      !query.clauses[0].value.includes(' ') && Array.from(query.clauses[0].value).length <= 2 &&
-      state.refreshSettings.indexes?.search !== false && searchIndexCache.books === books &&
-      recordMatchesCatalogSnapshot(searchIndexCache.index, books) && searchIndexCache.index.shortAnyBooks.has(query.clauses[0].value);
+    // The numeric intersection includes every short text posting. For mixed
+    // queries these are exact proof of the text clause too; only the residual
+    // field/phrase/range clauses need document verification. History narrowing
+    // can bypass the current postings, so never apply the proof there.
+    const proofIndex = !narrowed && useIndexes && candidates !== null &&
+      state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false &&
+      searchIndexCache.books === books && recordMatchesCatalogSnapshot(searchIndexCache.index, books) &&
+      !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
+    const residual = proofIndex && query.clauses.some(clause => clause.kind === 'text') ? { clauses: query.clauses.filter(clause => {
+      if (clause.kind !== 'text') return true;
+      const words = searchClauseWords(clause);
+      return !words.length || !words.every(word => Array.from(word).length <= 2 && proofIndex.shortAnyBooks.has(word));
+    }) } : query;
     const count = candidates?.length ?? books.length;
     let matches, matched = 0, deadline = searchDiagNow() + 8;
     if (history.exact) { matches = candidates; matched = matches.length; }
@@ -3060,7 +3069,7 @@
       const found = scratch.take(count);
       for (let i = 0; i < count; i++) {
         const position = candidates ? candidates[i] : i, book = books[position];
-        if (eligible(book) && (directShortProof || matchesAdvancedQuery(book, query))) found[matched++] = position;
+        if (eligible(book) && matchesAdvancedQuery(book, residual)) found[matched++] = position;
         if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
       }
       matches = found.subarray(0, matched);
@@ -7537,17 +7546,7 @@
     if (!state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.[kind] === false) return null;
     const cacheKey = kind === 'topics' ? 'topicIndex' : 'authorIndex';
     if (indexRecordMatchesRelease(catalogDerivedCache[cacheKey], `${kind}Index`, { log: false })) return catalogDerivedCache[cacheKey];
-    const awaitBuildForDialog = async promise => {
-      try { return await promise || null; }
-      catch (_) {
-        // A storage failure must not strand the dialog: the completed live
-        // index remains usable, and null keeps the existing direct-scan fallback.
-        const ready = catalogDerivedCache[cacheKey];
-        return state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.[kind] !== false &&
-          ready?.bookCount === combinedBooks().length && indexRecordMatchesRelease(ready, `${kind}Index`, { log: false }) ? ready : null;
-      }
-    };
-    if (derivedIndexBuilds.has(kind)) { catalogHeavyScheduler.promote(catalogSnapshotTaskKey(`build:related:${kind}`, combinedBooks())); return awaitBuildForDialog(derivedIndexBuilds.get(kind)); }
+    if (derivedIndexBuilds.has(kind)) return null; // foreground targeted lookup preempts optional full build
     catalogDerivedCache[cacheKey] = null;
 
     // Do not run a 254k-book direct scan while the persisted positional index is
@@ -7558,9 +7557,9 @@
     await ensureDerivedIndexesRestored(kind, { optional: false, priority: 10 });
     let restored = catalogDerivedCache[cacheKey] || null;
     if (!restored && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.[kind] !== false) {
-      // A release mismatch is rebuilt automatically; do not silently replace
-      // the index with repeated full-catalogue scans on each dialog opening.
-      restored = await awaitBuildForDialog(buildAndPersistDerivedIndex(kind, { optional: false, priority: 10 }));
+      // The first lookup only needs a single author/topic. Show its exact
+      // results before building and persisting every posting in the catalogue.
+      return null;
     }
     diagLog('related_index_ready_for_dialog', {
       index: kind,
@@ -7569,6 +7568,20 @@
       waitMs: +(searchDiagNow() - restoreStartedAt).toFixed(3)
     });
     return restored;
+  }
+
+  // Cache only boolean decisions for repeated raw metadata during a single
+  // lookup. Bound both entry count and string length; no persistent RAM cost.
+  function relatedRawPredicate(test) {
+    const memo = new Map(); let units = 0;
+    return raw => {
+      if (typeof raw !== 'string' && raw != null) return test(raw);
+      const key = raw ?? '';
+      if (memo.has(key)) return memo.get(key);
+      const result = test(raw);
+      if (memo.size < 2048 && units + key.length <= 32768) { memo.set(key, result); units += key.length; }
+      return result;
+    };
   }
 
   async function findBooksForAuthorDirect(author, generation, task = null) {
@@ -7582,14 +7595,18 @@
     }
     const startedAt = searchDiagNow();
     const matches = [];
+    const primaryMatches = relatedRawPredicate(raw => normalizeAuthorKey(clean(raw)) === key);
+    const additionalMatches = relatedRawPredicate(raw => parseCatalogList(raw).some(name => normalizeAuthorKey(name) === key));
+    let deadline = searchDiagNow() + 8;
     for (let start = 0; start < books.length; start += 5000) {
       const stop = Math.min(start + 5000, books.length);
       for (let i = start; i < stop; i++) {
         const book = books[i];
-        if ([clean(book?.author), ...parseCatalogList(book?.additionalAuthors)].some(name => normalizeAuthorKey(name) === key)) matches.push(book);
+        if (primaryMatches(book?.author) || additionalMatches(book?.additionalAuthors)) matches.push(book);
+        if ((i & 127) === 127 && searchDiagNow() >= deadline) { await catalogTaskCheckpoint(task); deadline = searchDiagNow() + 8; }
       }
       if (generation !== authorDialogGeneration) return [];
-      task.accountMemory?.(256 + matches.length * 8);
+      task.accountMemory?.(512 * 1024 + matches.length * 8);
       if (stop < books.length) await catalogTaskCheckpoint(task);
     }
     const ordered = await sortBookListAsyncForIndex(matches, null, null, task);
@@ -7641,13 +7658,16 @@
     }
     const startedAt = searchDiagNow();
     const matches = [];
+    const topicMatches = relatedRawPredicate(raw => splitTopics(raw).some(value => canonicalTopicKey(value) === key));
+    let deadline = searchDiagNow() + 8;
     for (let start = 0; start < books.length; start += 5000) {
       const stop = Math.min(start + 5000, books.length);
       for (let i = start; i < stop; i++) {
-        if (splitTopics(books[i]?.topics).some(value => canonicalTopicKey(value) === key)) matches.push(books[i]);
+        if (topicMatches(books[i]?.topics)) matches.push(books[i]);
+        if ((i & 127) === 127 && searchDiagNow() >= deadline) { await catalogTaskCheckpoint(task); deadline = searchDiagNow() + 8; }
       }
       if (generation !== topicDialogGeneration) return [];
-      task.accountMemory?.(256 + matches.length * 8);
+      task.accountMemory?.(512 * 1024 + matches.length * 8);
       if (stop < books.length) await catalogTaskCheckpoint(task);
     }
     const ordered = await sortBookListAsyncForIndex(matches, topic, null, task);
@@ -7687,7 +7707,7 @@
   async function sortBookListAsyncForIndex(books, topicName = null, sortKeys = null, task = null) {
     if (books.length < 2) return books.slice();
     task?.accountMemory?.(256 + books.length * 768);
-    const decorated = new Array(books.length);
+    const decorated = new Array(books.length), repositoryMemo = new Map();
     for (let index = 0; index < books.length; index += 1) {
       const book = books[index];
       let keys = sortKeys?.get(book);
@@ -7695,7 +7715,7 @@
         keys = { title: catalogSortTitle(book), identity: clean(book.bookUid || book.uid || book.id) };
         sortKeys?.set(book, keys);
       }
-      decorated[index] = decorateCatalogSortRow(book, index, 'title', keys.title);
+      decorated[index] = decorateCatalogSortRow(book, index, 'title', keys.title, repositoryMemo);
       if (index && index % 1200 === 0) await catalogTaskCheckpoint(task);
     }
     const compare = (a, b) => compareDecoratedCatalogRows(a, b, 1);
@@ -11047,9 +11067,10 @@
     }
     const query = parseAdvancedQuery(appliedSearchQuery);
     const selectedTypes = getSelectedBookTypesSet();
-    const result = list.filter(book => repositoryIsVisible(book))
-      .filter(book => !selectedTypes.size || selectedTypes.has(book.type))
-      .filter(book => !query.clauses.length || matchesAdvancedQuery(book, query));
+    const hidden = ensureHiddenRepositoriesSet();
+    if (!hidden.size && !selectedTypes.size && !query.clauses.length) return list;
+    const result = list.filter(book => (!hidden.size || repositoryIsVisible(book, hidden)) &&
+      (!selectedTypes.size || selectedTypes.has(book.type)) && (!query.clauses.length || matchesAdvancedQuery(book, query)));
     // Estimate the owned array/reference storage, not the shared catalogue
     // records. Entries from an old catalogue snapshot are discarded above.
     const bytes = 64 + cacheKey.length * 2 + result.length * 8;
@@ -11066,6 +11087,16 @@
     return result;
   }
 
+  function scheduleRelatedIndexAfterDialog(kind, books) {
+    if (!state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.[kind] === false || pluginSuspended || derivedIndexBuilds.has(kind)) return;
+    setTimeout(() => {
+      if (books !== combinedBooks() || pluginSuspended || searchInProgress || catalogRefreshInProgress ||
+          !state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.[kind] === false) return;
+      void buildAndPersistDerivedIndex(kind, { optional: true, priority: 40 }).catch(error =>
+        diagLog('related_index_post_dialog_failed', { index: kind, message: String(error?.message || error) }));
+    }, 0);
+  }
+
   async function openAuthorDialog(author) {
     const diagStartedAt = searchDiagNow();
     disposeRelatedBooks(el.authorBookList);
@@ -11080,7 +11111,7 @@
     const index = await ensureRelatedIndex('authors');
     if (generation !== authorDialogGeneration) return;
     const lookupStartedAt = searchDiagNow();
-    const indexedBooks = index?.get(normalizeAuthorKey(author))?.books || await findBooksForAuthorDirect(author, generation);
+    const indexedBooks = index ? index.get(normalizeAuthorKey(author))?.books || [] : await findBooksForAuthorDirect(author, generation);
     const lookupMs = searchDiagNow() - lookupStartedAt;
     const filterStartedAt = searchDiagNow();
     const books = filterRelatedBooks(indexedBooks);
@@ -11091,6 +11122,7 @@
     renderAuthorMeta(author, books, null, true);
     const listRenderStartedAt = searchDiagNow();
     renderRelatedBooks(el.authorBookList, books);
+    if (!index) scheduleRelatedIndexAfterDialog('authors', combinedBooks());
     const listRenderMs = searchDiagNow() - listRenderStartedAt;
     const biographyStartedAt = searchDiagNow();
     const biography = await loadAuthorBiography(author);
@@ -11126,7 +11158,7 @@
     const index = await ensureRelatedIndex('topics');
     if (generation !== topicDialogGeneration) return;
     const lookupStartedAt = searchDiagNow();
-    const indexedBooks = index?.get(canonicalTopicKey(topic))?.books || await findBooksForTopicDirect(topic, generation);
+    const indexedBooks = index ? index.get(canonicalTopicKey(topic))?.books || [] : await findBooksForTopicDirect(topic, generation);
     const lookupMs = searchDiagNow() - lookupStartedAt;
     const filterStartedAt = searchDiagNow();
     const books = filterRelatedBooks(indexedBooks);
@@ -11136,6 +11168,7 @@
     el.topicTitle.textContent = `${topic} — ${books.length.toLocaleString('he-IL')} ספרים`;
     const listRenderStartedAt = searchDiagNow();
     renderRelatedBooks(el.topicBookList, books);
+    if (!index) scheduleRelatedIndexAfterDialog('topics', combinedBooks());
     diagLog('related_dialog_render_complete', { index: 'topics', resultBooks: books.length, listRenderMs: +(searchDiagNow() - listRenderStartedAt).toFixed(3), totalMs: +(searchDiagNow() - diagStartedAt).toFixed(3) });
   }
 
@@ -11639,8 +11672,9 @@
 
 
   function renderAuthorMeta(author, books, biography, loading) {
-    const localPeriods = [...new Set(books.flatMap(book => [clean(book.generation), clean(book.era)]).filter(Boolean))];
-    const period = clean(biography?.generation) || localPeriods.join(', ');
+    const localPeriods = new Set();
+    for (const book of books) { const generation = clean(book.generation), era = clean(book.era); if (generation) localPeriods.add(generation); if (era) localPeriods.add(era); }
+    const period = clean(biography?.generation) || [...localPeriods].join(', ');
     const parts = [];
     if (period) parts.push(`תקופה: ${period}`);
     const appellations = parseCatalogList(biography?.appelations).filter(name => normalizeAuthorKey(name) !== normalizeAuthorKey(author));
@@ -12749,13 +12783,32 @@
   function exactOverflowWordMatch(book, matcher, word) {
     const cached = coldQueryDocs.get(book) ?? searchCache.get(book);
     if (cached !== undefined) return cached.includes(word);
-    const raw = [bookDisplayTitle(book), book.extraTitles, book.author, book.additionalAuthors,
+    const title = bookDisplayTitle(book);
+    // A field boundary is a space. An exact raw match in stable title text
+    // already proves an unbroken word, regardless of Unicode in other fields.
+    if (matcher.test(title)) return true;
+    const raw = [title, book.extraTitles, book.author, book.additionalAuthors,
       book.topics, book.repository, repositoryLabel(book), book.serialNumber, book.publisher,
       book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type), book.note].join(' ');
     // No compatibility characters, combining marks or non-ASCII whitespace:
     // the original normalization cannot create a new unbroken word here.
     if (!/[^\x00-\x7f\u05d0-\u05ea]/.test(raw)) return matcher.test(raw);
     return normalizeText(raw).includes(word);
+  }
+  function exactIndependentWordMatch(book, matcher, word) {
+    const cached = coldQueryDocs.get(book) ?? searchCache.get(book);
+    if (cached !== undefined) return cached.includes(word);
+    const contains = value => {
+      const raw = value == null ? '' : String(value);
+      return matcher.test(raw) || (/[^\x00-\x7f\u05d0-\u05ea]/.test(raw) && normalizeText(raw).includes(word));
+    };
+    // Single words cannot cross the spaces separating fields. Check the most
+    // common matches first, without allocating the combined document.
+    return contains(bookDisplayTitle(book)) || contains(book.author) || contains(book.topics) ||
+      contains(book.repository) || contains(repositoryLabel(book)) || contains(book.additionalAuthors) ||
+      contains(book.extraTitles) || contains(book.note) || contains(book.path) || contains(book.publisher) ||
+      contains(book.printingPlace) || contains(book.printingYear) || contains(book.serialNumber) ||
+      contains(book.type) || contains(displayFileType(book.type));
   }
   const advancedVerificationCache = new WeakMap();
   function matchesAdvancedQuery(book, parsedQuery) {
@@ -12770,12 +12823,15 @@
           clause.kind === 'not' ? compileRawWordMatcher(clause.value) : null,
         cost: clause.kind === 'text' || clause.kind === 'not' ? 2 : clause.field === 'note' ? 1 : 0
       })).sort((a, b) => a.cost - b.cost);
+      plan.mixedField = plan.length > 1 && plan.some(item => item.clause.kind === 'field');
+      for (const item of plan) item.singleText = item.clause.kind === 'text' && item.words.length === 1;
       advancedVerificationCache.set(parsedQuery, plan);
     }
     let haystack;
-    for (const { clause, words, range, rawMatcher } of plan) {
-      if (rawMatcher && coldQueryDocBytes >= COLD_QUERY_DOC_LIMIT - 4096 && haystack === undefined) {
-        const found = exactOverflowWordMatch(book, rawMatcher, clause.kind === 'text' ? words[0] : clause.value);
+    for (const { clause, words, range, rawMatcher, singleText } of plan) {
+      if (rawMatcher && (coldQueryDocBytes >= COLD_QUERY_DOC_LIMIT - 4096 || (plan.mixedField && singleText)) && haystack === undefined) {
+        const word = clause.kind === 'text' ? words[0] : clause.value;
+        const found = singleText && plan.mixedField ? exactIndependentWordMatch(book, rawMatcher, word) : exactOverflowWordMatch(book, rawMatcher, word);
         if (clause.kind === 'not' ? found : !found) return false;
         continue;
       }
