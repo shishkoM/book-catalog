@@ -148,3 +148,18 @@ test('superseded paused catalogue task releases all actual memory pins', async (
   assert.equal(c.catalogHeavyScheduler.stats().retained, 0);
   c.catalogHeavyScheduler.dispose();
 });
+
+test('shared grouped search results charge only new arrays while the base remains retained', async () => {
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, catalogRowsMemoryBytes, catalogQueryRowsMemoryBytes, catalogMemoryBudget, syncCatalogMemoryBudget, catalogHeavyScheduler,' });
+  c.state.refreshSettings.showEditions = true;
+  const books = c.setBooks(Array.from({length:12000}, (_,i)=>({id:String(i),title:'הלכה '+Math.floor(i/3),author:'מחבר',type:'pdf'})));
+  const base = c.filteredBooks(books,''); c.setBase(books,base);
+  const rows = await c.prepareExactSearchResults(books,'הלכה',c.setQuery('הלכה'));
+  assert.equal(rows.length,base.length);
+  assert.ok(c.catalogQueryRowsMemoryBytes(rows) < c.catalogRowsMemoryBytes(rows)/20);
+  c.syncCatalogMemoryBudget();
+  c.catalogMemoryBudget.track('test:pressure',{bytes:128*1024*1024,entries:1});
+  assert.ok(c.catalogMemoryBudget.stats().bytes<=128*1024*1024);
+  assert.equal(c.filteredBooks(books,''),base,'memory pressure must not discard the current browsing model');
+  c.catalogHeavyScheduler.dispose();
+});

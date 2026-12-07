@@ -416,3 +416,46 @@ test('ordinary singleton editions remain original source rows while actual group
     assert.ok(runtime.catalogRowsMemoryBytes(rows) < 1500);
   }
 });
+
+test('recent exact searches switch back without rechecking catalogue records', async () => {
+  const c = loadSearchRuntime({
+    extraExports: 'prepareExactSearchResults, exactSearchRows, calls: () => calls, recentStats: () => ({ bytes: recentExactBytes, entries: recentExactResults.size }),',
+    setup: 'let calls = 0; const original = matchesAdvancedQuery; matchesAdvancedQuery = (...args) => { calls++; return original(...args); };'
+  });
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(Array.from({length: 10000}, (_,i) => ({id: String(i),title: i%2 ? 'הלכה' : 'משנה'})));
+  c.setBase(books,c.filteredBooks(books,''));
+  const first = await c.prepareExactSearchResults(books,'הלכה',c.setQuery('הלכה'));
+  await c.prepareExactSearchResults(books,'משנה',c.setQuery('משנה'));
+  const calls = c.calls();
+  const again = await c.prepareExactSearchResults(books,'הלכה',c.setQuery('הלכה'));
+  assert.equal(again,first); assert.equal(c.calls(),calls);
+  assert.ok(c.recentStats().bytes >= 0 && c.recentStats().bytes <= 12*1024*1024);
+  const replacement = c.setBooks([{id:'new',title:'משנה'}]);
+  assert.deepEqual(Array.from(await c.prepareExactSearchResults(replacement,'הלכה',c.setQuery('הלכה')),row=>row.id),[]);
+  assert.equal(c.recentStats().entries,0);
+});
+
+test('physical match history safely narrows added clauses, field substrings and backspacing', () => {
+  const c = loadSearchRuntime({
+    extraExports: 'calls: () => calls, history: () => ({ entries: physicalMatchHistory.size, bytes: physicalMatchHistoryBytes }),',
+    setup: 'let calls = 0; const original = matchesAdvancedQuery; matchesAdvancedQuery = (...args) => { calls++; return original(...args); };'
+  });
+  c.state.refreshSettings.showEditions = false;
+  c.state.refreshSettings.indexesEnabled = false;
+  const books = c.setBooks(Array.from({length: 10000}, (_,i)=>({id:String(i),title:i%4===0?'הלכה שבת':'משנה',author:i%10===0?'רבי משה':'רבי דוד', repository:i%2?'א':'ב',printingYear:String(1800+i%200)})));
+  const run = q => c.filteredBooks(books,q).map(b=>b.id);
+  const first=run('מחבר:מש'); assert.equal(first.length,1000);
+  let before=c.calls();
+  assert.equal(run('מחבר:משה,הלכה').length,500);
+  assert.equal(c.calls()-before,1000);
+  before=c.calls();
+  assert.deepEqual(run('מחבר:מש'),first);
+  assert.equal(c.calls()-before,0);
+  assert.equal(run('שנה:1900-1999').length,5000);
+  assert.equal(run('שנה:1800-1899').length,5000);
+  assert.equal(run('לא:הלכה').length,7500);
+  assert.equal(run('לא:הלכה שבת').length,7500);
+  assert.ok(c.history().entries<=12 && c.history().bytes<=8*1024*1024);
+  c.setTypes(['pdf']); assert.equal(run('מחבר:מש').length,0);
+});

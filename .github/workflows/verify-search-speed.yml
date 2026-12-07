@@ -25,13 +25,21 @@ permissions:
 
 jobs:
   compare:
-    name: Before/after Chromium (${{ matrix.books }} books)
+    name: Before/after Chromium (${{ matrix.books }} books, ${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        books: [10000, 100000, 260339]
+        include:
+          - books: 10000
+            mode: flat
+          - books: 100000
+            mode: flat
+          - books: 260339
+            mode: flat
+          - books: 260339
+            mode: grouped
     env:
       CODEX_PRIMARY_RUNTIME_NODE_MODULES: ${{ github.workspace }}/.ci-deps/node_modules
       NODE_OPTIONS: --max-old-space-size=4096
@@ -46,14 +54,14 @@ jobs:
         run: |
           npm install --prefix .ci-deps --no-package-lock --ignore-scripts playwright@1.62.1
           .ci-deps/node_modules/.bin/playwright install --with-deps chromium
-      - name: Compare against Build 263
+      - name: Compare against Build 264
         run: |
-          node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --baseline-ref c36e5010085d07c641ed8290dedeb50ab659fbd6 --output artifacts/search-${{ matrix.books }}.json
+          node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --baseline-ref e369774a44051d8c80c11dcd5615eabfaead3219 ${{ matrix.mode == 'grouped' && '--grouped' || '' }} --output artifacts/search-${{ matrix.books }}-${{ matrix.mode }}.json
       - name: Upload complete measured results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: search-speed-${{ matrix.books }}
-          path: artifacts/search-${{ matrix.books }}.json
+          name: search-speed-${{ matrix.books }}-${{ matrix.mode }}
+          path: artifacts/search-${{ matrix.books }}-${{ matrix.mode }}.json
           if-no-files-found: warn
           retention-days: 30

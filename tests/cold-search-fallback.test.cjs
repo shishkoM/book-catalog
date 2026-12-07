@@ -67,3 +67,17 @@ test('mixed query cheap field rejection skips the full document and keeps comma 
   assert.equal(c.matchesAdvancedQuery(accepted, c.parseAdvancedQuery('הלכה,מאגר:בדיקה,שנה:1900-1999')), true);
   assert.equal(c.matchesAdvancedQuery(accepted, c.parseAdvancedQuery('שנה:1900-1998,הלכה')), false);
 });
+
+test('range, missing and negative-only searches never wait on an unusable full index', async () => {
+  const c=loadSearchRuntime({extraExports:'ensureIndexedSearchForSearch, calls:()=>calls,',setup:`
+    const calls=[];
+    runExactSearch=async (g,opts)=>calls.push(opts.useIndexes);
+    ensureSearchIndex=async()=>{throw new Error('unusable index must not be requested')};
+    loadPersistedShortSearchIndexRecord=async()=>{throw new Error('unusable index must not be read')};
+  `});
+  c.state.refreshSettings.indexesEnabled=true;
+  c.state.refreshSettings.indexes.search=true;
+  c.setBooks([{id:'a',title:'הלכה'}]);
+  for(const q of ['שנה:1900-1999','לא:הלכה','חסר:מחבר']) await c.ensureIndexedSearchForSearch(c.setQuery(q));
+  assert.deepEqual(Array.from(c.calls()),[false,false,false]);
+});

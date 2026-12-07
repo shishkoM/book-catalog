@@ -125,3 +125,17 @@ test('scratch exhaustion selects an exact cooperative streaming fallback', async
   assert.deepEqual(output(rows), Array.from(books).filter(book => !book.publisher).map(book => book.id).sort());
   assert.equal(pool.stats().activeBytes, 0);
 });
+
+test('adaptive intersection agrees for dense, skewed and repeated multi-way postings', () => {
+  const pool=Q.createScratchPool(), session=pool.session();
+  try {
+    for(const sizes of [[260339,250000,170000],[39,260339,120000],[130000,130001,260339]]) {
+      const lists=sizes.map((size,i)=>Uint32Array.from({length:size},(_,j)=>j*(i+1)));
+      const snapshots=lists.map(l=>l.slice());
+      const expected=Array.from(lists[0]).filter(n=>lists.slice(1).every(l=>Q.contains(l,n)));
+      assert.deepEqual(Array.from(Q.runSync(Q.intersect(lists,session))),expected);
+      assert.deepEqual(lists,snapshots);
+    }
+  } finally {session.close();}
+  assert.equal(pool.stats().activeBytes,0);
+});

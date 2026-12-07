@@ -64,3 +64,14 @@ test('large catalogue retains byte-bounded cold documents despite 20k budget-own
   assert.ok(c.coldStats().bytes <= 24 * 1024 * 1024);
   assert.ok(c.budgetStats().entries <= c.budgetStats().maxEntries);
 });
+
+test('isolated long note normalization preserves cross-field phrases and Unicode exactly', () => {
+  const c=loadSearchRuntime({extraExports:'normalizeText, bookDisplayTitle, repositoryLabel, displayFileType,'});
+  for (const note of ['הערה על ספר עם נִקּוּד '.repeat(8), 'ΣὈΣ \u0301 / '.repeat(12), '  '.repeat(128), 'ＡＢＣ־\u200f'.repeat(16)]) {
+    const book={id:'x',title:'ספר השו״ת',type:'pdf',note,author:'רב'};
+    const expected=c.normalizeText([c.bookDisplayTitle(book),book.extraTitles,book.author,book.additionalAuthors,
+      book.topics,book.repository,c.repositoryLabel(book),book.serialNumber,book.publisher,book.printingPlace,
+      book.printingYear,book.path,book.type,c.displayFileType(book.type),book.note].join(' '));
+    assert.equal(c.bookSearchHaystack(book),expected);
+  }
+});

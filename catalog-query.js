@@ -58,14 +58,32 @@
     const ordered = lists.slice().sort((a, b) => a.length - b.length);
     if (!ordered[0].length) return EMPTY;
     if (ordered.length === 1) return ordered[0];
-    const seed = ordered[0], output = scratch.take(seed.length); let count = 0, work = 0;
-    for (let i = 0; i < seed.length; i++) {
-      const value = seed[i]; let found = true;
-      for (let j = 1; j < ordered.length; j++) { if (!contains(ordered[j], value)) { found = false; break; } if (++work % SLICE === 0) yield; }
-      if (found) output[count++] = value;
-      if (++work % SLICE === 0) yield;
+    const seed = ordered[0], output = scratch.take(seed.length);
+    let current = seed, length = seed.length, work = 0;
+    for (let j = 1; j < ordered.length && length; j++) {
+      const other = ordered[j]; let count = 0;
+      // Dense similarly sized postings are cheaper to merge sequentially than
+      // performing a binary search for each value. Sparse seeds still use
+      // binary lookup to avoid walking a catalogue-wide posting.
+      if (other.length > length * 16) {
+        for (let i = 0; i < length; i++) {
+          const value = current[i];
+          if (contains(other, value)) output[count++] = value;
+          if (++work % SLICE === 0) yield;
+        }
+      } else {
+        let i = 0, k = 0;
+        while (i < length && k < other.length) {
+          const a = current[i], b = other[k];
+          if (a === b) { output[count++] = a; i++; k++; }
+          else if (a < b) i++;
+          else k++;
+          if (++work % SLICE === 0) yield;
+        }
+      }
+      current = output; length = count;
     }
-    return output.subarray(0, count);
+    return output.subarray(0, length);
   }
   function* zero(array) { for (let offset = 0; offset < array.length; offset += SLICE) { array.fill(0, offset, Math.min(array.length, offset + SLICE)); if (offset + SLICE < array.length) yield; } }
   function* bitmapPositions(bits, universe, capacity, scratch) {

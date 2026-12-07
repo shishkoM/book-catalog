@@ -12,6 +12,7 @@ function parseArgs() {
   const names = { '--count': 'count', '--cycles': 'cycles', '--boot-samples': 'bootSamples', '--seed': 'seed', '--output': 'output', '--baseline-ref': 'baselineRef' };
   for (let i = 2; i < process.argv.length; i += 1) {
     const arg = process.argv[i];
+    if (arg === '--grouped') { result.grouped = true; continue; }
     if (arg === '--no-baseline') { result.baselineRef = null; continue; }
     const key = names[arg], value = process.argv[++i];
     if (!key || value === undefined) throw new Error('Use --count N --cycles N --boot-samples N --output FILE [--baseline-ref REF | --no-baseline]');
@@ -26,7 +27,7 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
   const options = parseArgs(), browser = await launch(), servers = [], versions = [];
   const report = { format: 'book-catalog-chromium-benchmark-v1', generatedAt: new Date().toISOString(),
     environment: { browser: await browser.version(), node: process.version, os: `${process.platform} ${process.arch}`, cpu: os.cpus()[0]?.model, logicalCpus: os.cpus().length },
-    method: { sdk: 'Mocked local Otzaria0.9.98.1 contract; actual Chromium DOM, IndexedDB and workers', fixture: { count: options.count, seed: options.seed }, bootSamples: options.bootSamples, queryCycles: options.cycles,
+    method: { sdk: 'Mocked local Otzaria0.9.98.1 contract; actual Chromium DOM, IndexedDB and workers', fixture: { count: options.count, seed: options.seed, grouped: Boolean(options.grouped) }, bootSamples: options.bootSamples, queryCycles: options.cycles,
       paint: 'Two animation-frame boundaries after committed rows and completed search; a paint opportunity, not a compositor presentation timestamp.', cold: 'Fresh browser context, empty IndexedDB. Synthetic SDK fixture loading occurs before boot timestamp.', warm: 'Same origin/context after committed cache, real page reload.',
       memory: 'Runtime.getHeapUsage is main-isolate heap/backing storage only. Retained samples follow HeapProfiler.collectGarbage. Peak is the maximum of actual100ms performance.memory samples, not a guaranteed process peak.',
       cpu: 'Performance metrics use threadTicks when supported; otherwise timeTicks active-task duration. Does not include all native-host/worker CPU or process RSS.',
@@ -35,7 +36,7 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
   try {
     for (const [label, ref] of options.baselineRef ? [['baseline', options.baselineRef], ['current', null]] : [['current', null]]) {
       const server = await createServer({ ...options, ref }); servers.push(server);
-      versions.push({ label, server, cold: [], warm: [], bootRuns: [], queries: Object.fromEntries(queries.map(query => [query, { switching: [], repeat: [], indexReady: [], rows: null, ids: null }])) });
+      versions.push({ label, server, cold: [], warm: [], bootRuns: [], queries: Object.fromEntries(queries.map(query => [query, { switching: [], repeat: [], indexReady: [], rows: null, ids: null, digest: null }])) });
     }
     for (let sample = 0; sample < options.bootSamples; sample += 1) {
       const order = sample % 2 ? versions.slice().reverse() : versions;
@@ -68,6 +69,7 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
               const repeat = await page.evaluate(query => __catalogTest.query(query), query);
               const result = version.queries[query];
               if (result.rows !== null && (result.rows !== switching.rows || JSON.stringify(result.ids) !== JSON.stringify(switching.ids))) throw new Error(`${version.label}: result identity changed for ${query}`);
+              if (result.digest === null) result.digest = await page.evaluate(() => __catalogTest.resultDigest());
               result.rows = switching.rows; result.ids = switching.ids;
               result.switching.push(switching.elapsedMs); result.repeat.push(repeat.elapsedMs); result.indexReady.push({ switching: switching.indexReady, repeat: repeat.indexReady });
             }
@@ -82,11 +84,11 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
     for (const version of versions) {
       const resources = version.resources;
       report.results.push({ label: version.label, source: version.server.metadata, coldBootToPaintMs: summary(version.cold), warmBootToPaintMs: summary(version.warm), bootRuns: version.bootRuns,
-        firstQuery: version.firstQuery, queries: Object.fromEntries(Object.entries(version.queries).map(([query, result]) => [query, { rows: result.rows, firstIds: result.ids, switchingToPaintMs: summary(result.switching), repeatToPaintMs: summary(result.repeat), indexReady: result.indexReady }])),
+        firstQuery: version.firstQuery, queries: Object.fromEntries(Object.entries(version.queries).map(([query, result]) => [query, { rows: result.rows, firstIds: result.ids, orderedPhysicalDigest: result.digest, switchingToPaintMs: summary(result.switching), repeatToPaintMs: summary(result.repeat), indexReady: result.indexReady }])),
         resources: { ...resources, sampledMainHeapPeakBytes: Math.max(0, ...(resources?.observations.heapSamples || []).map(item => item.usedJSHeapSize)), longTaskDurationsMs: summary((resources?.observations.longTasks || []).map(item => item.duration)) } });
     }
     report.resultAgreement = report.results.length < 2 ? null : queries.every(query => {
-      const [a, b] = report.results.map(version => version.queries[query]); return a.rows === b.rows && JSON.stringify(a.firstIds) === JSON.stringify(b.firstIds);
+      const [a, b] = report.results.map(version => version.queries[query]); return a.rows === b.rows && a.orderedPhysicalDigest === b.orderedPhysicalDigest && JSON.stringify(a.firstIds) === JSON.stringify(b.firstIds);
     });
     if (report.resultAgreement === false) throw new Error('Compared versions produced different result rows/leading IDs');
     report.status = 'passed';
@@ -94,6 +96,6 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
   finally {
     await fs.mkdir(path.dirname(path.resolve(options.output)), { recursive: true }); await fs.writeFile(options.output, JSON.stringify(report, null, 2));
     await browser.close(); await Promise.all(servers.map(server => server.close()));
-    console.log(JSON.stringify({ status: report.status, output: options.output, versions: report.results.map(row => ({ label: row.label, coldMedianMs: row.coldBootToPaintMs.median, warmMedianMs: row.warmBootToPaintMs.median })) }));
+    console.log(JSON.stringify({ status: report.status, output: options.output, versions: report.results.map(row => ({ label: row.label, coldMedianMs: row.coldBootToPaintMs.median, warmMedianMs: row.warmBootToPaintMs.median, switchingMedianMs: Object.fromEntries(Object.entries(row.queries).map(([q, m]) => [q,m.switchingToPaintMs.median])) })) }));
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

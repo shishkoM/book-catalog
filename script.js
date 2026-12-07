@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 264;
+  const BUILD_TRACKING_ID = 265;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -170,6 +170,7 @@
   // Raw text keys share normalized metadata across books. A full-catalogue
   // scan must not evict thousands of identical publisher/year/author values.
   let searchFieldCache = createSearchTextCache(8192, 4 * 1024 * 1024);
+  const authorKeyCache = createSearchTextCache(4096, 512 * 1024);
   // Inverted search index built incrementally in the background. The index stores
   // token -> book postings per searchable field, so queries inspect the index
   // rather than rescanning every catalogue record.
@@ -189,6 +190,24 @@
   let searchIndexPersistenceGeneration = 0;
   let searchIndexPersistPromise = Promise.resolve();
   let exactSearchResultCache = null;
+  const recentExactResults = new Map();
+  let recentExactBytes = 0;
+  const RECENT_EXACT_LIMIT = 12 * 1024 * 1024;
+  function clearRecentExactResults() { recentExactResults.clear(); recentExactBytes = 0; }
+  function rememberExactResult(record) {
+    // The active result has its own memory lease. Keep only a small, bounded
+    // history of additional results so switching queries does not rescan.
+    const bytes = catalogQueryRowsMemoryBytes(record.rows);
+    if (bytes > RECENT_EXACT_LIMIT) return;
+    const old = recentExactResults.get(record.query);
+    if (old) { recentExactBytes -= old.bytes; recentExactResults.delete(record.query); }
+    while (recentExactResults.size && (recentExactResults.size >= 8 || recentExactBytes + bytes > RECENT_EXACT_LIMIT)) {
+      const key = recentExactResults.keys().next().value;
+      recentExactBytes -= recentExactResults.get(key).bytes; recentExactResults.delete(key);
+    }
+    recentExactResults.set(record.query, { ...record, bytes }); recentExactBytes += bytes;
+    scheduleCatalogMemorySync();
+  }
   let exactSearchPreparation = null;
   let queryResultCache = null;
   const positionRemapCache = new WeakMap();
@@ -220,6 +239,7 @@
   let renderedColumns = [];
   let renderedCount = 0;
   let renderGeneration = 0;
+  let initialCatalogPreparation = null;
   let horizontalDrag = null;
   let draggedColumnKey = '';
   let suppressSortClick = false;
@@ -464,6 +484,33 @@
     catalogRowMemoryEstimates.set(rows, bytes);
     return bytes;
   }
+  // Exact results built from a prepared view share its row objects. Charge
+  // only the new array and strict-subset shells while the original view is
+  // retained; otherwise account the full result normally.
+  const querySharedRowsMemory = new WeakMap();
+  const catalogViewMemoryTokens = new WeakMap();
+  function catalogViewMemoryToken(rows) {
+    let token = catalogViewMemoryTokens.get(rows);
+    if (!token) { token = {}; catalogViewMemoryTokens.set(rows, token); }
+    return token;
+  }
+  function catalogQueryRowsMemoryBytes(rows) {
+    const shared = rows && querySharedRowsMemory.get(rows);
+    if (shared && unfilteredViewCache.books && shared.token === catalogViewMemoryToken(unfilteredViewCache.books)) return shared.bytes;
+    return catalogRowsMemoryBytes(rows);
+  }
+  function refreshRecentResultMemory() {
+    recentExactBytes = 0;
+    for (const [key, record] of recentExactResults) {
+      if (record.source !== catalogDerivedCache.books) { recentExactResults.delete(key); continue; }
+      record.bytes = catalogQueryRowsMemoryBytes(record.rows);
+      recentExactBytes += record.bytes;
+    }
+    while (recentExactBytes > RECENT_EXACT_LIMIT && recentExactResults.size) {
+      const key = recentExactResults.keys().next().value;
+      recentExactBytes -= recentExactResults.get(key).bytes; recentExactResults.delete(key);
+    }
+  }
   function syncCatalogMemoryBudget() {
     catalogMemorySyncPending = false;
     const text = searchCache.stats(), fields = searchFieldCache.stats();
@@ -477,6 +524,8 @@
     trackCatalogMemory('text:cold-query', coldOwner, coldQueryDocBytes, 1,
       () => { if (coldQueryDocs === coldOwner) clearColdQueryDocuments(); });
     trackCatalogMemory('text:fields', searchFieldCache, fields.estimatedBytes, fields.entries, () => searchFieldCache.clear());
+    const authorKeys = authorKeyCache.stats();
+    trackCatalogMemory('text:author-key', authorKeyCache, authorKeys.estimatedBytes, authorKeys.entries ? 1 : 0, () => authorKeyCache.clear());
     for (const [key, memo] of [['memo:sort', sortCache], ['memo:author-title', authorTitleSetCache], ['memo:edition', editionGroupKeyCache]]) {
       const stats = memo.stats();
       trackCatalogMemory(key, memo, stats.estimatedBytes, stats.entries ? 1 : 0, () => memo.clear());
@@ -501,15 +550,19 @@
     }
     const base = unfilteredViewCache;
     trackCatalogMemory('view:base', base.books && base, base.books ? catalogRowsMemoryBytes(base.books, base.source?.length, base.key) : 0, base.books ? 1 : 0,
-      () => { if (unfilteredViewCache === base) unfilteredViewCache = { source: null, key: '', books: null }; if (numericQueryViewCache?.rows === base.books) { numericQueryViewCache = null; catalogMemoryOwners.delete('view:numeric'); catalogMemoryBudget.remove('view:numeric'); } },
-      () => Boolean(shortQueryBasePreparation) || base.books === renderedBooks);
+      () => { if (unfilteredViewCache === base) unfilteredViewCache = { source: null, key: '', books: null }; if (numericQueryViewCache?.rows === base.books) { numericQueryViewCache = null; catalogMemoryOwners.delete('view:numeric'); catalogMemoryBudget.remove('view:numeric'); } scheduleCatalogMemorySync(); },
+      () => Boolean(shortQueryBasePreparation) || base.books === renderedBooks ||
+        (base.source === catalogDerivedCache.books && catalogRowsMemoryBytes(base.books) <= 64 * 1024 * 1024));
+    // A prepared view is the primary browsing model, not an expendable
+    // derived index. Preserve a reasonably sized current view while queries
+    // run; otherwise every index eviction can trigger an entire sort/group.
     const lookup = numericQueryViewCache;
     trackCatalogMemory('view:numeric', lookup, lookup?.estimateMemoryBytes || 0, lookup ? 1 : 0,
       () => { if (numericQueryViewCache === lookup) numericQueryViewCache = null; });
     for (const [key, cached, clear] of [
       ['query:exact', exactSearchResultCache, () => { exactSearchResultCache = null; }],
       ['query:sync', queryResultCache, () => { queryResultCache = null; }]
-    ]) trackCatalogMemory(key, cached, cached ? catalogRowsMemoryBytes(cached.rows, cached.rows.length, cached.viewKey) : 0, cached ? 1 : 0,
+    ]) trackCatalogMemory(key, cached, cached ? catalogQueryRowsMemoryBytes(cached.rows) : 0, cached ? 1 : 0,
       clear, () => (key === 'query:exact' && searchInProgress) || cached?.rows === renderedBooks);
     for (const [key, record, clear] of [
       ['stored:search', persistedSearchIndexRecord, () => { persistedSearchIndexRecord = null; persistedSearchIndexLoaded = false; }],
@@ -527,9 +580,11 @@
     trackCatalogMemory('related:biographies', authorBiographyCache, authorBiographyCacheBytes, authorBiographyCache.size,
       () => { authorBiographyCache.clear(); authorBiographyCacheSizes.clear(); authorBiographyCacheBytes = 0; });
     trackCatalogMemory('view:visible', visibleColumnCache, visibleColumnCacheBytes, visibleColumnCache.size, clearVisibleColumnValues);
-    const prefix = incrementalTextMatches;
-    trackCatalogMemory('query:incremental', prefix, prefix ? prefix.positions.byteLength + 256 : 0, prefix ? 1 : 0,
-      () => { if (incrementalTextMatches === prefix) incrementalTextMatches = null; }, () => true);
+    refreshRecentResultMemory();
+    trackCatalogMemory('query:recent', recentExactResults, recentExactBytes, recentExactResults.size,
+      clearRecentExactResults, () => recentExactBytes <= RECENT_EXACT_LIMIT && Boolean(unfilteredViewCache.books));
+    trackCatalogMemory('query:physical', physicalMatchHistory, physicalMatchHistoryBytes, physicalMatchHistory.size,
+      clearPhysicalMatchHistory, () => physicalMatchHistoryBytes <= PHYSICAL_HISTORY_LIMIT);
     const scratch = queryScratchPool.stats();
     trackCatalogMemory('query:scratch', queryScratchPool, scratch.retainedBytes + scratch.activeBytes,
       scratch.retainedBuffers + scratch.activeBuffers, () => queryScratchPool.trim(), () => queryScratchPool.stats().activeBytes > 0);
@@ -2786,6 +2841,63 @@
   // without rescanning the catalogue. One bounded, snapshot-specific entry.
   let incrementalTextMatches = null;
 
+  const physicalMatchHistory = new Map();
+  let physicalMatchHistoryBytes = 0;
+  const PHYSICAL_HISTORY_LIMIT = 8 * 1024 * 1024;
+  function clearPhysicalMatchHistory() {
+    physicalMatchHistory.clear(); physicalMatchHistoryBytes = 0; incrementalTextMatches = null;
+  }
+  function clauseSignature(clause) {
+    // Numeric ranges must preserve the raw endpoints (normalization strips
+    // the dash), unlike ordinary substrings.
+    return JSON.stringify([clause.kind, clause.field || '', clause.value || '',
+      clause.field === 'printingYear' ? clause.rawValue || '' : '']);
+  }
+  function physicalQuerySignature(query) {
+    return JSON.stringify(query.clauses.map(clauseSignature).sort());
+  }
+  function clauseImplies(current, previous) {
+    if (clauseSignature(current) === clauseSignature(previous)) return true;
+    if (current.kind !== previous.kind || current.field !== previous.field) return false;
+    if (current.kind === 'text') {
+      const words = searchClauseWords(current);
+      return searchClauseWords(previous).every(word => words.some(value => value.includes(word)));
+    }
+    return current.kind === 'field' && current.field !== 'printingYear' &&
+      current.value.includes(previous.value);
+  }
+  function choosePhysicalMatchHistory(books, query, viewKey) {
+    const signature = physicalQuerySignature(query);
+    const exact = physicalMatchHistory.get(signature);
+    if (exact?.books === books && exact.viewKey === viewKey) {
+      physicalMatchHistory.delete(signature); physicalMatchHistory.set(signature, exact);
+      catalogMemoryBudget.touch('query:physical'); return { record: exact, exact: true, signature };
+    }
+    let best = null;
+    for (const record of physicalMatchHistory.values()) {
+      if (record.books !== books || record.viewKey !== viewKey) continue;
+      if (best && best.positions.length <= record.positions.length) continue;
+      if (record.clauses.every(previous => query.clauses.some(current => clauseImplies(current, previous)))) best = record;
+    }
+    return { record: best, exact: false, signature };
+  }
+  function rememberPhysicalMatches(books, viewKey, query, signature, matches) {
+    const bytes = matches.byteLength + signature.length * 2 + 256;
+    if (bytes > PHYSICAL_HISTORY_LIMIT || books !== combinedBooks() || viewKey !== unfilteredViewKey()) return;
+    const old = physicalMatchHistory.get(signature);
+    if (old) { physicalMatchHistoryBytes -= old.bytes; physicalMatchHistory.delete(signature); }
+    while (physicalMatchHistory.size && (physicalMatchHistory.size >= 12 || physicalMatchHistoryBytes + bytes > PHYSICAL_HISTORY_LIMIT)) {
+      const key = physicalMatchHistory.keys().next().value;
+      physicalMatchHistoryBytes -= physicalMatchHistory.get(key).bytes; physicalMatchHistory.delete(key);
+    }
+    const positions = new Uint32Array(matches);
+    physicalMatchHistory.set(signature, { books, viewKey, clauses: query.clauses, positions, bytes });
+    physicalMatchHistoryBytes += bytes;
+    const text = query.clauses.length === 1 && query.clauses[0].kind === 'text' ? query.clauses[0].value : '';
+    incrementalTextMatches = text ? { books, viewKey, text, positions } : null;
+    scheduleCatalogMemorySync();
+  }
+
   function* numericWordPositions(index, word, field, books, scratch) {
     if (!field && Array.from(word).length <= 2) return index.shortAnyBooks.get(word) || EMPTY_SEARCH_POSITIONS;
     const maps = field ? [index.fields.get(field)] : [...index.fields.values()];
@@ -2874,18 +2986,50 @@
     if (cached?.source === books && cached.viewKey === viewKey && cached.rows === rows) return cached;
     const positionToRow = new Int32Array(books.length); positionToRow.fill(-1);
     const offsets = new Uint32Array(rows.length + 1), members = new Uint32Array(books.length);
-    const loadedOrder = searchIndexCache.books === books ? searchIndexCache.index?.order : null;
-    const order = loadedOrder || new Map(); let work = 0;
-    if (!loadedOrder) for (let i = 0; i < books.length; i++) { order.set(books[i], i); if (++work % 768 === 0) yield; }
-    let offset = 0;
-    for (let rowId = 0; rowId < rows.length; rowId++) {
-      offsets[rowId] = offset;
-      const row = rows[rowId], group = row?._editionGroup?.length ? row._editionGroup : [row];
-      for (const book of group) {
-        const position = order.get(book);
-        if (!Number.isInteger(position) || offset >= members.length) throw new Error('Prepared row does not belong to the catalogue snapshot');
-        positionToRow[position] = rowId; members[offset++] = position;
-        if (++work % 768 === 0) yield;
+    const packedView = persistedViewMatches(books, viewKey) && persistedUnfilteredView.version === 6 ? persistedUnfilteredView : null;
+    const packed = state.refreshSettings.showEditions !== false ? packedView?.grouped : null;
+    const sorted = state.refreshSettings.showEditions === false ? packedView?.sortedPositions : null;
+    let offset = 0, work = 0;
+    // The persisted view supplies positions directly. Validate row identity
+    // before using this fast path, since its metadata may have been replaced.
+    const canUsePacked = (packed && packed.representatives.length === rows.length) || (sorted && sorted.length === rows.length);
+    let valid = Boolean(canUsePacked);
+    if (valid) {
+      for (let rowId = 0; rowId < rows.length; rowId++) {
+        const row = rows[rowId], group = row?._editionGroup?.length ? row._editionGroup : null;
+        const start = packed ? packed.offsets[rowId] : rowId, end = packed ? packed.offsets[rowId + 1] : rowId + 1;
+        if (end - start !== (group?.length || 1) || offset + end - start > members.length) { valid = false; break; }
+        offsets[rowId] = offset;
+        for (let p = start; p < end; p++) {
+          const position = packed ? packed.positions[p] : sorted[p];
+          if (books[position] !== (group ? group[p - start] : row)) { valid = false; break; }
+          positionToRow[position] = rowId; members[offset++] = position;
+          if (++work % 768 === 0) yield;
+        }
+        if (!valid) break;
+      }
+    }
+    if (!valid) {
+      positionToRow.fill(-1); offset = 0;
+      const loadedOrder = searchIndexCache.books === books ? searchIndexCache.index?.order : null;
+      const order = loadedOrder || new Map();
+      if (!loadedOrder) for (let i = 0; i < books.length; i++) { order.set(books[i], i); if (++work % 768 === 0) yield; }
+      for (let rowId = 0; rowId < rows.length; rowId++) {
+        offsets[rowId] = offset;
+        const row = rows[rowId], group = row?._editionGroup?.length ? row._editionGroup : null;
+        if (!group) {
+          const position = order.get(row);
+          if (!Number.isInteger(position) || offset >= members.length) throw new Error('Prepared row does not belong to the catalogue snapshot');
+          positionToRow[position] = rowId; members[offset++] = position;
+          if (++work % 768 === 0) yield;
+          continue;
+        }
+        for (const book of group) {
+          const position = order.get(book);
+          if (!Number.isInteger(position) || offset >= members.length) throw new Error('Prepared row does not belong to the catalogue snapshot');
+          positionToRow[position] = rowId; members[offset++] = position;
+          if (++work % 768 === 0) yield;
+        }
       }
     }
     offsets[rows.length] = offset;
@@ -2899,36 +3043,28 @@
     const selectedTypes = getSelectedBookTypesSet(), hiddenRepositories = ensureHiddenRepositoriesSet();
     const eligible = book => (!hiddenRepositories.size || repositoryIsVisible(book, hiddenRepositories)) && (!selectedTypes.size || selectedTypes.has(book.type));
     const strictGroups = query.clauses.some(clause => clause.kind === 'field' && ['repository', 'type'].includes(clause.field));
-    let candidates = yield* numericSearchCandidatePositions(books, query, scratch, useIndexes);
-    const text = query.clauses.length === 1 && query.clauses[0].kind === 'text' ? query.clauses[0].value : '';
-    const previous = incrementalTextMatches;
-    // Adding characters to a plain query cannot introduce a new matching
-    // physical book. Never use this for field, negative, or missing queries.
-    const narrowed = Boolean(text && previous?.books === books && previous.viewKey === viewKey &&
-      text.startsWith(previous.text) && (!candidates || previous.positions.length < candidates.length));
-    if (narrowed) {
-      scratch.release(candidates);
-      candidates = previous.positions;
-    }
+    const history = choosePhysicalMatchHistory(books, query, viewKey);
+    let candidates = history.exact ? history.record.positions : yield* numericSearchCandidatePositions(books, query, scratch, useIndexes);
+    const narrowed = Boolean(!history.exact && history.record && (!candidates || history.record.positions.length < candidates.length));
+    if (narrowed) { scratch.release(candidates); candidates = history.record.positions; }
     const directShortProof = !narrowed && useIndexes && candidates !== null && query.clauses.length === 1 && query.clauses[0].kind === 'text' &&
       !query.clauses[0].value.includes(' ') && Array.from(query.clauses[0].value).length <= 2 &&
       state.refreshSettings.indexes?.search !== false && searchIndexCache.books === books &&
       recordMatchesCatalogSnapshot(searchIndexCache.index, books) && searchIndexCache.index.shortAnyBooks.has(query.clauses[0].value);
-    const count = candidates?.length ?? books.length, found = scratch.take(count);
-    let matched = 0, deadline = searchDiagNow() + 8;
-    for (let i = 0; i < count; i++) {
-      const position = candidates ? candidates[i] : i, book = books[position];
-      if (eligible(book) && (directShortProof || matchesAdvancedQuery(book, query))) found[matched++] = position;
-      if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
+    const count = candidates?.length ?? books.length;
+    let matches, matched = 0, deadline = searchDiagNow() + 8;
+    if (history.exact) { matches = candidates; matched = matches.length; }
+    else {
+      const found = scratch.take(count);
+      for (let i = 0; i < count; i++) {
+        const position = candidates ? candidates[i] : i, book = books[position];
+        if (eligible(book) && (directShortProof || matchesAdvancedQuery(book, query))) found[matched++] = position;
+        if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
+      }
+      matches = found.subarray(0, matched);
+      rememberPhysicalMatches(books, viewKey, query, history.signature, matches);
+      scratch.release(candidates);
     }
-    const matches = found.subarray(0, matched);
-    // This independent copy cannot be recycled by the query scratch pool.
-    // Keep up to 2 MiB; only publish after the complete physical scan.
-    if (text && matches.byteLength <= 2 * 1024 * 1024 && books === combinedBooks() && viewKey === unfilteredViewKey()) {
-      incrementalTextMatches = { books, viewKey, text, positions: new Uint32Array(matches) };
-      scheduleCatalogMemorySync();
-    }
-    if (candidates !== matches) scratch.release(candidates);
     const baseRows = unfilteredViewCache.source === books && unfilteredViewCache.key === viewKey ? unfilteredViewCache.books : null;
     if (baseRows) {
       const lookup = yield* numericQueryViewLookup(books, viewKey, baseRows), mapped = scratch.take(matched);
@@ -2937,10 +3073,10 @@
       const rowIds = yield* BookCatalogQuery.unique(mapped.subarray(0, mappedCount), baseRows.length, scratch);
       scratch.release(mapped);
       const membership = strictGroups ? yield* BookCatalogQuery.membership(matches, books.length, scratch) : null;
-      const rows = []; let work = 0;
+      const rows = []; let work = 0, newRowBytes = 0;
       for (const rowId of rowIds) {
         const row = baseRows[rowId];
-        if (!strictGroups) rows.push(row);
+        if (!strictGroups || lookup.offsets[rowId + 1] - lookup.offsets[rowId] === 1) rows.push(row);
         else {
           const selected = [], labels = new Set();
           for (let p = lookup.offsets[rowId]; p < lookup.offsets[rowId + 1]; p++) {
@@ -2949,10 +3085,11 @@
             if (++work % 768 === 0) yield;
           }
           if (selected.length === lookup.offsets[rowId + 1] - lookup.offsets[rowId]) rows.push(row);
-          else if (selected.length) rows.push({ ...row, ...selected[0], _editionGroup: selected, _repositoryLabels: [...labels] });
+          else if (selected.length) { rows.push({ ...row, ...selected[0], _editionGroup: selected, _repositoryLabels: [...labels] }); newRowBytes += 768 + selected.length * 8 + labels.size * 8; }
         }
         if (++work % 768 === 0 || searchDiagNow() >= deadline) { yield; deadline = searchDiagNow() + 8; }
       }
+      querySharedRowsMemory.set(rows, { token: catalogViewMemoryToken(baseRows), bytes: 256 + rows.length * 8 + newRowBytes });
       return { rows, grouped: true, candidateCount: count, matchCount: matched, membership: membership?.kind || 'row-ids' };
     }
     const physical = [];
@@ -3006,7 +3143,10 @@
       (normalizedSearchValue(bookDisplayTitle(rows[i])).startsWith(prefix) ? leading : remaining).push(rows[i]);
       if ((i + 1) % 768 === 0) yield;
     }
-    return leading.concat(remaining);
+    const prioritized = leading.concat(remaining);
+    const shared = querySharedRowsMemory.get(rows);
+    if (shared) querySharedRowsMemory.set(prioritized, shared);
+    return prioritized;
   }
 
   function filteredNumericBooks(books, query, viewKey) {
@@ -3021,7 +3161,15 @@
 
   function exactSearchRows(books, query, viewKey = unfilteredViewKey()) {
     const cached = exactSearchResultCache;
-    return cached && cached.source === books && cached.query === query && cached.viewKey === viewKey ? cached.rows : null;
+    if (cached && cached.source === books && cached.query === query && cached.viewKey === viewKey) return cached.rows;
+    const recent = recentExactResults.get(query);
+    if (recent?.source !== books || recent.viewKey !== viewKey) return null;
+    recentExactResults.delete(query); recentExactBytes -= recent.bytes;
+    if (cached && cached.source === books && cached.viewKey === viewKey) rememberExactResult(cached);
+    exactSearchResultCache = { source: books, viewKey, query, rows: recent.rows };
+    catalogMemoryBudget.touch('query:recent');
+    scheduleCatalogMemorySync();
+    return recent.rows;
   }
 
   async function prepareExactSearchResults(books, queryText, generation, { useIndexes = false, task = null } = {}) {
@@ -3056,6 +3204,7 @@
     catch (error) { if (error?.name === 'AbortError') return null; throw error; }
     if (!collected.grouped) rows = await groupCatalogEditionsAsync(rows, null, stillCurrent, task);
     if (!rows || !stillCurrent()) return null;
+    if (exactSearchResultCache?.source === books && exactSearchResultCache.viewKey === viewKey) rememberExactResult(exactSearchResultCache);
     exactSearchResultCache = { source: books, query: queryText, viewKey, rows };
     syncCatalogMemoryBudget();
     diagLog('search_numeric_complete', { catalogueBooks: books.length, candidateBooks: collected.candidateCount,
@@ -3142,6 +3291,11 @@
     // restore/build. The existing exact, cooperative path can show correct
     // results while startup's low-priority index warmup proceeds separately.
     // Subsequent searches use the numeric index as soon as it is ready.
+    const parsed = parseAdvancedQuery(appliedSearchQuery);
+    if (!parsed.clauses.some(clause => clause.kind !== 'not' && clause.kind !== 'missing' &&
+        !(clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '')))) {
+      return runExactSearch(generation, { useIndexes: false });
+    }
     const fieldPlan = state.refreshSettings.indexes?.fieldSearch !== false &&
       (isFieldIndexOnlyQuery(appliedSearchQuery) || isMixedFieldTextIndexQuery(appliedSearchQuery));
     const isFieldQuery = Boolean(fieldPlan);
@@ -3174,6 +3328,7 @@
       }
       return runExactSearch(generation, { useIndexes: true });
     }
+    if (readySearchIndex) return runExactSearch(generation, { useIndexes: true });
     if (!isFieldQuery && !readySearchIndex) {
       // Prefer a valid, already persisted compact index instead of needlessly
       // rescanning every book. Bound the disk probe so a missing or slow record
@@ -5942,7 +6097,7 @@
     searchFieldCache.clear();
     sortCache.clear();
     queryResultCache = null;
-    exactSearchResultCache = null;
+    exactSearchResultCache = null; clearRecentExactResults(); clearPhysicalMatchHistory();
     shortQueryResultCache = null;
     fieldQueryResultCache = null;
     shortQueryRowLookupCache = null;
@@ -9383,7 +9538,7 @@
     const yieldSlice = async () => {
       const startedAt = searchDiagNow();
       yieldCount += 1;
-      try { await catalogTaskCheckpoint(task); }
+      try { await catalogTaskCheckpoint(task, false); }
       finally { yieldWaitMs += searchDiagNow() - startedAt; }
     };
     const savedRows = mode === 'grouped' && record.version === 6 && validPackedView(record.grouped)
@@ -9515,7 +9670,10 @@
     const record = {
       ...indexSnapshotMetadata(sourceBooks), key: 'unfilteredView', version: 6, savedAt: Date.now(), viewKey: unfilteredViewStorageKey(viewKey),
       hostCacheStamp: hostBooksCacheStamp, manualCount: state.manualBooks.length,
-      sourceCount: sourceBooks.length, sortedPositions, grouped
+      sourceCount: sourceBooks.length, sortedPositions, grouped,
+      availableColumnKeys: activeColumnsCache.source === sourceBooks && activeColumnsCache.availableKeys &&
+        activeColumnsCache.visibleKey === [...state.hiddenRepositories].sort().join('\u001f')
+        ? [...activeColumnsCache.availableKeys] : previous?.availableColumnKeys || null
     };
     // Flat saves never replace grouped rows. Flat order is a single numeric
     // vector rather than a second array of row objects, string IDs and metadata.
@@ -9630,16 +9788,22 @@
 
   function render() {
     if (appRunMode === 'background') return;
-    const generation = ++renderGeneration;
     const allBooks = combinedBooks();
     const hasSearchQuery = Boolean(appliedSearchQuery.trim());
     const queryNeedsIndex = parseAdvancedQuery(appliedSearchQuery).clauses.length > 0;
-    // The cold, unfiltered catalogue is prepared incrementally. Do not run the
-    // full filter/sort/edition-group pipeline on the UI thread before first paint.
     const initialViewKey = unfilteredViewKey();
-    lastCatalogueRenderRequest = { source: allBooks, viewKey: initialViewKey, query: appliedSearchQuery, generation };
     const hasCachedInitialView = unfilteredViewCache.source === allBooks &&
       unfilteredViewCache.key === initialViewKey && unfilteredViewCache.books;
+    // Multiple UI notifications for the same source/order must join the
+    // in-flight first render instead of cancelling a nearly completed sort.
+    const preparing = initialCatalogPreparation;
+    if (!queryNeedsIndex && !hasCachedInitialView && preparing?.source === allBooks &&
+        preparing.key === initialViewKey && preparing.generation === renderGeneration) {
+      lastCatalogueRenderRequest = { source: allBooks, viewKey: initialViewKey, query: appliedSearchQuery, generation: renderGeneration };
+      return;
+    }
+    const generation = ++renderGeneration;
+    lastCatalogueRenderRequest = { source: allBooks, viewKey: initialViewKey, query: appliedSearchQuery, generation };
     if (!queryNeedsIndex && hasCachedInitialView) scheduleShortSearchWarmup();
     if (!queryNeedsIndex && !hasCachedInitialView) {
       const restored = restorePersistedUnfilteredView(allBooks, initialViewKey);
@@ -9647,7 +9811,11 @@
         unfilteredViewCache = { source: allBooks, key: initialViewKey, books: restored }; scheduleCatalogMemorySync();
         scheduleShortSearchWarmup();
       } else {
-        renderInitialCatalogAsync(generation, allBooks, initialViewKey);
+        const owner = { source: allBooks, key: initialViewKey, generation };
+        initialCatalogPreparation = owner;
+        void renderInitialCatalogAsync(generation, allBooks, initialViewKey).finally(() => {
+          if (initialCatalogPreparation === owner) initialCatalogPreparation = null;
+        });
         return;
       }
     }
@@ -9655,30 +9823,8 @@
     // a non-empty query and no index: that path falls back to scanning the full
     // catalogue synchronously and can freeze the WebView, making Search appear
     // unresponsive. Render an empty loading view until the indexed search can run.
-    const fieldQueryForRender = queryNeedsIndex && state.refreshSettings.indexes?.fieldSearch !== false
-      ? (isFieldIndexOnlyQuery(appliedSearchQuery) || isMixedFieldTextIndexQuery(appliedSearchQuery)) : null;
-    const activeFieldIndexes = fieldQueryForRender ? fieldQueryForRender.fields.map(field => {
-      const owner = fieldSearchIndexCaches.get(field); return owner?.books === allBooks ? owner.index : null;
-    }) : [];
-    const hasCurrentBaseView = unfilteredViewCache.source === allBooks &&
-      unfilteredViewCache.key === unfilteredViewKey() && Boolean(unfilteredViewCache.books);
-    // All field/mixed paths resolve candidates through the current display
-    // rows, including flat mode. Mixed queries do not require a full-text index.
-    const fieldIndexReadyForSnapshot = Boolean(fieldQueryForRender && activeFieldIndexes.length === fieldQueryForRender.fields.length &&
-      activeFieldIndexes.every(index => index && index.bookCount === allBooks.length) && hasCurrentBaseView);
-    const indexReadyForSnapshot = fieldQueryForRender
-      ? fieldIndexReadyForSnapshot
-      : (searchIndexCache.books === allBooks && Boolean(searchIndexCache.index) &&
-        (!searchIndexCache.index.partial || (!needsPartialSearchBaseView(appliedSearchQuery) || (unfilteredViewCache.source === allBooks && unfilteredViewCache.key === unfilteredViewKey() && Boolean(unfilteredViewCache.books)))));
-    // During a catalogue refresh the searchable snapshot can change before its
-    // replacement index is ready. Keep the result area empty with the loading
-    // indicator rather than exposing an unfiltered 250k-row catalogue.
-    // A catalogue snapshot can change after a search has completed (for
-    // example when the post-display library sync commits its final array).
-    // Never call filteredBooks against that unindexed snapshot: its legacy
-    // fallback would scan all 254k books and could run several times as the
-    // snapshot grows. Re-enter the normal restore path once, then render only
-    // after the matching index is ready.
+    // Exact prepared rows are authoritative. An index may be absent or
+    // evicted without changing the correctness of an already prepared result.
     const searchIndexEnabled = state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false;
     const exactRows = queryNeedsIndex ? exactSearchRows(allBooks, appliedSearchQuery) : null;
     if (queryNeedsIndex && searchInProgress && !exactRows) { setCatalogLoadingStatus(true); return; }
@@ -9969,9 +10115,13 @@
       const restored = await restorePersistedUnfilteredViewAsync(allBooks, viewKey, generation);
       if (!stillCurrent()) return;
       if (restored) {
+        const record = persistedViewMatches(allBooks, viewKey) ? persistedUnfilteredView : null;
+        const keys = record?.availableColumnKeys;
+        const defined = new Set(columnDefinitions().map(column => column.key));
+        const availableKeys = Array.isArray(keys) && keys.every(key => defined.has(key))
+          ? new Set(keys) : await columnDataKeysAsync(allBooks, stillCurrent);
+        if (!availableKeys || !stillCurrent()) return;
         unfilteredViewCache = { source: allBooks, key: viewKey, books: restored }; scheduleCatalogMemorySync();
-        const visibleBooks = (function* () { for (const row of restored) { if (row?._editionGroup?.length) yield* row._editionGroup; else yield row; } })();
-        const availableKeys = columnDataKeys(visibleBooks);
         const columns = columnsWithData(availableKeys);
         activeColumnsCache = { source: combinedBooks(), sourceCount: combinedBooks().length, hostStamp: hostBooksCacheStamp, hostBooksRef: state.hostBooks, manualBooks: state.manualBooks, visibleKey: [...state.hiddenRepositories].sort().join('\u001f'), hiddenKey: [...state.hiddenColumns].sort().join('\u001f'), orderKey: state.columnOrder.join('\u001f'), availableKeys, columns };
         finishPreparation('persisted-view', restored);
@@ -9993,10 +10143,10 @@
       if (!sorted || !stillCurrent()) return;
       const grouped = await groupCatalogEditionsAsync(sorted, generation, stillCurrent);
       if (!grouped || !stillCurrent()) return;
+      const availableKeys = await columnDataKeysAsync(allBooks, stillCurrent);
+      if (!availableKeys || !stillCurrent()) return;
       unfilteredViewCache = { source: allBooks, key: viewKey, books: grouped }; scheduleCatalogMemorySync();
-      const availableKeys = columnDataKeys(visible);
       const columns = columnsWithData(availableKeys);
-      if (!stillCurrent()) return;
       activeColumnsCache = { source: combinedBooks(), sourceCount: combinedBooks().length, hostStamp: hostBooksCacheStamp, hostBooksRef: state.hostBooks, manualBooks: state.manualBooks, visibleKey: [...state.hiddenRepositories].sort().join('\u001f'), hiddenKey: [...state.hiddenColumns].sort().join('\u001f'), orderKey: state.columnOrder.join('\u001f'), availableKeys, columns };
       finishPreparation('rebuilt-view', grouped);
       // Persist after the first paint, not in the critical rendering path.
@@ -12178,6 +12328,15 @@
       .replace(/['"׳״.,;:()\[\]{}\-_/\\\s]+/g, ' ').trim().toLowerCase();
   }
   function normalizeAuthorKey(value) {
+    if (value == null || value === '') return '';
+    const raw = typeof value === 'string' ? value : String(value);
+    const cached = authorKeyCache.get(raw);
+    if (cached !== undefined) return cached;
+    const normalized = computeAuthorKey(raw);
+    authorKeyCache.set(raw, normalized);
+    return normalized;
+  }
+  function computeAuthorKey(value) {
     const original = normalizeText(value);
     if (!original) return '';
     let name = original;
@@ -12234,12 +12393,11 @@
     authorTitleSetCache.set(book, result);
     return result;
   }
+  const UNOFFICIAL_LETTER_PATH = normalizeText('שו״ת גאונים איגרות');
   function computeAuthorTitleSetGroup(book) {
-    if (!unofficialDatabaseBook(book)) return null;
     const path = normalizeText(book?.path || book?.categoryPath || '');
-    let kind = '';
-    if (path.includes(normalizeText('שו״ת גאונים איגרות')) || path.includes(normalizeText('שו"ת גאונים איגרות'))) kind = 'letters';
-    if (!kind) return null;
+    const kind = path.includes(UNOFFICIAL_LETTER_PATH) ? 'letters' : '';
+    if (!kind || !unofficialDatabaseBook(book)) return null;
     const author = clean(book?.author);
     const authorKey = normalizeAuthorKey(author);
     if (!authorKey) return null;
@@ -12309,9 +12467,14 @@
       // Normalizing the whole document once is dramatically cheaper for
       // uncached full-catalogue searches than 15 field-cache lookups per book.
       // Field-qualified searches continue using their own normalized cache.
-      haystack = normalizeText([bookDisplayTitle(book), book.extraTitles, book.author, book.additionalAuthors,
+      const fields = [bookDisplayTitle(book), book.extraTitles, book.author, book.additionalAuthors,
         book.topics, book.repository, repositoryLabel(book), book.serialNumber, book.publisher,
-        book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type), book.note].join(' '));
+        book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type)];
+      const note = book.note;
+      if (typeof note === 'string' && note.length >= 64) {
+        const head = normalizeText(fields.join(' ')), tail = normalizedSearchValue(note);
+        haystack = head && tail ? head + ' ' + tail : head || tail;
+      } else { fields.push(note); haystack = normalizeText(fields.join(' ')); }
       if (coldQueryDocBytes + haystack.length * 2 + 32 > COLD_QUERY_DOC_LIMIT) searchCache.set(book, haystack);
     }
     const cost = haystack.length * 2 + 32; // string and weak-entry overhead
@@ -12852,24 +13015,34 @@
   }
   function columnHasData(key, books) { return books.some(book => columnValue(book, key) !== ''); }
   const CATALOG_DERIVED_COLUMN_KEYS = new Set(['repository', 'title', 'type', 'subject', 'additionalSubjects']);
-  function columnDataKeys(books, visibleOnly = false) {
+  function* collectColumnDataKeys(books, visibleOnly = false) {
     const pending = new Set(columnDefinitions().map(column => column.key));
     const available = new Set();
+    const hidden = visibleOnly ? ensureHiddenRepositoriesSet() : null;
+    let work = 0;
     for (const book of books) {
-      if (visibleOnly && !repositoryIsVisible(book)) continue;
+      if (++work % CATALOG_PREPARE_CHUNK === 0) yield;
+      if (hidden?.size && !repositoryIsVisible(book, hidden)) continue;
       for (const key of pending) {
-        // The source catalogue is usually made of physical rows, most
-        // optional metadata columns are empty. Avoid constructing an array
-        // of editions or invoking column rendering for an absent scalar.
         if (!book?._editionGroup?.length && !book?._personalFolderPlaceholder &&
-            !CATALOG_DERIVED_COLUMN_KEYS.has(key) &&
-            !clean(book?.[key])) continue;
+            !CATALOG_DERIVED_COLUMN_KEYS.has(key) && !clean(book?.[key])) continue;
         if (columnValue(book, key) === '') continue;
         available.add(key); pending.delete(key);
       }
       if (!pending.size) break;
     }
     return available;
+  }
+  function columnDataKeys(books, visibleOnly = false) {
+    return BookCatalogQuery.runSync(collectColumnDataKeys(books, visibleOnly));
+  }
+  async function columnDataKeysAsync(books, stillCurrent) {
+    try {
+      return await runCatalogHeavyTask(`view:columns:${++catalogHeavySequence}`, task =>
+        BookCatalogQuery.run(collectColumnDataKeys(books, true), {
+          pause: () => catalogTaskCheckpoint(task, false), isCurrent: stillCurrent
+        }), { optional: false, priority: 10, isCurrent: stillCurrent });
+    } catch (error) { if (error?.name === 'AbortError') return null; throw error; }
   }
   function columnsWithData(keys) { return orderedColumnDefinitions().filter(column => !state.hiddenColumns.has(column.key) && keys.has(column.key)); }
   function activeColumns(books) { return columnsWithData(columnDataKeys(books)); }
