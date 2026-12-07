@@ -59,7 +59,8 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
             // Warm each query once outside the repeated measurements. First
             // index build latency is reported separately rather than hidden.
             version.firstQuery = await page.evaluate(query => __catalogTest.query(query), queries[0]);
-            for (const query of queries) await page.evaluate(query => __catalogTest.query(query), query);
+            version.firstPass = { [queries[0]]: version.firstQuery.elapsedMs };
+            for (const query of queries.slice(1)) version.firstPass[query] = (await page.evaluate(query => __catalogTest.query(query), query)).elapsedMs;
             const before = await cdp.sample(true);
             const longTaskStart = await page.evaluate(() => __host.longTasks.length);
             const startedAt = Date.now();
@@ -84,7 +85,7 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
     for (const version of versions) {
       const resources = version.resources;
       report.results.push({ label: version.label, source: version.server.metadata, coldBootToPaintMs: summary(version.cold), warmBootToPaintMs: summary(version.warm), bootRuns: version.bootRuns,
-        firstQuery: version.firstQuery, queries: Object.fromEntries(Object.entries(version.queries).map(([query, result]) => [query, { rows: result.rows, firstIds: result.ids, orderedPhysicalDigest: result.digest, switchingToPaintMs: summary(result.switching), repeatToPaintMs: summary(result.repeat), indexReady: result.indexReady }])),
+        firstQuery: version.firstQuery, firstPassMs: version.firstPass, queries: Object.fromEntries(Object.entries(version.queries).map(([query, result]) => [query, { rows: result.rows, firstIds: result.ids, orderedPhysicalDigest: result.digest, switchingToPaintMs: summary(result.switching), repeatToPaintMs: summary(result.repeat), indexReady: result.indexReady }])),
         resources: { ...resources, sampledMainHeapPeakBytes: Math.max(0, ...(resources?.observations.heapSamples || []).map(item => item.usedJSHeapSize)), longTaskDurationsMs: summary((resources?.observations.longTasks || []).map(item => item.duration)) } });
     }
     report.resultAgreement = report.results.length < 2 ? null : queries.every(query => {
@@ -96,6 +97,6 @@ const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'Scri
   finally {
     await fs.mkdir(path.dirname(path.resolve(options.output)), { recursive: true }); await fs.writeFile(options.output, JSON.stringify(report, null, 2));
     await browser.close(); await Promise.all(servers.map(server => server.close()));
-    console.log(JSON.stringify({ status: report.status, output: options.output, versions: report.results.map(row => ({ label: row.label, coldMedianMs: row.coldBootToPaintMs.median, warmMedianMs: row.warmBootToPaintMs.median, firstQueryMs: row.firstQuery?.elapsedMs, switchingMedianMs: Object.fromEntries(Object.entries(row.queries).map(([q, m]) => [q,m.switchingToPaintMs.median])) })) }));
+    console.log(JSON.stringify({ status: report.status, output: options.output, versions: report.results.map(row => ({ label: row.label, coldMedianMs: row.coldBootToPaintMs.median, warmMedianMs: row.warmBootToPaintMs.median, firstQueryMs: row.firstQuery?.elapsedMs, firstPassMs: row.firstPassMs, switchingMedianMs: Object.fromEntries(Object.entries(row.queries).map(([q, m]) => [q,m.switchingToPaintMs.median])) })) }));
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

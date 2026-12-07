@@ -686,7 +686,7 @@
   let catalogQueueRunning = false;
   // Only a fully paged and persisted Otzar catalogue may suppress a later
   // only-missing startup load. A few cached rows are not proof of completion.
-  let otzarCatalogueComplete = null;
+  const OTZAR_DISPLAY_REVISION = 1;
   let catalogExportRunning = false;
   const catalogExportWaiters = [];
   const catalogSourceStatus = new Map();
@@ -3561,8 +3561,6 @@
         completeCatalogSourceBooks = record.complete ? books : null;
         catalogSummaryReady = !record.legacy && record.complete && record.summary?.savedAt === record.savedAt;
         if (!record.legacy) lastCatalogWrites[record.complete ? 'completeCatalog' : 'hostBooks'] = { books, revision: 0 };
-        const sourceCompleteness = record.summary?.sourceCompleteness;
-        if (sourceCompleteness && 'otzar' in sourceCompleteness) otzarCatalogueComplete = sourceCompleteness.otzar === true;
         status = 'loaded';
       }
     } catch (error) {
@@ -3745,6 +3743,7 @@
         store.replace(key, published.books, {
           complete: published.descriptor.complete, descriptor: published.descriptor
         });
+        if (key === 'otzar') catalogSummaryReady = false;
         changed = true;
         diagLog('catalogue_provider_baseline_aligned', {
           provider: key, hadUnpublishedRows: Boolean(local?.dirty),
@@ -3784,7 +3783,9 @@
             await store.rebasePublished(source, saved.books, saved.descriptor);
             adoptProviderBooks(store);
           }
-          if (!forceRefresh && saved.descriptor.complete && !store.sources.get(source)?.dirty) {
+          if (!forceRefresh && saved.descriptor.complete && !store.sources.get(source)?.dirty &&
+              (source !== 'otzar' || saved.descriptor.formatRevision === OTZAR_DISPLAY_REVISION)) {
+            if (source === 'otzar') catalogSummaryReady = false;
             // This exact source is already durable. Leave union publication to the queue.
             return { shared: true };
           }
@@ -4287,9 +4288,9 @@
 
   function providerAlreadyDisplayed(provider) {
     const source = catalogProviderStore?.sources.get(provider);
+    if (provider === 'otzar') return source?.descriptor?.complete === true && source.descriptor.formatRevision === OTZAR_DISPLAY_REVISION && source.formatRevision === OTZAR_DISPLAY_REVISION;
     if (source?.descriptor) return source.complete === true;
     const hasRows = state.hostBooks.some(book => book?.source === 'external' && clean(book?.external?.provider).toLowerCase() === provider);
-    if (provider === 'otzar') return hasRows && otzarCatalogueComplete === true;
     return hasRows;
   }
 
@@ -4348,7 +4349,6 @@
     catalogQueueRunning = true;
     catalogSourceStatus.clear();
     diagLog('catalogue_queue_start', { generation, onlyMissing, renderFirstAvailable, hostBooks: initialHostBooks.length, catalogueBooks: initialSnapshot.length, completeSnapshotCurrent: initialComplete });
-    let otzarLoadedThisRun = false;
     let firstAvailableCatalogueRendered = false;
 
     const runSource = async (key, label, loader) => {
@@ -4401,11 +4401,6 @@
         diagLog('catalogue_native_baseline_recovery_complete', { generation, hostBooks: state.hostBooks.length });
       }
       await alignExternalProviderBaselines({ onlyUnbased: onlyMissing });
-      if (otzarCatalogueComplete === null) {
-        const savedCompletion = await safeStorageGet('otzar_catalogue_complete_v1');
-        if (!isCurrent()) return cancel('completion-marker-read');
-        otzarCatalogueComplete = savedCompletion === true || savedCompletion?.complete === true;
-      }
       // Preserve the requested provider order. Existing complete providers are
       // skipped in onlyMissing mode; their snapshot must remain untouched.
       const tasks = [];
@@ -4426,8 +4421,7 @@
         const books = await loadConfiguredExternalBooks(['otzar']);
         if (!isCurrent()) return { cancelled: true };
         if (!books.length) throw new Error('לא הוחזרו רשומות מאוצר החכמה. בדוק שהמאגר החיצוני זמין והגדרתו מופעלת.');
-        await mergeExternalProviderBooks('otzar', books, { renderNow: false, persist: false });
-        otzarLoadedThisRun = true;
+        await mergeExternalProviderBooks('otzar', books, { renderNow: false, persist: false, formatRevision: books.otzarDisplayRevision || null });
       });
       planSource('responsa', 'בר אילן', async () => {
         const books = await loadResponsaBooks();
@@ -4468,8 +4462,8 @@
         const commitStartedAt = searchDiagNow();
         diagLog('catalogue_queue_commit_start', { generation, reason: commitReason, hostBooks: commitBooks.length });
         const saved = await persistCompleteCatalogCache(commitBooks);
-        // Persistence catches storage failures internally. Only its committed
-        // snapshot marker authorizes publishing the Otzar completion marker.
+        // Persistence catches storage failures internally. The format marker is
+        // published atomically with the source descriptor and complete manifest.
         result.committed = saved && isCompleteCatalogCacheCurrent(state.hostBooks);
         diagLog('catalogue_queue_commit_complete', { generation, reason: commitReason, hostBooks: commitBooks.length, committed: result.committed, elapsedMs: +(searchDiagNow() - commitStartedAt).toFixed(3) });
         if (!isCurrent()) return cancel('during-cache-commit');
@@ -4484,11 +4478,6 @@
             message: detail || 'Complete catalog cache was not committed' });
           if (appRunMode !== 'background')
             showNotice(`רענון הספריות לא הושלם: השמירה נכשלה${detail ? `: ${detail.slice(0, 160)}` : ''}`, true);
-        }
-        if (otzarLoadedThisRun && result.committed && !result.failedSources.includes('otzar')) {
-          await safeStorageSet('otzar_catalogue_complete_v1', { complete: true, savedAt: new Date().toISOString() });
-          if (!isCurrent()) return cancel('completion-marker-write');
-          otzarCatalogueComplete = true;
         }
         if (appRunMode !== 'background') void scheduleCategoryPathEnrichment();
       } else {
@@ -4589,7 +4578,11 @@
     const { renderNow = true, persist = true } = options;
     if (!Array.isArray(books)) return false;
     const store = await prepareCatalogProviderSources();
-    const changed = await store.compareAndReplace(provider, deduplicateBooks(books), { complete: true });
+    const previousFormat = store.sources.get(provider)?.formatRevision;
+    const changed = await store.compareAndReplace(provider, deduplicateBooks(books), { complete: true,
+      ...('formatRevision' in options ? { formatRevision: options.formatRevision } : {}) });
+    // Even identical rows need a new atomic manifest when the migration marker changes.
+    if (previousFormat !== store.sources.get(provider)?.formatRevision) catalogSummaryReady = false;
     if (changed) adoptProviderBooks(store);
     if (changed && renderNow) { rebuildTypeFilter(); render(); }
     if (persist) await persistHostBooksCache(state.hostBooks);
@@ -4941,6 +4934,7 @@
             // Do not spread a whole external catalogue into push(): Otzar can
             // return 160k+ books and exceed the engine's argument limit.
             // Append in bounded chunks while preserving the provider order.
+            if (item.provider === 'otzar' && loaded.length && otzarColumns?.has('volume')) books.otzarDisplayRevision = OTZAR_DISPLAY_REVISION;
             const chunkSize = 1000;
             for (let offset = 0; offset < loaded.length; offset += chunkSize) {
               books.push(...loaded.slice(offset, offset + chunkSize));
@@ -12743,6 +12737,26 @@
       return matchesAdvancedQuery(book, { clauses: [clause] });
     });
   }
+  // Once the bounded document cache is full, a broad scan must not repeatedly
+  // allocate and evict thousands of normalized documents. For a single Hebrew
+  // or ASCII word, punctuation only introduces boundaries; final letters and
+  // ASCII case can be matched directly. Other Unicode uses the exact old path.
+  function compileRawWordMatcher(word) {
+    if (!/^[a-z0-9\u05d0-\u05ea]+$/.test(word)) return null;
+    const equivalents = { 'כ': '[כך]', 'מ': '[מם]', 'נ': '[נן]', 'פ': '[פף]', 'צ': '[צץ]' };
+    return new RegExp(Array.from(word, letter => equivalents[letter] || letter).join(''), 'i');
+  }
+  function exactOverflowWordMatch(book, matcher, word) {
+    const cached = coldQueryDocs.get(book) ?? searchCache.get(book);
+    if (cached !== undefined) return cached.includes(word);
+    const raw = [bookDisplayTitle(book), book.extraTitles, book.author, book.additionalAuthors,
+      book.topics, book.repository, repositoryLabel(book), book.serialNumber, book.publisher,
+      book.printingPlace, book.printingYear, book.path, book.type, displayFileType(book.type), book.note].join(' ');
+    // No compatibility characters, combining marks or non-ASCII whitespace:
+    // the original normalization cannot create a new unbroken word here.
+    if (!/[^\x00-\x7f\u05d0-\u05ea]/.test(raw)) return matcher.test(raw);
+    return normalizeText(raw).includes(word);
+  }
   const advancedVerificationCache = new WeakMap();
   function matchesAdvancedQuery(book, parsedQuery) {
     if (!parsedQuery?.clauses?.length) return true;
@@ -12752,12 +12766,19 @@
         clause, words: clause.kind === 'text' ? searchClauseWords(clause) : null,
         range: clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue)
           ? clause.rawValue.split(/\s*[-–—]\s*/).map(Number) : null,
+        rawMatcher: clause.kind === 'text' && searchClauseWords(clause).length === 1 ? compileRawWordMatcher(searchClauseWords(clause)[0]) :
+          clause.kind === 'not' ? compileRawWordMatcher(clause.value) : null,
         cost: clause.kind === 'text' || clause.kind === 'not' ? 2 : clause.field === 'note' ? 1 : 0
       })).sort((a, b) => a.cost - b.cost);
       advancedVerificationCache.set(parsedQuery, plan);
     }
     let haystack;
-    for (const { clause, words, range } of plan) {
+    for (const { clause, words, range, rawMatcher } of plan) {
+      if (rawMatcher && coldQueryDocBytes >= COLD_QUERY_DOC_LIMIT - 4096 && haystack === undefined) {
+        const found = exactOverflowWordMatch(book, rawMatcher, clause.kind === 'text' ? words[0] : clause.value);
+        if (clause.kind === 'not' ? found : !found) return false;
+        continue;
+      }
       if (clause.kind === 'text') {
         haystack ??= bookSearchHaystack(book);
         for (const word of words) if (!haystack.includes(word)) return false;

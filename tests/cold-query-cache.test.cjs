@@ -90,3 +90,18 @@ test('shared normalization preserves the entire document across metadata boundar
     assert.equal(c.bookSearchHaystack(book),expected);
   }
 });
+
+test('overflow raw word verifier agrees with normalized documents across Hebrew and Unicode', () => {
+  const c=loadSearchRuntime({extraExports:'compileRawWordMatcher, exactOverflowWordMatch, normalizeText,'});
+  const fields=['title','extraTitles','author','additionalAuthors','topics','repository','serialNumber','publisher','printingPlace','printingYear','path','type','note'];
+  const values=['מלך', 'מלכ', 'שָׁלוֹם', 'שלום', 'ＡＢＣ', 'ABC', 'ΟΣ', 'a-b', 'א״ב', 'ספרים', 'ספרימ', '\u0301אב', '  /  ', null, 123, 'abc\u200fdef'];
+  for (const field of fields) for (const value of values) {
+    const book={id:field+String(value), [field]:value};
+    for (const rawWord of ['מלך','שלום','ABC','ab','אב','ספרים','123','def','לאנמצא']) {
+      const word=c.normalizeText(rawWord), matcher=c.compileRawWordMatcher(word);
+      const actual=c.exactOverflowWordMatch({...book},matcher,word);
+      const expected=c.bookSearchHaystack(book).includes(word);
+      assert.equal(actual,expected,field+': '+value+' / '+word);
+    }
+  }
+});

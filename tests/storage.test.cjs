@@ -13,7 +13,7 @@ function storageHarness(t, memory = createMemoryStore()) {
   const c = loadSearchRuntime({ file: path.join(sourceRoot, 'script.js'), extraExports: `
     persistHostBooksCache, persistCompleteCatalogCache, markHostBooksDirty, isCompleteCatalogCacheCurrent,
     loadCachedHostBooks, loadHostBooks, nativeProviderNeedsBaselineRecovery, withCatalogSourceRefresh, alignExternalProviderBaselines, adoptProviderBooks,
-    prepareCatalogProviderSources, persistRefreshedCatalogSource,
+    prepareCatalogProviderSources, persistRefreshedCatalogSource, providerAlreadyDisplayed, mergeExternalProviderBooks,
     mockNativeLibraryFetch(rows) { fetchLibraryBooks = async () => rows; },
     setupStore(backend, module) { BookCatalogRuntime.store = module; setCatalogStorageBackendForTests(backend); },
     providerStore() { return catalogStorageServices().store; },
@@ -490,4 +490,58 @@ test('large branch assembly does not spread a catalogue into function arguments'
       extractBooks=async () => Array.from({length:140000},(_,i)=>({bookUid:String(i)}));`});
   const rows=await c.fetchLibraryBooks();
   assert.equal(rows.length,140000); assert.equal(rows[0].bookUid,'0'); assert.equal(rows.at(-1).bookUid,'139999');
+});
+
+test('Otzar display revision migrates identical rows without rewriting book chunks and is persisted atomically', async t => {
+  const h = storageHarness(t);
+  h.c.state.hostBooks = [host(1), external(2, 'otzar')];
+  assert.equal(await h.c.persistCompleteCatalogCache(h.c.state.hostBooks), true);
+  assert.equal(h.c.providerAlreadyDisplayed('otzar'), false);
+  const old = (await h.read({ source: 'otzar' })).descriptor;
+  await h.c.mergeExternalProviderBooks('otzar', [external(2, 'otzar')], { renderNow: false, persist: false, formatRevision: 1 });
+  assert.equal(h.c.providerAlreadyDisplayed('otzar'), false, 'uncommitted revision must not be accepted');
+  assert.equal(await h.c.persistRefreshedCatalogSource('otzar'), true);
+  assert.equal(h.c.providerAlreadyDisplayed('otzar'), true);
+  assert.equal(h.records.get('catalogSummary').sourceFormats.otzar, null, 'summary still describes the last complete manifest');
+  const next = (await h.read({ source: 'otzar' })).descriptor;
+  assert.equal(next.formatRevision, 1);
+  assert.deepEqual(next.chunks, old.chunks);
+  assert.equal(await h.c.persistCompleteCatalogCache(h.c.state.hostBooks), true);
+  assert.equal(h.records.get('catalogSummary').sourceFormats.otzar, 1);
+  const other = storageHarness(t, h);
+  await other.c.loadCachedHostBooks();
+  assert.equal(other.c.providerAlreadyDisplayed('otzar'), true);
+});
+
+test('failed Otzar migration preserves the previous revision and is retried after reopening', async t => {
+  const h = storageHarness(t);
+  h.c.state.hostBooks = [host(1), external(2, 'otzar')];
+  assert.equal(await h.c.persistCompleteCatalogCache(h.c.state.hostBooks), true);
+  const original = h.records.get('completeCatalog');
+  await h.c.mergeExternalProviderBooks('otzar', [{ ...external(2, 'otzar'), title: 'ספר – חלק ב' }], { renderNow: false, persist: false, formatRevision: 1 });
+  h.setFailure(({ puts }) => puts.some(row => row.key === 'catalogSourceLatest:otzar') ? new Error('storage offline') : null);
+  assert.equal(await h.c.persistRefreshedCatalogSource('otzar'), false);
+  h.setFailure(null);
+  assert.deepEqual(h.records.get('completeCatalog'), original);
+  const reopened = storageHarness(t, h);
+  await reopened.c.loadCachedHostBooks();
+  assert.equal(reopened.c.providerAlreadyDisplayed('otzar'), false);
+  assert.equal(reopened.c.state.hostBooks.find(b => b.source === 'external').title, external(2, 'otzar').title);
+});
+
+test('source lock does not allow an old Otzar descriptor to skip the requested migration', async t => {
+  const h = storageHarness(t);
+  h.c.state.hostBooks = [host(1), external(2, 'otzar')];
+  assert.equal(await h.c.persistCompleteCatalogCache(h.c.state.hostBooks), true);
+  const other = storageHarness(t, h);
+  await other.c.loadCachedHostBooks();
+  h.c.state.hostBooks = [host(1), external(2, 'otzar'), external(3, 'otzar')];
+  assert.equal(await h.c.persistCompleteCatalogCache(h.c.state.hostBooks), true);
+  let loaded = 0;
+  await other.c.withCatalogSourceRefresh('otzar', async () => {
+    loaded++;
+    await other.c.mergeExternalProviderBooks('otzar', [external(2,'otzar'), external(3,'otzar')], { renderNow: false, persist: false, formatRevision: 1 });
+  });
+  assert.equal(loaded, 1);
+  assert.equal(other.c.providerAlreadyDisplayed('otzar'), true);
 });
