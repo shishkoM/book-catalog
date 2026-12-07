@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 263;
+  const BUILD_TRACKING_ID = 264;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -5828,24 +5828,42 @@
     const selectedFolders = Object.entries(personalFolderSettings.folders)
       .filter(([, config]) => config?.selected === true)
       .sort((a, b) => a[0].length - b[0].length);
-    const personalFolderBooks = new Map();
+    const folderConfigByPath = new Map(selectedFolders);
+    const personalFolderGroups = new Map();
     const cleanLegacyViewMetadata = cachedHostBooksNeedingViewCleanup === state.hostBooks;
     let cleanedViewBooks = 0, restoredPhysicalTitles = 0;
-    const hosts = state.hostBooks.map(host => {
+    const hosts = [];
+    for (const host of state.hostBooks) {
       if (cleanLegacyViewMetadata) {
         const cleaned = stripLegacyHostViewMetadata(host);
         if (cleaned) cleanedViewBooks += 1;
         if (cleaned === 2) restoredPhysicalTitles += 1;
       }
       const path = selectedFolders.length ? normalizePath(host.path || host.categoryPath) : '';
-      const matchingFolder = path && selectedFolders.find(([folder]) => path === folder || path.startsWith(`${folder} /`));
-      if (matchingFolder) {
-        const [folder, config] = matchingFolder;
-        if (!personalFolderBooks.has(folder)) personalFolderBooks.set(folder, []);
-        personalFolderBooks.get(folder).push({ host, path, config });
-        // Once a personal folder is selected, its individual books never enter
-        // the catalogue. The optional folder display is represented separately.
-        return null;
+      // Check ancestors shortest-first, preserving parent precedence without
+      // scanning every selected folder for every physical book.
+      let folder = '', config;
+      if (path) {
+        let end = path.indexOf(' / ');
+        while (end !== -1) {
+          const ancestor = path.slice(0, end);
+          if (folderConfigByPath.has(ancestor)) { folder = ancestor; break; }
+          end = path.indexOf(' / ', end + 3);
+        }
+        if (!folder && folderConfigByPath.has(path)) folder = path;
+        config = folderConfigByPath.get(folder);
+      }
+      if (config) {
+        if (config.showFolder === true) {
+          let groups = personalFolderGroups.get(folder);
+          if (!groups) personalFolderGroups.set(folder, groups = new Map());
+          const child = config.childrenMode === 'separate' ? path.slice(folder.length).replace(/^\s*\/\s*/, '').split(' / ')[0] : '';
+          const groupPath = child ? `${folder} / ${child}` : folder;
+          const entry = groups.get(groupPath);
+          if (entry) entry.count++;
+          else groups.set(groupPath, { host, count: 1 });
+        }
+        continue;
       }
       const overlay = overlays.size ? overlays.get(hostIdentityKey(host)) : null;
       const merged = overlay ? { ...host, _baseBook: host, _overlayUid: overlay.uid } : host;
@@ -5855,8 +5873,8 @@
       }
       if (merged._personalFolderGroupKey !== undefined) delete merged._personalFolderGroupKey;
       if (merged._personalFolderGroupTitle !== undefined) delete merged._personalFolderGroupTitle;
-      return merged;
-    }).filter(Boolean);
+      hosts.push(merged);
+    }
     if (cleanLegacyViewMetadata) {
       cachedHostBooksNeedingViewCleanup = null;
       if (restoredPhysicalTitles) recordLegacyTitleRepair(restoredPhysicalTitles);
@@ -5867,19 +5885,10 @@
     // The underlying personal books remain excluded, even when a folder row is visible.
     for (const [folder, config] of selectedFolders) {
       if (config?.showFolder !== true) continue;
-      const entries = personalFolderBooks.get(folder) || [];
-      if (!entries.length) continue;
-      const groups = new Map();
-      if (config.childrenMode === 'separate') {
-        for (const entry of entries) {
-          const remainder = entry.path.slice(folder.length).replace(/^\s*\/\s*/, '');
-          const child = remainder.split(' / ')[0];
-          const groupPath = child ? `${folder} / ${child}` : folder;
-          if (!groups.has(groupPath)) groups.set(groupPath, entry);
-        }
-      } else {
-        groups.set(folder, entries[0]);
-      }
+      const groups = personalFolderGroups.get(folder);
+      if (!groups) continue;
+      let totalCount = 0;
+      if (config.childrenMode === 'separate' && groups.has(folder)) for (const sample of groups.values()) totalCount += sample.count;
       for (const [groupPath, sample] of groups) {
         const title = groupPath.split(' / ').pop();
         personalFolderEntries.push({
@@ -5891,7 +5900,7 @@
           _personalFolderGroupKey: `personal-folder:${groupPath}`,
           _personalFolderGroupTitle: title,
           _folderPath: groupPath,
-          _folderBookCount: entries.filter(item => item.path === groupPath || item.path.startsWith(`${groupPath} /`)).length,
+          _folderBookCount: groupPath === folder && totalCount ? totalCount : sample.count,
           _folderSample: sample.host
         });
       }
@@ -7508,16 +7517,10 @@
         keys = { title: catalogSortTitle(book), identity: clean(book.bookUid || book.uid || book.id) };
         sortKeys?.set(book, keys);
       }
-      decorated[index] = { book, index, title: keys.title, identity: keys.identity, repositorySort: repositorySortInfo(book) };
+      decorated[index] = decorateCatalogSortRow(book, index, 'title', keys.title);
       if (index && index % 1200 === 0) await catalogTaskCheckpoint(task);
     }
-    const compare = (a, b) => {
-      const primary = catalogCompare(a.title, b.title);
-      if (primary) return primary;
-      const repository = compareRepositorySortInfo(a.repositorySort, b.repositorySort);
-      if (repository) return repository;
-      return catalogCompare(a.title, b.title) || catalogCompare(a.identity, b.identity) || a.index - b.index;
-    };
+    const compare = (a, b) => compareDecoratedCatalogRows(a, b, 1);
     let source = decorated, target = new Array(decorated.length), operations = 0;
     for (let width = 1; width < source.length; width *= 2) {
       for (let left = 0; left < source.length; left += width * 2) {
@@ -9802,19 +9805,12 @@
       for (let i = start; i < end; i += 1) {
         const book = books[i];
         const title = catalogSortTitle(book);
-        decorated[i] = { book, index: i, primary: key === 'title' ? title : sortValue(book, key), title,
-          identity: clean(book.bookUid || book.uid || book.id), repositorySort: repositorySortInfo(book) };
+        decorated[i] = decorateCatalogSortRow(book, i, key, title);
       }
       if (end < books.length) await catalogTaskCheckpoint(task, false);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
     }
-    const compare = (a, b) => {
-      const primaryCompare = factor * catalogCompare(a.primary, b.primary);
-      if (primaryCompare) return primaryCompare;
-      const repositoryCompare = compareRepositorySortInfo(a.repositorySort, b.repositorySort);
-      if (repositoryCompare) return repositoryCompare;
-      return catalogCompare(a.title, b.title) || catalogCompare(a.identity, b.identity) || a.index - b.index;
-    };
+    const compare = (a, b) => compareDecoratedCatalogRows(a, b, factor);
     // Bottom-up stable merge sort, yielding after a bounded number of comparisons
     // rather than after an entire O(n) merge pass. This is the key to avoiding
     // multi-second UI stalls on large catalogues.
@@ -12521,16 +12517,24 @@
       return matchesAdvancedQuery(book, { clauses: [clause] });
     });
   }
+  const advancedVerificationCache = new WeakMap();
   function matchesAdvancedQuery(book, parsedQuery) {
-    // Do not build the all-fields haystack for field-qualified clauses. On a
-    // broad repository query that used to normalize and concatenate every
-    // searchable field for nearly 200k candidates, although only repository
-    // metadata was needed.
+    if (!parsedQuery?.clauses?.length) return true;
+    let plan = advancedVerificationCache.get(parsedQuery);
+    if (!plan) {
+      plan = parsedQuery.clauses.map(clause => ({
+        clause, words: clause.kind === 'text' ? searchClauseWords(clause) : null,
+        range: clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue)
+          ? clause.rawValue.split(/\s*[-–—]\s*/).map(Number) : null,
+        cost: clause.kind === 'text' || clause.kind === 'not' ? 2 : clause.field === 'note' ? 1 : 0
+      })).sort((a, b) => a.cost - b.cost);
+      advancedVerificationCache.set(parsedQuery, plan);
+    }
     let haystack;
-    for (const clause of parsedQuery?.clauses || []) {
+    for (const { clause, words, range } of plan) {
       if (clause.kind === 'text') {
         haystack ??= bookSearchHaystack(book);
-        for (const word of searchClauseWords(clause)) if (!haystack.includes(word)) return false;
+        for (const word of words) if (!haystack.includes(word)) return false;
       } else if (clause.kind === 'not') {
         haystack ??= bookSearchHaystack(book);
         if (haystack.includes(clause.value)) return false;
@@ -12538,9 +12542,8 @@
         if (advancedFieldValue(book, clause.field)) return false;
       } else {
         const fieldValue = advancedFieldValue(book, clause.field);
-        if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue)) {
-          const [start, end] = clause.rawValue.split(/\s*[-–—]\s*/).map(Number);
-          if (!(fieldValue.match(/\d{3,4}/g) || []).some(year => Number(year) >= start && Number(year) <= end)) return false;
+        if (range) {
+          if (!(fieldValue.match(/\d{3,4}/g) || []).some(year => Number(year) >= range[0] && Number(year) <= range[1])) return false;
         } else if (!fieldValue.includes(clause.value)) return false;
       }
     }
@@ -12662,23 +12665,31 @@
     return { rank, label, firstLabel };
   }
   function compareRepositorySortInfo(a, b) {
-    return a.rank - b.rank || naturalCollator.compare(a.label, b.label);
+    return a.rank - b.rank || (a.label === b.label ? 0 : naturalCollator.compare(a.label, b.label));
+  }
+
+  function decorateCatalogSortRow(book, index, key, title = catalogSortTitle(book)) {
+    const primary = key === 'title' ? title : sortValue(book, key);
+    const identity = clean(book.bookUid || book.uid || book.id);
+    const titleBucket = languageSortBucket(title);
+    return { book, index, primary, title, identity, titleBucket,
+      primaryBucket: key === 'title' ? titleBucket : languageSortBucket(primary),
+      identityBucket: languageSortBucket(identity), repositorySort: repositorySortInfo(book) };
+  }
+
+  function compareDecoratedCatalogRows(a, b, factor) {
+    const primary = a.primaryBucket - b.primaryBucket || (a.primary === b.primary ? 0 : naturalCollator.compare(a.primary, b.primary));
+    if (primary) return factor * primary;
+    const repository = compareRepositorySortInfo(a.repositorySort, b.repositorySort);
+    if (repository) return repository;
+    return a.titleBucket - b.titleBucket || (a.title === b.title ? 0 : naturalCollator.compare(a.title, b.title)) ||
+      a.identityBucket - b.identityBucket || (a.identity === b.identity ? 0 : naturalCollator.compare(a.identity, b.identity)) || a.index - b.index;
   }
 
   function sortBookList(books, key = 'title', direction = 'asc', inPlace = false) {
     const factor = direction === 'desc' ? -1 : 1;
-    const decorated = books.map((book, index) => {
-      const title = catalogSortTitle(book);
-      const primary = key === 'title' ? title : sortValue(book, key);
-      return { book, index, primary, title, identity: clean(book.bookUid || book.uid || book.id), repositorySort: repositorySortInfo(book) };
-    });
-    decorated.sort((a, b) => {
-      const primaryCompare = factor * catalogCompare(a.primary, b.primary);
-      if (primaryCompare) return primaryCompare;
-      const repositoryCompare = compareRepositorySortInfo(a.repositorySort, b.repositorySort);
-      if (repositoryCompare) return repositoryCompare;
-      return catalogCompare(a.title, b.title) || catalogCompare(a.identity, b.identity) || a.index - b.index;
-    });
+    const decorated = books.map((book, index) => decorateCatalogSortRow(book, index, key));
+    decorated.sort((a, b) => compareDecoratedCatalogRows(a, b, factor));
     const result = decorated.map(item => item.book);
     if (inPlace) {
       // Large catalogues can contain 160k+ entries. Passing the entire result

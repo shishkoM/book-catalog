@@ -58,3 +58,12 @@ test('cold mixed query does not wait for either a field build or an unprepared b
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.deepEqual(JSON.parse(JSON.stringify(runtime.trace())), [['exact', true]], 'stale input cannot enqueue its indexes');
 });
+
+test('mixed query cheap field rejection skips the full document and keeps comma semantics', () => {
+  const c = loadSearchRuntime();
+  const rejected = { title: 'הלכה', repository: 'אחר', get note() { throw new Error('unnecessary full document'); } };
+  assert.equal(c.matchesAdvancedQuery(rejected, c.parseAdvancedQuery('הלכה,מאגר:בדיקה')), false);
+  const accepted = { title: 'הלכה', repository: 'מאגר בדיקה', printingYear: '1999' };
+  assert.equal(c.matchesAdvancedQuery(accepted, c.parseAdvancedQuery('הלכה,מאגר:בדיקה,שנה:1900-1999')), true);
+  assert.equal(c.matchesAdvancedQuery(accepted, c.parseAdvancedQuery('שנה:1900-1998,הלכה')), false);
+});

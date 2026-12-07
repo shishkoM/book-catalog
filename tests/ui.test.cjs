@@ -443,3 +443,14 @@ test('catalogue with no editable records does not scan hundreds of thousands of 
   ui.prepareCatalogSelection();
   assert.equal(ui.getSelection().ids.size, 0);
 });
+
+test('decorated sort preserves original comparator across languages, equal keys and directions', async () => {
+  const ui = loadUi();
+  const books = ['ספר 10', 'ספר 2', 'ספר 2', '', 'English', '123', 'א', 'אָ', 'ABC'].map((title, i) =>
+    book(i, { title, author: i % 2 ? 'מחבר' : 'English', repository: i % 3 ? 'מאגר א' : 'מאגר ב' }));
+  for (const key of ['title', 'author', 'repository']) for (const direction of ['asc', 'desc']) {
+    const actual = await ui.sortCatalogAsync(books, key, direction, null);
+    assert.deepEqual(plain(actual), plain(ui.sortBookList(books, key, direction)));
+    assert.equal(actual.length, books.length);
+  }
+});

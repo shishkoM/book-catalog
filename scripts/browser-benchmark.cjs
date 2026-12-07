@@ -20,7 +20,7 @@ function parseArgs() {
   for (const key of ['count', 'cycles', 'bootSamples']) if (!Number.isSafeInteger(result[key]) || result[key] < 1) throw new Error(`Invalid ${key}`);
   return result;
 }
-const queries = ['הלכה', 'שנה:1900-1999', 'לא:נדירה'];
+const queries = ['הלכה', 'שנה:1900-1999', 'לא:נדירה', 'מאגר:בדיקה,הלכה', 'הלכה,מחבר:יעקב', 'מאגר:בדיקה ב,הלכה'];
 const metricDelta = (before, after) => Object.fromEntries(['TaskDuration', 'ScriptDuration', 'LayoutDuration', 'RecalcStyleDuration', 'LayoutCount', 'RecalcStyleCount'].map(name => [name, Math.max(0, (after.metrics[name] || 0) - (before.metrics[name] || 0))]));
 (async () => {
   const options = parseArgs(), browser = await launch(), servers = [], versions = [];

@@ -131,3 +131,22 @@ test('full and short records from different same-count revisions cannot be combi
   assert.equal(await c.restoreSearchIndexRecord(replacement, saved), null);
   assert.ok(index.estimateMemoryBytes > 0);
 });
+
+test('personal folder placeholders count nested paths without duplicating physical rows', () => {
+  const c = runtime();
+  Object.assign(c.folderSettings(), {
+    'Root': { selected: true, showFolder: true, childrenMode: 'separate' },
+    'Root / A': { selected: true, showFolder: true },
+    'Hide': { selected: true, showFolder: false }
+  });
+  const rows = c.setBooks([
+    { id: 'root', title: 'root', path: 'Root' },
+    { id: 'a1', title: 'a1', path: 'Root/A/deep' },
+    { id: 'a2', title: 'a2', path: 'Root / A' },
+    { id: 'b', title: 'b', path: 'Root / B' },
+    { id: 'hidden', title: 'hidden', path: 'Hide / A' },
+    { id: 'visible', title: 'visible', path: 'Root2 / A' }
+  ]);
+  assert.deepEqual(Array.from(rows, row => [row.id || row.path, row._folderBookCount || 0]),
+    [['visible', 0], ['Root', 4], ['Root / A', 2], ['Root / B', 1]]);
+});
