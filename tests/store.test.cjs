@@ -284,3 +284,45 @@ test('incoming refresh cannot overwrite an in-place edit made during cooperative
   assert.equal(a.books()[0].title, 'local edit');
   assert.equal(a.books()[510].title, 'ספר 510');
 });
+
+test('compact cache chunks preserve nested JSON fields and automatically read mixed old/new formats', async () => {
+  const h = createMemoryStore(), a = makeStore(h, 'a');
+  const rows = [ {...row(1), external: { provider: 'אוצר', values: [null, 'עברית', 5, false] }}, {...row(2), external: null}, row(3)];
+  a.ingest(rows); await save(a);
+  const chunks = a.source('otzaria').descriptor.chunks;
+  assert.equal(h.records.get(chunks[0].key).version, 2);
+  const old = h.records.get(chunks[1].key);
+  h.records.set(old.key, {key: old.key, version: 1, books: [rows[2]]});
+  const before = structuredClone(h.records.get('completeCatalog'));
+  const loaded = await a.read();
+  assert.deepEqual(loaded.books, rows);
+  assert.deepEqual(loaded.legacyChunks, [old.key]);
+  assert.equal(await a.compactLegacyChunk(old.key), true);
+  assert.equal(await a.compactLegacyChunk(old.key), false);
+  assert.deepEqual((await a.read()).books, rows);
+  assert.deepEqual(h.records.get('completeCatalog'), before);
+  assert.equal(await a.compactLegacyChunk('deleted-key'), false);
+  assert.equal(h.records.has('deleted-key'), false);
+});
+
+test('native structured clone fallback preserves special values and shared object references', async () => {
+  const h = createMemoryStore(), a = makeStore(h, 'a');
+  const shared = {foo: 'bar'};
+  const rows = [{...row(1), missing: undefined, negative: -0, date: new Date(0), shared, other: shared}];
+  a.ingest(rows); await save(a);
+  const key = a.source('otzaria').descriptor.chunks[0].key;
+  assert.equal(h.records.get(key).version, 1);
+  const data = (await a.read()).books;
+  assert.deepEqual(data, rows); assert.equal(data[0].shared, data[0].other);
+  assert.deepEqual((await a.read()).legacyChunks, []);
+});
+
+test('validated provider partitions can be adopted without reclassifying or copying every book', async () => {
+  const h = createMemoryStore(), a = makeStore(h, 'a');
+  a.ingest([row(1), row(2), row(3, 'otzar')]); await save(a);
+  const record = await a.read();
+  const b = makeStore(h, 'b', {sourceKey() { throw new Error('unnecessary per-row classification'); }});
+  assert.equal(b.ingest(record.books, { descriptors: record.descriptors, providerRows: record.providerRows }), record.books);
+  assert.equal(b.source('otzaria').books, record.providerRows.get('otzaria'));
+  assert.deepEqual(b.books(), record.books);
+});

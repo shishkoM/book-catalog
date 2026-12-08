@@ -15,6 +15,58 @@
   const sourcePointerKey = key => 'catalogSourceLatest:' + key;
   const manifestKeys = ['completeCatalog', 'hostBooks', 'catalogSummary', 'catalogSourceRegistry'];
 
+  // Chromium deserializes large object graphs on the UI thread for IDB reads.
+  // Plain JSON records can instead be cloned as a single string and parsed by
+  // the engine's optimized JSON parser. Never silently coerce non-JSON values.
+  const normalizedBookKeys = ["id", "bookId", "bookUid", "title", "volume", "displayTitle", "author", "topics", "type", "source", "attachedDatabase", "external", "repository", "serialNumber", "catalogSource", "path", "filePath", "ref", "index", "note", "publisher", "printingPlace", "printingYear", "extraTitles", "additionalAuthors", "openLink", "_detailsFetchedAt"];
+  const sameKeys = (a, b) => a.length === b.length && a.every((key, i) => key === b[i]);
+  function normalizedBookFromValues(r) { return { id: r[0], bookId: r[1], bookUid: r[2], title: r[3], volume: r[4], displayTitle: r[5], author: r[6], topics: r[7], type: r[8], source: r[9], attachedDatabase: r[10], external: r[11], repository: r[12], serialNumber: r[13], catalogSource: r[14], path: r[15], filePath: r[16], ref: r[17], index: r[18], note: r[19], publisher: r[20], printingPlace: r[21], printingYear: r[22], extraTitles: r[23], additionalAuthors: r[24], openLink: r[25], _detailsFetchedAt: r[26] }; }
+  function encodeBooks(books) {
+    const seen = new Set();
+    function safe(value) {
+      if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+      if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0);
+      if (!value || typeof value !== 'object' || seen.has(value)) return false;
+      seen.add(value);
+      if (Array.isArray(value)) {
+        if (Object.keys(value).length !== value.length || Object.getOwnPropertySymbols(value).length || Object.hasOwn(value, 'toJSON')) return false;
+        for (let i = 0; i < value.length; i++) { const d = Object.getOwnPropertyDescriptor(value, i); if (!d || !('value' in d) || !safe(d.value)) return false; }
+        return true;
+      }
+      if (Object.getPrototypeOf(value) !== Object.prototype || Object.getOwnPropertySymbols(value).length) return false;
+      for (const key of Object.keys(value)) {
+        const d = Object.getOwnPropertyDescriptor(value, key);
+        if (key === 'toJSON' || !d || !('value' in d) || !safe(d.value)) return false;
+      }
+      return true;
+    }
+    try {
+      if (!safe(books) || !books.length) return null;
+      const keys = Object.keys(books[0]);
+      if (!keys.length || keys.includes('__proto__') || !books.every(book => book && !Array.isArray(book) && sameKeys(Object.keys(book), keys))) return null;
+      return { keys, json: JSON.stringify(books.map(book => Object.values(book))) };
+    } catch (_) { return null; }
+  }
+  function storedBooks(record, count) {
+    let books = record?.books;
+    if (record?.version === 2) {
+      const keys = record.columns;
+      if (!Array.isArray(keys) || !keys.length || keys.some(key => typeof key !== 'string' || key === '__proto__') || new Set(keys).size !== keys.length || typeof record.json !== 'string') throw new Error('Invalid compact provider schema');
+      const rows = JSON.parse(record.json);
+      if (!Array.isArray(rows) || rows.length !== count || rows.some(row => !Array.isArray(row) || row.length !== keys.length)) throw new Error('Invalid compact provider rows');
+      if (sameKeys(keys, normalizedBookKeys)) books = rows.map(normalizedBookFromValues);
+      else books = rows.map(row => { const book = {}; for (let i = 0; i < keys.length; i++) book[keys[i]] = row[i]; return book; });
+    }
+    if (!Array.isArray(books) || books.length !== count) throw new Error('Invalid provider chunk');
+    return books;
+  }
+  function encodeChunk(record) {
+    const encoded = encodeBooks(record.books);
+    if (encoded === null) return { ...record, codecChecked: true };
+    const { books, ...header } = record;
+    return { ...header, version: 2, columns: encoded.keys, json: encoded.json };
+  }
+
   function createIdbBackend(openDb) {
     return {
       async transact(keys, update, { write = false, expand = null } = {}) {
@@ -182,17 +234,17 @@
         generation: (previous?.generation || 0) + 1 });
       cachedBooks = null; mutation++; return true;
     }
-    function ingest(allBooks, { descriptors = null, complete = true } = {}) {
+    function ingest(allBooks, { descriptors = null, complete = true, providerRows = null } = {}) {
       if (cachedBooks === allBooks && !descriptors) return books();
-      const groups = new Map();
-      for (const book of allBooks) { const key = sourceKey(book); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(book); }
+      const groups = providerRows || new Map();
+      if (!providerRows) for (const book of allBooks) { const key = sourceKey(book); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(book); }
       if (descriptors) for (const [key, descriptor] of descriptors) if (!groups.has(key) && descriptor.bookCount === 0) groups.set(key, []);
       // Preserve each known source's committed base when callers adopt a new
       // combined array. This costs one partition pass, with no startup hash or
       // duplicate payload traversal, and permits chunk reuse on the next save.
       for (const key of sources.keys()) if (!groups.has(key)) { sources.delete(key); mutation++; }
       for (const [key, rows] of groups) replace(key, rows, { complete: descriptors?.get(key)?.complete ?? complete, descriptor: descriptors?.get(key) || null });
-      cachedBooks = null;
+      cachedBooks = providerRows && sourceOrder().every((key, i) => key === [...providerRows.keys()][i]) ? allBooks : null;
       return books();
     }
     async function compareAndReplace(key, incoming, options = {}) {
@@ -273,9 +325,10 @@
           const rows = [];
           for (const ref of refs) {
             const chunk = values.get(ref.key);
-            if (!Array.isArray(chunk?.books) || chunk.books.length !== ref.count)
-              throw staleError('Immutable provider baseline is unavailable: ' + key);
-            for (const book of chunk.books) rows.push(book);
+            let baselineRows;
+            try { baselineRows = storedBooks(chunk, ref.count); }
+            catch (_) { throw staleError('Immutable provider baseline is unavailable: ' + key); }
+            for (const book of baselineRows) rows.push(book);
           }
           return { value: rows };
         });
@@ -384,8 +437,7 @@
           const rows = [];
           for (const chunk of record.chunks || []) {
             const stored = values.get(chunk.key);
-            if (!Array.isArray(stored?.books) || stored.books.length !== chunk.count) throw new Error('Invalid provider chunk');
-            rows.push(...stored.books);
+            for (const book of storedBooks(stored, chunk.count)) rows.push(book);
           }
           if (rows.length !== record.bookCount) throw new Error('Incomplete provider snapshot');
           return { value: { books: rows, descriptor: record } };
@@ -396,22 +448,26 @@
         if (!record) return { value: null };
         if (record.version === 1 && Array.isArray(record.books)) return { value: { ...record, complete, legacy: true, summary: values.get('catalogSummary') } };
         if (record.version !== 3 || !Array.isArray(record.sources)) throw new Error('Unsupported catalogue manifest');
-        const rows = [], descriptors = new Map();
+        const rows = [], descriptors = new Map(), providerRows = new Map(), legacyChunks = [];
         for (const ref of record.sources) {
           const descriptor = values.get(ref.recordKey);
           if (!descriptor || descriptor.revision !== ref.revision || !Array.isArray(descriptor.chunks)) throw new Error('Missing provider snapshot');
+          if (descriptors.has(ref.key) || descriptor.source !== ref.key) throw new Error('Invalid provider source');
           descriptors.set(ref.key, descriptor);
+          const sourceRows = record.sources.length === 1 ? rows : [];
+          providerRows.set(ref.key, sourceRows);
           let count = 0;
           for (const chunk of descriptor.chunks) {
             const stored = values.get(chunk.key);
-            if (!Array.isArray(stored?.books) || stored.books.length !== chunk.count) throw new Error('Invalid provider chunk');
-            for (const book of stored.books) rows.push(book);
-            count += stored.books.length;
+            const chunkBooks = storedBooks(stored, chunk.count);
+            if (stored.version === 1 && !stored.codecChecked) legacyChunks.push(chunk.key);
+            for (const book of chunkBooks) { rows.push(book); if (sourceRows !== rows) sourceRows.push(book); }
+            count += chunkBooks.length;
           }
           if (count !== descriptor.bookCount) throw new Error('Provider snapshot count mismatch');
         }
         if (rows.length !== record.bookCount) throw new Error('Catalogue snapshot count mismatch');
-        return { value: { ...record, books: rows, descriptors, complete, legacy: false, summary: values.get('catalogSummary') } };
+        return { value: { ...record, books: rows, descriptors, providerRows, legacyChunks, complete, legacy: false, summary: values.get('catalogSummary') } };
       }, { expand: values => {
         if (source) {
           const pointer = values.get(sourcePointerKey(source)), descriptor = pointer && values.get(pointer.recordKey);
@@ -462,7 +518,7 @@
               const chunkBytes = chunk.reduce((sum, book) => sum + Object.values(book).reduce((size, value) => size + (typeof value === 'string' ? value.length * 2 : 16), 64), 0);
               task?.accountMemory?.(chunkBytes + count * 8);
               stagedChunks.push(key);
-              const writing = backend.transact([], () => ({ puts: [{ key, version: 1, createdAt: Date.now(), books: chunk }] }), { write: true });
+              const writing = backend.transact([], () => ({ puts: [encodeChunk({ key, version: 1, createdAt: Date.now(), books: chunk })] }), { write: true });
               if (task?.wait) await task.wait(writing); else await writing;
               writes++; stagedBytes += chunkBytes;
               chunks.push({ key, count });
@@ -550,6 +606,14 @@
         throw error;
       }
     }
+    async function compactLegacyChunk(key) {
+      return backend.transact([key], values => {
+        const record = values.get(key);
+        if (record?.version !== 1 || record.codecChecked || !Array.isArray(record.books)) return { value: false };
+        const encoded = encodeChunk(record);
+        return { puts: [encoded], value: encoded.version === 2 };
+      }, { write: true });
+    }
     async function collectGarbage({ graceMs = 3600000, task = null } = {}) {
       if (!backend.keys) return 0;
       const pause = task ? () => task.checkpoint() : checkpoint;
@@ -594,7 +658,7 @@
       }
       await flush(); return removed;
     }
-    return { sources, source: key => sources.get(key) || null, books, ingest, replace, compareAndReplace, rebasePublished, dirty, read, save, collectGarbage,
+    return { sources, source: key => sources.get(key) || null, books, ingest, replace, compareAndReplace, rebasePublished, dirty, read, save, compactLegacyChunk, collectGarbage,
       stats: () => ({ sources: sources.size, dirtySources: [...sources.values()].filter(source => source.dirty).length,
         mutation, chunkWrites: writes, estimatedStagedBytes: stagedBytes }) };
   }

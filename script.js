@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 288;
+  const BUILD_TRACKING_ID = 289;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -4436,6 +4436,36 @@
     return true;
   }
 
+  // Re-encode the exact immutable payload, without changing snapshot IDs,
+  // invalidating indexes, re-reading the SDK or publishing a new catalogue.
+  // A deleted chunk is never recreated. One idle write at a time.
+  function scheduleLegacyCatalogChunkCompaction(store, keys) {
+    if (!keys?.length || appRunMode === 'background') return;
+    let cursor = 0, converted = 0;
+    const started = searchDiagNow();
+    const next = () => {
+      if (cursor >= keys.length) {
+        diagLog('catalogue_chunk_compaction_complete', { examined: keys.length, converted, elapsedMs: searchDiagNow() - started });
+        return;
+      }
+      if (searchInProgress || catalogRefreshInProgress || catalogExportRunning || manualFieldIndexBuildRunning) {
+        setTimeout(next, 1000); return;
+      }
+      const run = async () => {
+        if (searchInProgress || catalogRefreshInProgress || catalogExportRunning || manualFieldIndexBuildRunning) { setTimeout(next, 1000); return; }
+        try { if (await store.compactLegacyChunk(keys[cursor++])) converted++; }
+        catch (error) {
+          diagLog('catalogue_chunk_compaction_failed', { converted, message: String(error?.message || error) });
+          return; // existing chunks remain valid; retry on a later opening
+        }
+        next();
+      };
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(() => { void run(); });
+      else setTimeout(() => { void run(); }, 50);
+    };
+    setTimeout(next, 8000);
+  }
+
   async function loadCachedHostBooks() {
     const startedAt = searchDiagNow();
     let status = 'missing', readMs = null, ingestMs = null;
@@ -4447,7 +4477,7 @@
         hostBooksCacheIsComplete = record.complete === true;
         hostBooksCacheStamp = record.savedAt || null;
         hostBooksCacheSignature = clean(record.signature) || null;
-        store.ingest(record.books, { descriptors: record.descriptors, complete: record.complete });
+        store.ingest(record.books, { descriptors: record.descriptors, complete: record.complete, providerRows: record.providerRows });
         const books = store.books();
         state.hostBooks = books; catalogStoreBooks = books;
         if (!record.legacy) adoptHostCatalogSnapshot(books, record.snapshot);
@@ -4457,6 +4487,7 @@
         catalogSummaryReady = !record.legacy && record.complete && record.summary?.savedAt === record.savedAt;
         if (!record.legacy) lastCatalogWrites[record.complete ? 'completeCatalog' : 'hostBooks'] = { books, revision: 0 };
         status = 'loaded';
+        scheduleLegacyCatalogChunkCompaction(store, record.legacyChunks);
         ingestMs = +(searchDiagNow() - ingestStartedAt).toFixed(1);
       }
     } catch (error) {
