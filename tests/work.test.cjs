@@ -120,3 +120,33 @@ test('disposing while a worker promise never settles releases its waiting job', 
   await started; scheduler.dispose(); await assert.rejects(pending, { name: 'AbortError' });
   assert.equal(scheduler.stats().retained, 0);
 });
+
+test('obsolete paused work unwinds its finally before the scheduler settles it', async () => {
+  const scheduler = createScheduler(); let current = true, cleaned = false, entered;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const task = scheduler.run('obsolete', async context => {
+    try { entered(); await context.checkpoint(); } finally { cleaned = true; }
+  }, { optional: true, isCurrent: () => current });
+  await ready;
+  current = false;
+  await assert.rejects(task, { name: 'AbortError' });
+  assert.equal(cleaned, true);
+  assert.equal(scheduler.stats().retained, 0);
+  scheduler.dispose();
+});
+
+test('invalidated worker never settling is cancelled, unwinds, and makes room for a new query', async () => {
+  const scheduler = createScheduler(); let current = true, cleaned = false, entered;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const worker = scheduler.run('worker', async ctx => {
+    try { entered(); await ctx.wait(new Promise(() => {})); }
+    finally { cleaned = true; }
+  }, { optional: true, isCurrent: () => current });
+  await ready; current = false;
+  const newQuery = scheduler.run('new-query', async () => 3);
+  await assert.rejects(worker, { name: 'AbortError' });
+  assert.equal(cleaned, true);
+  assert.equal(await newQuery, 3);
+  assert.equal(scheduler.stats().retained, 0);
+  scheduler.dispose();
+});

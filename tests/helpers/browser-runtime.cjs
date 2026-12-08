@@ -48,6 +48,12 @@ function instrument(source) {
     };
     globalThis.__catalogTest = {
       state, el, snapshot: testSnapshot, testPaint,
+      async resultDigest() {
+        const rows = renderedBooks.map(row => (row._editionGroup || [row]).map(book => String(book.bookUid || book.uid || book.id)));
+        const bytes = new TextEncoder().encode(JSON.stringify(rows));
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+      },
       async query(value) {
         el.query.value = value; const start = performance.now(); runPendingSearch();
         const painted = await testPaint(() => !state.loading && !searchInProgress &&
@@ -59,6 +65,21 @@ function instrument(source) {
       focus: focusBookRowByIndex, zoom: setCatalogZoom,
       metrics: () => typeof catalogViewportMetrics === 'function' ? catalogViewportMetrics() : null,
       invalidateLayout: () => { if (typeof invalidateCatalogGeometry === 'function') invalidateCatalogGeometry(); else { paintCatalogWindow(); scheduleStickyHeader(); } },
+      async relatedLookup(kind, value) {
+        const author = kind === 'author', title = author ? el.authorTitle : el.topicTitle;
+        const start = performance.now();
+        const pending = author ? openAuthorDialog(value) : openTopicDialog(value);
+        const painted = await Promise.race([
+          testPaint(() => title.textContent.endsWith(' ספרים')),
+          pending.then(() => testPaint(() => title.textContent.endsWith(' ספרים')))
+        ]);
+        const rows = author ? authorDialogBooks : topicDialogBooks;
+        const bytes = new TextEncoder().encode(JSON.stringify(rows.map(book => String(book.bookUid || book.uid || book.id))));
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('');
+        if (author) closeAuthorDialog(); else closeTopicDialog();
+        await pending;
+        return { ms: painted - start, rows: rows.length, digest };
+      },
       openRelated(kind) {
         const books = combinedBooks();
         if (kind === 'author') { authorDialogBooks = books; if (!el.authorDialog.open) el.authorDialog.showModal(); renderRelatedBooks(el.authorBookList, books); }
@@ -119,10 +140,10 @@ function instrument(source) {
       .then(painted => { globalThis.__host.bootPaintMs = painted - globalThis.__host.bootAt; });
   ` + source.slice(end);
 }
-function mockSdkScript() {
+function mockSdkScript({ grouped = false } = {}) {
   return `(() => {
     const handlers = new Map(), persisted = JSON.parse(localStorage.getItem('mock-sdk-storage') || '{}');
-    const settings = { auto: false, searchImmediate: false, showEditions: false, indexesEnabled: true,
+    const settings = { auto: false, searchImmediate: false, showEditions: ${JSON.stringify(grouped)}, indexesEnabled: true,
       sources: { otzaria: true, otzar: false, responsa: false, hebrewbooks: false, printing: false },
       indexes: { search: true, topics: false, authors: false, fieldSearch: false } };
     const defaults = { refresh_settings_v1: settings, manual_books_v1: Array.from({ length: 12 }, (_, i) => ({ uid: 'manual-' + i, title: 'ספר אישי לבדיקה ' + i, author: 'מחבר בדיקה', type: 'pdf', repository: 'ספרים אישיים' })),
@@ -159,7 +180,7 @@ function mockSdkScript() {
     if (performance.memory) setInterval(() => { if (host.heapSamples.length < 10000) host.heapSamples.push({ at: performance.now(), usedJSHeapSize: performance.memory.usedJSHeapSize }); }, 100);
   })();`;
 }
-async function createServer({ count = 10000, seed = 259, ref = null } = {}) {
+async function createServer({ count = 10000, seed = 259, ref = null, grouped = false } = {}) {
   const read = sourceReader(ref), source = read('script.js');
   const fixture = generateFixture({ count, seed }).map((book, i) => ({ ...book, id: i + 1, source: 'library' }));
   const fixtureScript = `window.__catalogFixture=${JSON.stringify(fixture)};`;
@@ -170,7 +191,7 @@ async function createServer({ count = 10000, seed = 259, ref = null } = {}) {
     const name = new URL(request.url, 'http://localhost').pathname.replace(/^\//, '') || 'index.html';
     try {
       if (name.includes('..')) throw new Error('invalid path');
-      const body = name === 'index.html' ? html : name === 'script.js' ? script : name === 'fixture.js' ? fixtureScript : name === 'mock-sdk.js' ? mockSdkScript() : read(name);
+      const body = name === 'index.html' ? html : name === 'script.js' ? script : name === 'fixture.js' ? fixtureScript : name === 'mock-sdk.js' ? mockSdkScript({ grouped }) : read(name);
       response.writeHead(200, { 'content-type': name.endsWith('.html') ? 'text/html; charset=utf-8' : name.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8', 'cache-control': 'no-store' }); response.end(body);
     } catch (error) { if (name !== 'favicon.ico') failures.push({ name, message: error.message }); response.writeHead(404); response.end('not found'); }
   });

@@ -169,12 +169,13 @@
       if (!cachedBooks) { cachedBooks = []; for (const key of sourceOrder()) for (const book of sources.get(key).books) cachedBooks.push(book); }
       return cachedBooks;
     }
-    function replace(key, incoming, { complete = true, descriptor = null } = {}) {
+    function replace(key, incoming, { complete = true, descriptor = null, formatRevision } = {}) {
       const previous = sources.get(key);
-      if (previous?.books === incoming && previous.complete === complete && (!descriptor || previous.descriptor === descriptor)) return false;
+      const format = descriptor ? descriptor.formatRevision ?? null : formatRevision !== undefined ? formatRevision : previous?.formatRevision ?? null;
+      if (previous?.books === incoming && previous.complete === complete && previous.formatRevision === format && (!descriptor || previous.descriptor === descriptor)) return false;
       const baseDescriptor = descriptor || previous?.baseDescriptor || previous?.descriptor || null;
       const baseBooks = descriptor ? incoming : previous?.baseBooks || (previous?.descriptor ? previous.books : null);
-      sources.set(key, { key, books: incoming, complete, descriptor,
+      sources.set(key, { key, books: incoming, complete, descriptor, formatRevision: format,
         baseDescriptor, baseBooks, baseRevision: baseDescriptor?.revision || previous?.baseRevision || null,
         dirty: !descriptor, dirtyRows: descriptor ? new Set() : new Set(previous?.dirtyRows || []),
         allRowsDirty: descriptor ? false : Boolean(previous?.allRowsDirty || !baseDescriptor),
@@ -197,17 +198,34 @@
     async function compareAndReplace(key, incoming, options = {}) {
       const previous = sources.get(key);
       if (!previous) { replace(key, incoming, options); return true; }
+      // Most combined-catalogue updates leave all other providers unchanged.
+      // Avoid allocating a large identity map or comparing their payloads.
+      if (incoming.length === previous.books.length && incoming.every((book, i) => book === previous.books[i])) {
+        if ((typeof options.complete === 'boolean' && options.complete !== previous.complete) ||
+            (options.formatRevision !== undefined && options.formatRevision !== previous.formatRevision)) {
+          previous.complete = options.complete ?? previous.complete;
+          if (options.formatRevision !== undefined) previous.formatRevision = options.formatRevision;
+          previous.dirty = true; previous.generation++; mutation++;
+        }
+        return false;
+      }
+      const previousGeneration = previous.generation;
       const prior = new Map(previous.books.map(book => [identity(book), book]));
       let unchanged = incoming.length === previous.books.length;
       for (let i = 0; i < incoming.length; i++) {
         const old = prior.get(identity(incoming[i]));
-        if (old && equals(old, incoming[i])) incoming[i] = old; else unchanged = false;
+        if (old && (old === incoming[i] || equals(old, incoming[i]))) incoming[i] = old; else unchanged = false;
         if (unchanged && incoming[i] !== previous.books[i]) unchanged = false;
         if ((i + 1) % 512 === 0) await checkpoint();
       }
+      if (sources.get(key) !== previous || previous.generation !== previousGeneration)
+        throw staleError('Provider changed while preparing replacement: ' + key);
       if (unchanged) {
-        if (typeof options.complete === 'boolean' && options.complete !== previous.complete) {
-          previous.complete = options.complete; previous.dirty = true; previous.generation++; mutation++;
+        if ((typeof options.complete === 'boolean' && options.complete !== previous.complete) ||
+            (options.formatRevision !== undefined && options.formatRevision !== previous.formatRevision)) {
+          previous.complete = options.complete ?? previous.complete;
+          if (options.formatRevision !== undefined) previous.formatRevision = options.formatRevision;
+          previous.dirty = true; previous.generation++; mutation++;
         }
         return false;
       }
@@ -231,7 +249,8 @@
         replace(key, publishedBooks, { complete: descriptor.complete, descriptor });
         return { mode: 'adopted', changed: true };
       }
-      const changedWhileBuilding = () => sources.get(key) !== local || sources.get(key)?.generation !== local.generation;
+      const localGeneration = local.generation;
+      const changedWhileBuilding = () => sources.get(key) !== local || local.generation !== localGeneration;
       const indexed = (rows, label) => {
         const index = new Map();
         for (const book of rows) {
@@ -244,7 +263,24 @@
       };
       const localIndex = indexed(local.books, 'local');
       const publishedIndex = indexed(publishedBooks, 'published');
-      const baseIndex = local.baseBooks ? indexed(local.baseBooks, 'baseline') : null;
+      // In-place metadata edits share references with baseBooks, so they
+      // cannot serve as immutable historical values. Reload the original
+      // descriptor's chunks when needed for a genuine three-way merge.
+      let baseline = local.baseBooks;
+      if (baseline && local.baseDescriptor && (local.dirtyRows.size || local.allRowsDirty)) {
+        const refs = local.baseDescriptor.chunks;
+        baseline = await backend.transact(refs.map(chunk => chunk.key), values => {
+          const rows = [];
+          for (const ref of refs) {
+            const chunk = values.get(ref.key);
+            if (!Array.isArray(chunk?.books) || chunk.books.length !== ref.count)
+              throw staleError('Immutable provider baseline is unavailable: ' + key);
+            for (const book of chunk.books) rows.push(book);
+          }
+          return { value: rows };
+        });
+      }
+      const baseIndex = baseline ? indexed(baseline, 'baseline') : null;
       // Without a common published baseline, only exact equivalence is
       // provable. Do not silently discard a refresh or resurrect old books.
       if (!baseIndex) {
@@ -284,8 +320,7 @@
       for (const publishedBook of publishedBooks) {
         const id = identity(publishedBook), hasBase = baseIndex.has(id), hasLocal = localIndex.has(id);
         const before = baseIndex.get(id), localBook = localIndex.get(id);
-        const leftChanged = hasChanged(before, hasBase, localBook, hasLocal) ||
-          (hasLocal && (local.dirtyRows.has(localBook) || (local.allRowsDirty && before === localBook)));
+        const leftChanged = hasChanged(before, hasBase, localBook, hasLocal);
         const rightChanged = hasChanged(before, hasBase, publishedBook, true);
         let chosen = publishedBook;
         if (leftChanged && rightChanged && (!hasLocal || !equals(localBook, publishedBook))) {
@@ -307,19 +342,20 @@
         seen.add(id);
         if (baseIndex.has(id)) {
           const old = baseIndex.get(id);
-          if (!equals(book, old) || local.dirtyRows.has(book) || (local.allRowsDirty && book === old))
+          if (!equals(book, old))
             conflicts += 1; // The published revision deleted a locally modified book.
-          else localChanges += 1; // Both versions agree on the deletion.
+          // A published deletion of an unchanged local book needs no new write.
         } else { merged.push(book); localChanges += 1; }
         if (++processed % 4096 === 0) await checkpoint();
       }
       if (changedWhileBuilding()) throw staleError('Provider changed while reconciling');
       if (conflicts) throw staleError('Concurrent edits conflict in ' + key + ': ' + conflicts + ' books');
-      if (!localChanges && local.complete === descriptor.complete) {
+      if (!localChanges && local.complete === descriptor.complete && local.formatRevision === (descriptor.formatRevision ?? null)) {
         replace(key, publishedBooks, { complete: descriptor.complete, descriptor });
         return { mode: 'identical', changed: true };
       }
       sources.set(key, { key, books: merged, complete: local.complete,
+        formatRevision: local.formatRevision === descriptor.formatRevision ? local.formatRevision : null,
         descriptor: null, baseDescriptor: descriptor, baseBooks: publishedBooks,
         baseRevision: descriptor.revision, dirty: true, dirtyRows: new Set(),
         allRowsDirty: false, generation: local.generation + 1 });
@@ -381,7 +417,11 @@
           const pointer = values.get(sourcePointerKey(source)), descriptor = pointer && values.get(pointer.recordKey);
           return [...(pointer ? [pointer.recordKey] : []), ...(descriptor?.chunks || []).map(chunk => chunk.key)];
         }
-        return [...expandManifest(values, 'completeCatalog'), ...expandManifest(values, 'hostBooks')];
+        // Only hydrate the selected manifest. The old path decoded both
+        // full snapshots even when one of them would never be returned.
+        const selected = preferComplete && values.get('completeCatalog') ? 'completeCatalog' : 'hostBooks';
+        const record = values.get(selected);
+        return record?.ref ? [record.ref, ...expandManifest(values, record.ref)] : expandManifest(values, selected);
       } });
     }
     async function save({ complete = true, snapshot, signature = null, savedAt = new Date().toISOString(),
@@ -393,6 +433,9 @@
         throw new Error('A provider-specific save requires a known source');
       const pause = task ? () => task.checkpoint() : checkpoint;
       const generation = mutation, candidates = [], captured = [];
+      const unchanged = () => sourceOnly
+        ? captured.every(([key, source, version]) => sources.get(key) === source && source.generation === version)
+        : mutation === generation;
       // Only keys staged by this attempt may be rolled back. Published or
       // previously committed catalogue chunks must never be touched.
       const stagedChunks = [];
@@ -405,7 +448,7 @@
           const oldChunks = new Map(); let oldOffset = 0;
           for (const chunk of source.baseDescriptor?.chunks || []) { oldChunks.set(oldOffset, chunk); oldOffset += chunk.count; }
           for (let offset = 0; offset < source.books.length; offset += chunkSize) {
-            if (mutation !== generation || !isCurrent()) throw staleError();
+            if (!unchanged() || !isCurrent()) throw staleError();
             const count = Math.min(chunkSize, source.books.length - offset), old = oldChunks.get(offset);
             let reuse = !source.allRowsDirty && old?.count === count && source.baseBooks;
             if (reuse) for (let index = offset; index < offset + count; index++) {
@@ -427,13 +470,13 @@
             await pause();
           }
           candidates.push({ key: sourceRecordKey(source.key, revision), source: source.key, version: 1, revision,
-            complete: source.complete, bookCount: source.books.length, chunks, savedAt });
+            complete: source.complete, formatRevision: source.formatRevision, bookCount: source.books.length, chunks, savedAt });
         }
         const latestKeys = candidates.map(source => sourcePointerKey(source.source));
         const requiredKeys = sourceOnly ? ['catalogSourceRegistry'] : manifestKeys;
         const result = await backend.transact([...requiredKeys, ...latestKeys, ...(fence ? [fence.leaseKey] : [])], values => {
-          if (mutation !== generation || !isCurrent() || (fence && !fence.validate(values))) throw staleError();
-          const puts = [], refs = [], sourceCompleteness = {};
+          if (!unchanged() || !isCurrent() || (fence && !fence.validate(values))) throw staleError();
+          const puts = [], refs = [], sourceCompleteness = {}, sourceFormats = {};
           const registry = new Set(values.get('catalogSourceRegistry')?.sources || []);
           // A local view may predate a provider committed by another view. Never
           // assemble a complete manifest that silently drops that provider; its
@@ -456,6 +499,7 @@
             }
             refs.push({ key: descriptor.source, recordKey: descriptor.key, revision: descriptor.revision, bookCount: descriptor.bookCount });
             sourceCompleteness[descriptor.source] = descriptor.complete;
+            sourceFormats[descriptor.source] = descriptor.formatRevision ?? null;
           }
           if (sourceOnly) {
             // Leave completeCatalog, hostBooks and catalogSummary untouched.
@@ -476,7 +520,7 @@
           puts.push(manifest, { key: 'catalogSourceRegistry', version: 1, sources: [...registry].sort() });
           if (complete) puts.push({ key: 'hostBooks', version: 2, ref: 'completeCatalog', savedAt },
             { key: 'catalogSummary', version: 1, complete: true, savedAt, snapshot,
-              bookCount: manifest.bookCount, providers: refs.filter(ref => ref.key !== 'otzaria').map(ref => ref.key), sourceCompleteness });
+              bookCount: manifest.bookCount, providers: refs.filter(ref => ref.key !== 'otzaria').map(ref => ref.key), sourceCompleteness, sourceFormats });
           return { puts, value: { manifest, written: true } };
         }, { write: true });
         published = true;

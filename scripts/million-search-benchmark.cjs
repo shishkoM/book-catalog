@@ -1,0 +1,11 @@
+// Synthetic one-million-book regression benchmark. Pass a baseline script path as the third argument.
+const {loadSearchRuntime}=require('../tests/helpers/search-runtime.cjs');
+const {performance}=require('node:perf_hooks'); const {createHash}=require('node:crypto');
+const count=Number(process.env.COUNT || 1000000);
+const name=process.argv[2] || '273';
+const baselineFile=process.argv[3];
+const fixture=Array.from({length:count},(_,i)=>({id:String(i),bookUid:'fixture:'+i,source:'manual',title:['אור התורה','שערי הלכה','דרכי לימוד','באר הדעת','עיון בסוגיה','תורת אמת','יסודות העיון','גאון יעקב'][i%8]+' '+i,author:['רבי יעקב','רבי משה','רבי אברהם','רבי דוד','רבי יצחק','רבי שלמה'][i%6],topics:['הלכה','תלמוד','מוסר','פרשנות'][i%4],repository:i%4?'אוצר החכמה':'ספרייה מקומית',type:i%3?'pdf':'text',printingYear:String(1800+i%224),note:i%13?'':'הערה נדירה',path:'קטלוג/'+i}));
+const c=loadSearchRuntime({file:baselineFile || require('node:path').join(__dirname,'../script.js'),extraExports:'prepareExactSearchResults,catalogHeavyScheduler,catalogMemoryBudget,'+(!baselineFile?'ensureLargeSearchMasks,largeSearchMasks,':'')});
+(async()=>{c.state.refreshSettings.showEditions=false;c.state.refreshSettings.indexesEnabled=true;const t=performance.now();const books=c.setBooks(fixture);const base=c.sortBookList(books,'title','asc');c.setBase(books,base);console.log(JSON.stringify({name,count,prepare:performance.now()-t}));
+if(!baselineFile){const t=performance.now();await c.ensureLargeSearchMasks(books);console.log(JSON.stringify({maskBuild:performance.now()-t,bytes:c.largeSearchMasks.bytes, fields:c.largeSearchMasks.fields.size, budget:c.catalogMemoryBudget.stats()}));}
+for(const q of ['א','ב','ש','שם:ש','מחבר:י','מחבר:משה','מאגר:אוצר','מאגר:אוצר,ד','נושא:ת','אבג','הלכה','שם:דרכי','א','שם:ש']){const t=performance.now();const rows=await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:true});const ms=performance.now()-t;const h=createHash('sha256');for(const r of rows)h.update(r.id+',');console.log(JSON.stringify({q,ms,n:rows.length,hash:h.digest('hex')}));}console.log(JSON.stringify({budget:c.catalogMemoryBudget.stats()}));c.catalogHeavyScheduler.dispose();})().catch(e=>{console.error(e);process.exitCode=1});

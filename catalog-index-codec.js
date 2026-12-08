@@ -151,7 +151,7 @@
     if (bytes.length !== view.getUint32(4, true) || bytes.length > limit(options) || numericBytes > limit(options) || expectedNodes > bytes.length - HEADER || view.getUint32(20, true)) fail('size');
     if (await checksum(bytes, options) !== view.getUint32(16, true)) fail('checksum');
     options.onAllocation?.(bytes.length + numericBytes, { stage: 'binary-decode', binaryBytes: bytes.length, numericArenaBytes: numericBytes });
-    const arena = new ArrayBuffer(numericBytes), typed = [], stack = [], root = [];
+    const arena = new ArrayBuffer(numericBytes), typed = [], stack = [], root = [], decodedSorted = new WeakSet();
     let offset = HEADER, arenaOffset = 0, nodes = 0, deadline = now() + 8;
     const need = count => { if (!Number.isSafeInteger(count) || count < 0 || count > bytes.length - offset) fail('truncated value'); };
     const u32 = () => { need(4); const result = view.getUint32(offset, true); offset += 4; return result; };
@@ -195,19 +195,47 @@
         } else {
           const encodedLength = u32(); need(encodedLength); const end = offset + encodedLength; let previous = -1;
           if (count > encodedLength) fail('delta count');
-          for (let i = 0; i < count; i++) {
-            let delta = 0, factor = 1, finished = false;
-            for (let j = 0; j < 5; j++) {
-              if (offset >= end) fail('truncated delta'); const byte = bytes[offset++];
-              if (j === 4 && byte > 16) fail('delta overflow');
-              delta += (byte & 127) * factor;
-              if (!(byte & 128)) { if (j && byte === 0) fail('noncanonical delta'); finished = true; break; } factor *= 128;
+          // If the encoded size equals the item count, every delta must
+          // occupy precisely one byte. Validate bytes and monotonic range
+          // without running the general varint loop for millions of items.
+          if (encodedLength === count) {
+            for (let start = 0; start < count; start += 8192) {
+              const stop = Math.min(start + 8192, count);
+              for (let i = start; i < stop; i++) {
+                const byte = bytes[offset++];
+                if (byte >= 128) fail('truncated delta');
+                previous += byte; value[i] = previous;
+              }
+              if ((start === 0 && bytes[end-count] === 0) || previous > 0xffffffff || previous < 0) fail('delta range');
+              if (stop < count) await checkpoint(options);
             }
-            if (!finished || previous + delta > 0xffffffff || previous + delta < 0) fail('delta range');
-            previous += delta; value[i] = previous;
-            if ((i & 8191) === 8191) await checkpoint(options);
+          } else {
+            // Most dense catalogue postings use single-byte deltas. Keep the
+            // common path branch-light, and validate longer varints explicitly.
+            for (let i = 0; i < count; i++) {
+              if (offset >= end) fail('truncated delta');
+              let byte = bytes[offset++], delta = byte;
+              if (byte >= 128) {
+                delta = byte & 127;
+                let shift = 7;
+                for (;;) {
+                  if (offset >= end) fail('truncated delta');
+                  byte = bytes[offset++];
+                  if (shift === 28 && byte > 16) fail('delta overflow');
+                  delta += (byte & 127) * 2 ** shift;
+                  if (byte < 128) { if (!byte) fail('noncanonical delta'); break; }
+                  shift += 7;
+                  if (shift > 28) fail('delta range');
+                }
+              }
+              previous += delta;
+              if (previous > 0xffffffff || previous < 0) fail('delta range');
+              value[i] = previous;
+              if ((i & 8191) === 8191) await checkpoint(options);
+            }
           }
           if (offset !== end) fail('delta trailing bytes');
+          decodedSorted.add(value);
         }
       } else fail('unknown type');
       take(value);
@@ -216,11 +244,11 @@
     }
     while (stack.length && !stack[stack.length - 1].left) stack.pop();
     if (stack.length || root.length !== 1 || nodes !== expectedNodes || arenaOffset !== numericBytes) fail('unfinished value');
-    await validateSearchRecord(root[0], options);
+    await validateSearchRecord(root[0], options, decodedSorted);
     return { record: root[0], arena, profile: { decodeMs: now() - started, binaryBytes: bytes.length, numericArenaBytes: numericBytes, numericLists: typed.length, peakTrackedBufferBytes: bytes.length + numericBytes } };
   }
 
-  async function validateSearchRecord(record, options) {
+  async function validateSearchRecord(record, options, decodedSorted = null) {
     if (!record || !Number.isInteger(record.bookCount) || record.bookCount < 0 || record.bookCount > 0xffffffff || !record.data) fail('search metadata');
     const data = record.data, dictionary = data.tokenDictionary || [], groups = [];
     if (!Array.isArray(dictionary)) fail('token dictionary');
@@ -230,12 +258,37 @@
     }
     for (const key of ['shortAnyBooks', 'editionGroups']) if (data[key] !== undefined) groups.push([data[key], record.bookCount]);
     let work = 0;
+    const validated = new WeakMap();
     for (const [entries, upper] of groups) {
       if (!Array.isArray(entries)) fail('postings'); const seen = new Set();
       for (const pair of entries) {
         if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || seen.has(pair[0]) || !isU32(pair[1])) fail('posting entry');
-        seen.add(pair[0]); let previous = -1;
-        for (const position of pair[1]) { if (position >= upper || position < previous) fail('posting bounds/order'); previous = position; if (++work >= 8192) { await checkpoint(options); work = 0; } }
+        seen.add(pair[0]);
+        const posting = pair[1];
+        // A shared posting can occur under many grams. A successful check
+        // with an equal or stricter upper bound proves every alias too.
+        const priorBound = validated.get(posting);
+        if (priorBound === undefined || priorBound > upper) {
+          // Delta decode itself proved nonnegative monotonic values. The
+          // maximum alone proves catalogue bounds; raw arrays still scan.
+          if (decodedSorted?.has(posting)) {
+            if (posting.length && posting[posting.length - 1] >= upper) fail('posting bounds/order');
+            validated.set(posting, upper);
+          } else {
+            let previous = -1;
+            for (let start = 0; start < posting.length; start += 8192) {
+              const end = Math.min(start + 8192, posting.length);
+              for (let i = start; i < end; i++) {
+                const position = posting[i];
+                if (position >= upper || position < previous) fail('posting bounds/order');
+                previous = position;
+              }
+              work += end - start;
+              if (work >= 8192) { await checkpoint(options); work = 0; }
+            }
+            validated.set(posting, upper);
+          }
+        }
         if (++work >= 512) { await checkpoint(options); work = 0; }
       }
     }

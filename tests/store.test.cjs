@@ -205,3 +205,82 @@ test('commit and garbage collection serialize without dropping callbacks or shar
     assert.equal(coordinator.stats().queued, 0); assert.equal(coordinator.stats().held, 0);
   }
 });
+
+test('source-only commit tolerates concurrent changes to an unrelated provider', async () => {
+  const h = createMemoryStore();
+  let mutate = false, a;
+  a = makeStore(h, 'a', { checkpoint: async () => {
+    if (mutate) { mutate = false; a.replace('otzar', [row(99, 'otzar')]); }
+  } });
+  a.ingest([row(1), row(2), row(3), row(10, 'otzar')]);
+  await save(a);
+  const original = structuredClone(h.records.get('completeCatalog'));
+  a.replace('otzaria', [row(1), row(2), row(3, 'otzaria', 'changed')]);
+  mutate = true;
+  assert.equal((await save(a, 2, { sourceOnly: 'otzaria' })).written, true);
+  assert.equal(a.source('otzar').dirty, true);
+  assert.deepEqual(h.records.get('completeCatalog'), original);
+  assert.equal((await a.read({source: 'otzaria'})).books[2].title, 'changed');
+});
+
+test('source-only commit still rejects changes to the provider it is writing', async () => {
+  const h = createMemoryStore(); let mutate = false, a;
+  a = makeStore(h, 'a', { checkpoint: async () => {
+    if (mutate) { mutate = false; a.dirty(a.source('otzaria').books[0]); }
+  } });
+  a.ingest([row(1), row(2), row(3)]);
+  await save(a);
+  a.replace('otzaria', [row(1), row(2), row(3, 'otzaria', 'changed')]);
+  mutate = true;
+  await assert.rejects(save(a, 2, { sourceOnly: 'otzaria' }), {code: 'catalog_snapshot_conflict'});
+  assert.equal((await a.read({source: 'otzaria'})).books[2].title, 'ספר 3');
+});
+
+test('three-way merge reads immutable baseline for in-place edits and keeps both changes', async () => {
+  const h = createMemoryStore(), a = makeStore(h, 'a');
+  a.ingest([{ ...row(1), author: 'old', publisher: 'old' }]); await save(a);
+  const b = await loadStore(h, 'b');
+  b.books()[0].author = 'local'; b.dirty(b.books()[0]);
+  a.books()[0].publisher = 'remote'; a.dirty(a.books()[0]); await save(a, 2);
+  const published = await b.read({source: 'otzaria'});
+  await b.rebasePublished('otzaria', published.books, published.descriptor);
+  await save(b, 3);
+  assert.equal((await b.read()).books[0].author, 'local');
+  assert.equal((await b.read()).books[0].publisher, 'remote');
+});
+
+test('reading a complete catalogue does not decode an unused partial snapshot', async () => {
+  const h = createMemoryStore(), a = makeStore(h, 'a');
+  a.ingest([row(1)]); await save(a);
+  a.replace('otzaria', [row(2)]); await save(a, 2, {complete: false});
+  const partialChunk = a.source('otzaria').descriptor.chunks[0].key;
+  const start = h.reads.length;
+  assert.equal((await a.read()).books[0].id, '1');
+  assert.ok(!h.reads.slice(start).includes(partialChunk));
+  assert.equal((await a.read({preferComplete: false})).books[0].id, '2');
+});
+
+test('unchanged provider reference list avoids identity and payload work', async () => {
+  let identities = 0, comparisons = 0;
+  const a = makeStore(createMemoryStore(), 'a', {
+    identity: book => { identities++; return book.id; },
+    equals: () => { comparisons++; return true; },
+  });
+  a.ingest(Array.from({length: 10000}, (_, i) => row(i)));
+  assert.equal(await a.compareAndReplace('otzaria', [...a.books()]), false);
+  assert.equal(identities, 0);
+  assert.equal(comparisons, 0);
+});
+
+test('incoming refresh cannot overwrite an in-place edit made during cooperative comparison', async () => {
+  const h = createMemoryStore(); let mutate = false, a;
+  a = makeStore(h, 'a', { checkpoint: async () => {
+    if (mutate) { mutate = false; a.books()[0].title = 'local edit'; a.dirty(a.books()[0]); }
+  } });
+  a.ingest(Array.from({length: 520}, (_, i) => row(i)));
+  const incoming = structuredClone(a.books()); incoming[510].title = 'fresh';
+  mutate = true;
+  await assert.rejects(a.compareAndReplace('otzaria', incoming), {code:'catalog_snapshot_conflict'});
+  assert.equal(a.books()[0].title, 'local edit');
+  assert.equal(a.books()[510].title, 'ספר 510');
+});

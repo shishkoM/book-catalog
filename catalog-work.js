@@ -37,8 +37,15 @@
       let blockedUntil = Infinity;
       const candidates = [];
       for (const job of jobs.values()) {
-        if (job.finished || job.status === 'running' || job.status === 'waiting') continue;
-        if (!alive(job)) { finish(job, abortError()); continue; }
+        if (job.finished) continue;
+        if (!alive(job)) {
+          // An admitted task owns buffers and pinned cache leases. Reject its
+          // suspended continuation (or IO wait), not merely the public promise.
+          // Only the work's finally block can release those resources.
+          if (!job.controller.signal.aborted) job.controller.abort();
+          continue;
+        }
+        if (job.status === 'running' || job.status === 'waiting') continue;
         if (job.optional && (suspended || time < idleUntil)) {
           if (!suspended) blockedUntil = Math.min(blockedUntil, idleUntil);
           continue;
@@ -183,6 +190,9 @@
       } finally { trimming = false; }
     }
     return {
+      // Export category/size/pin facts only; omit book or query content.
+      describe(limit = 20) { return [...values.values()].map(item => ({ category: String(item.key).split(':').slice(0, 2).join(':'), bytes: item.bytes, entries: item.entries, pinned: pinned(item) }))
+        .sort((a, b) => b.bytes - a.bytes).slice(0, limit); },
       track(key, options) {
         remove(key);
         const item = { key, bytes: Math.max(0, Number(options.bytes) || 0),

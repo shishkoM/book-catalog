@@ -37,20 +37,15 @@
     started = true;
     let delegated = false;
     try {
-      const [raw, rawOtzarCompletion, summary] = await Promise.all([
+      const [raw, summary] = await Promise.all([
         window.Otzaria.call('storage.get', { key: 'refresh_settings_v1' }),
-        // Existing rows can belong to an incomplete Otzar fetch. An unavailable
-        // marker must delegate source discovery rather than assume completion.
-        window.Otzaria.call('storage.get', { key: 'otzar_catalogue_complete_v1' }).catch(() => null),
         readSummary()
       ]);
       const data = unwrap(raw), settings = data?.value ?? data ?? {};
-      const completionData = unwrap(rawOtzarCompletion);
-      const completion = completionData?.value ?? completionData;
-      const otzarComplete = completion === true || completion?.complete === true;
       const providers = new Set(summary?.providers || []);
       const missing = ['otzar', 'responsa', 'hebrewbooks'].some(provider => settings.sources?.[provider] !== false &&
-        (!providers.has(provider) || (summary?.sourceCompleteness ? summary.sourceCompleteness[provider] !== true : provider === 'otzar' && !otzarComplete)));
+        (!providers.has(provider) || (summary?.sourceCompleteness && summary.sourceCompleteness[provider] !== true) ||
+          (provider === 'otzar' && (summary?.sourceCompleteness?.otzar !== true || summary?.sourceFormats?.otzar !== 1))));
       if (settings.auto !== true && summary?.version === 1 && summary.complete && !missing) return;
       // Load the common data code only when a refresh or source discovery is
       // required. It has a headless init path; no UI, styles or Excel are loaded.

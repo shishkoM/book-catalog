@@ -348,3 +348,114 @@ test('tokenized query words are reused per clause, and mutating a clause invalid
   assert.deepEqual(Array.from(c.searchClauseWords(clause)), ['הלכות', 'תפילה']);
   assert.notEqual(c.searchClauseWords(clause), original);
 });
+
+test('fast normalizer retains old Hebrew and multilingual search semantics', () => {
+  const c = loadSearchRuntime({extraExports: 'normalizeText,'});
+  const original = value => String(value ?? '').trim().normalize('NFKD')
+    .replace(/[\u0591-\u05c7]/g, '')
+    .replace(/[ךםןףץ]/g, letter => ({ ך: 'כ', ם: 'מ', ן: 'נ', ף: 'פ', ץ: 'צ' })[letter])
+    .replace(/['"׳״.,;:()\[\]{}\-_/\\]+/g, ' ')
+    .replace(/\s+/g, ' ').trim().toLocaleLowerCase('he');
+  const examples = ['שָׁלוֹם ךםןףץ', 'İ I ı Σ ΟΣ', 'ＡＢＣ ﬃ', '  A/B\nC״ד  ', 'ספר–א', '\u200fabc', 'שָׁלוֹם', ''];
+  for (let cp = 0; cp < 0x10000; cp += 7) examples.push(String.fromCodePoint(cp) + ' Σ ' + String.fromCodePoint(cp));
+  for (const value of examples) assert.equal(c.normalizeText(value), original(value), value);
+});
+
+test('incremental text search narrows physical candidates and handles edits, backspace and filters', () => {
+  const c = loadSearchRuntime({
+    extraExports: 'incrementalMatches: () => incrementalTextMatches, calls: () => calls,',
+    setup: 'let calls = 0; const original = matchesAdvancedQuery; matchesAdvancedQuery = (...args) => { calls++; return original(...args); };'
+  });
+  c.state.refreshSettings.indexesEnabled = false;
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(Array.from({length: 12000}, (_, i) => ({
+    id: String(i), title: i % 10 === 0 ? 'הלכה למעשה' : 'ספר אחר', type: i % 2 ? 'pdf' : 'text'
+  })));
+  assert.equal(c.filteredBooks(books, 'הלכ').length, 1200);
+  const before = c.calls();
+  assert.equal(c.filteredBooks(books, 'הלכה למ').length, 1200);
+  assert.equal(c.calls() - before, 1200);
+  assert.equal(c.filteredBooks(books, 'הלכה למשה').length, 0);
+  assert.equal(c.filteredBooks(books, 'הלכה').length, 1200, 'backspace must expand again');
+  c.setTypes(['pdf']);
+  assert.equal(c.filteredBooks(books, 'הלכה למ').length, 0, 'view filter invalidates incremental candidates');
+  const replacement = c.setBooks([{id:'new',title:'הלכה למעשה',type:'pdf'}]);
+  assert.equal(c.filteredBooks(replacement,'הלכה למ').length,1, 'snapshot replacement invalidates candidates');
+});
+
+test('optimized Hebrew/ASCII normalization exactly matches the prior Unicode rules', () => {
+  const runtime = loadSearchRuntime({ extraExports: 'normalizeText,' });
+  const legacy = value => String(value ?? '').trim().normalize('NFKD')
+    .replace(/[\u0591-\u05c7]/g, '')
+    .replace(/[ךםןףץ]/g, letter => 'כמנפצ'['ךםןףץ'.indexOf(letter)])
+    .replace(/['"׳״.,;:()\[\]{}\-_/\\]+/g, ' ')
+    .replace(/\s+/g, ' ').trim().toLowerCase();
+  for (let cp = 0; cp <= 0x10ffff; cp += 119) {
+    const sample = '  אֶבך-\t' + String.fromCodePoint(cp) + ' / ΣὈΣ \n';
+    assert.equal(runtime.normalizeText(sample), legacy(sample), 'code point ' + cp);
+  }
+  for (const sample of ['A b C_  D', 'ספרים. מלך / אבץ', 'א״ב-ג׳', 'ﬁ Ａ שׁ', 'א\u05b0\t/ ב']) {
+    assert.equal(runtime.normalizeText(sample), legacy(sample));
+  }
+});
+
+test('ordinary singleton editions remain original source rows while actual groups are isolated', async () => {
+  const runtime = loadSearchRuntime({ extraExports: 'groupCatalogEditionsAsync, catalogRowsMemoryBytes,' });
+  runtime.state.refreshSettings.showEditions = true;
+  const books = runtime.setBooks([
+    { id: 'a', title: 'יחיד', author: 'משה' },
+    { id: 'b', title: 'כפול', author: 'משה' },
+    { id: 'c', title: 'כפול', author: 'משה' }
+  ]);
+  const sync = runtime.groupCatalogEditions(books);
+  const asyncRows = await runtime.groupCatalogEditionsAsync(books, null);
+  for (const rows of [sync, asyncRows]) {
+    assert.equal(rows[0], books[0]);
+    assert.deepEqual(Array.from(rows[1]._editionGroup, book => book.id), ['b', 'c']);
+    assert.equal(books[1]._editionGroup, undefined);
+    assert.ok(runtime.catalogRowsMemoryBytes(rows) < 1500);
+  }
+});
+
+test('recent exact searches switch back without rechecking catalogue records', async () => {
+  const c = loadSearchRuntime({
+    extraExports: 'prepareExactSearchResults, exactSearchRows, calls: () => calls, recentStats: () => ({ bytes: recentExactBytes, entries: recentExactResults.size }),',
+    setup: 'let calls = 0; const original = matchesAdvancedQuery; matchesAdvancedQuery = (...args) => { calls++; return original(...args); };'
+  });
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks(Array.from({length: 10000}, (_,i) => ({id: String(i),title: i%2 ? 'הלכה' : 'משנה'})));
+  c.setBase(books,c.filteredBooks(books,''));
+  const first = await c.prepareExactSearchResults(books,'הלכה',c.setQuery('הלכה'));
+  await c.prepareExactSearchResults(books,'משנה',c.setQuery('משנה'));
+  const calls = c.calls();
+  const again = await c.prepareExactSearchResults(books,'הלכה',c.setQuery('הלכה'));
+  assert.equal(again,first); assert.equal(c.calls(),calls);
+  assert.ok(c.recentStats().bytes >= 0 && c.recentStats().bytes <= 12*1024*1024);
+  const replacement = c.setBooks([{id:'new',title:'משנה'}]);
+  assert.deepEqual(Array.from(await c.prepareExactSearchResults(replacement,'הלכה',c.setQuery('הלכה')),row=>row.id),[]);
+  assert.equal(c.recentStats().entries,0);
+});
+
+test('physical match history safely narrows added clauses, field substrings and backspacing', () => {
+  const c = loadSearchRuntime({
+    extraExports: 'calls: () => calls, history: () => ({ entries: physicalMatchHistory.size, bytes: physicalMatchHistoryBytes }),',
+    setup: 'let calls = 0; const original = matchesAdvancedQuery; matchesAdvancedQuery = (...args) => { calls++; return original(...args); };'
+  });
+  c.state.refreshSettings.showEditions = false;
+  c.state.refreshSettings.indexesEnabled = false;
+  const books = c.setBooks(Array.from({length: 10000}, (_,i)=>({id:String(i),title:i%4===0?'הלכה שבת':'משנה',author:i%10===0?'רבי משה':'רבי דוד', repository:i%2?'א':'ב',printingYear:String(1800+i%200)})));
+  const run = q => c.filteredBooks(books,q).map(b=>b.id);
+  const first=run('מחבר:מש'); assert.equal(first.length,1000);
+  let before=c.calls();
+  assert.equal(run('מחבר:משה,הלכה').length,500);
+  assert.equal(c.calls()-before,1000);
+  before=c.calls();
+  assert.deepEqual(run('מחבר:מש'),first);
+  assert.equal(c.calls()-before,0);
+  assert.equal(run('שנה:1900-1999').length,5000);
+  assert.equal(run('שנה:1800-1899').length,5000);
+  assert.equal(run('לא:הלכה').length,7500);
+  assert.equal(run('לא:הלכה שבת').length,7500);
+  assert.ok(c.history().entries<=12 && c.history().bytes<=8*1024*1024);
+  c.setTypes(['pdf']); assert.equal(run('מחבר:מש').length,0);
+});

@@ -6,6 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../catalog-background.js'), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const fixed = { sourceFormats: { otzar: 1 }, sourceCompleteness: { otzar: true, responsa: true, hebrewbooks: true } };
 
 async function bootstrap({ settings = {}, summary, otzarCompletion = { complete: true }, failOtzarCompletion = false, failScript = false, readyFirst = false } = {}) {
   const handlers = new Map(), calls = [], reads = [], scripts = [];
@@ -48,15 +49,15 @@ async function bootstrap({ settings = {}, summary, otzarCompletion = { complete:
 }
 
 test('background auto-off + complete sources reads only small metadata and finishes', async () => {
-  const result = await bootstrap({ summary: { version: 1, complete: true, providers: ['otzar', 'responsa', 'hebrewbooks'] } });
+  const result = await bootstrap({ summary: { version: 1, complete: true, providers: ['otzar', 'responsa', 'hebrewbooks'], ...fixed } });
   assert.deepEqual(result.reads, ['catalogSummary']);
   assert.deepEqual(result.scripts, []);
-  assert.deepEqual(result.calls.map(x => x.method), ['storage.get', 'storage.get', 'plugin.backgroundDone']);
-  assert.deepEqual(result.calls.filter(x => x.method === 'storage.get').map(x => x.args.key), ['refresh_settings_v1', 'otzar_catalogue_complete_v1']);
+  assert.deepEqual(result.calls.map(x => x.method), ['storage.get', 'plugin.backgroundDone']);
+  assert.deepEqual(result.calls.filter(x => x.method === 'storage.get').map(x => x.args.key), ['refresh_settings_v1']);
 });
 
 test('disabled providers do not force background catalogue/UI loading', async () => {
-  const result = await bootstrap({ settings: { auto: false, sources: { responsa: false } }, summary: { version: 1, complete: true, providers: ['otzar', 'hebrewbooks'] }, readyFirst: true });
+  const result = await bootstrap({ settings: { auto: false, sources: { responsa: false } }, summary: { version: 1, complete: true, providers: ['otzar', 'hebrewbooks'], ...fixed }, readyFirst: true });
   assert.deepEqual(result.scripts, []);
   assert.equal(result.calls.at(-1).method, 'plugin.backgroundDone');
 });
@@ -69,10 +70,9 @@ for (const otzarCompletion of [null, false, { complete: false }]) {
   });
 }
 
-test('background accepts the legacy boolean Otzar completion marker', async () => {
+test('background rejects a legacy boolean Otzar completion marker without the display revision', async () => {
   const result = await bootstrap({ otzarCompletion: true, summary: { version: 1, complete: true, providers: ['otzar', 'responsa', 'hebrewbooks'] } });
-  assert.deepEqual(result.scripts, []);
-  assert.equal(result.calls.at(-1).method, 'plugin.backgroundDone');
+  assert.equal(result.scripts.length, 7);
 });
 
 test('disabled Otzar does not require a completion marker', async () => {
@@ -109,4 +109,13 @@ test('background manifest uses supported contributes entry and an interface-free
   assert.equal(manifest.minAppVersion, '0.9.98');
   const html = fs.readFileSync(path.join(__dirname, '../background.html'), 'utf8');
   assert.doesNotMatch(html, /stylesheet|xlsx|<dialog|<button/);
+});
+
+test('background retries a complete legacy source even with a legacy positive marker', async () => {
+  const result = await bootstrap({ summary: { version: 1, complete: true, providers: ['otzar', 'responsa', 'hebrewbooks'], sourceCompleteness: fixed.sourceCompleteness } });
+  assert.equal(result.scripts.length, 7);
+});
+test('revision alone is insufficient when the source is incomplete', async () => {
+  const result = await bootstrap({ summary: { version: 1, complete: true, providers: ['otzar', 'responsa', 'hebrewbooks'], ...fixed, sourceCompleteness: { ...fixed.sourceCompleteness, otzar: false } } });
+  assert.equal(result.scripts.length, 7);
 });

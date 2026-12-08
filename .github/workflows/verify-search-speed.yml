@@ -7,8 +7,10 @@ on:
       - .github/workflows/verify-search-speed.yml
       - script.js
       - catalog-work.js
+      - catalog-index-codec.js
       - catalog-query.js
       - scripts/browser-benchmark.cjs
+      - scripts/million-search-benchmark.cjs
       - tests/helpers/browser-runtime.cjs
   workflow_dispatch:
   pull_request:
@@ -16,8 +18,10 @@ on:
       - .github/workflows/verify-search-speed.yml
       - script.js
       - catalog-work.js
+      - catalog-index-codec.js
       - catalog-query.js
       - scripts/browser-benchmark.cjs
+      - scripts/million-search-benchmark.cjs
       - tests/helpers/browser-runtime.cjs
 
 permissions:
@@ -25,13 +29,21 @@ permissions:
 
 jobs:
   compare:
-    name: Before/after Chromium (${{ matrix.books }} books)
+    name: Before/after Chromium (${{ matrix.books }} books, ${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        books: [10000, 100000]
+        include:
+          - books: 10000
+            mode: flat
+          - books: 100000
+            mode: flat
+          - books: 260339
+            mode: flat
+          - books: 260339
+            mode: grouped
     env:
       CODEX_PRIMARY_RUNTIME_NODE_MODULES: ${{ github.workspace }}/.ci-deps/node_modules
       NODE_OPTIONS: --max-old-space-size=4096
@@ -46,14 +58,40 @@ jobs:
         run: |
           npm install --prefix .ci-deps --no-package-lock --ignore-scripts playwright@1.62.1
           .ci-deps/node_modules/.bin/playwright install --with-deps chromium
-      - name: Compare against pre-Issue-1 baseline
+      - name: Compare against Build 272
         run: |
-          node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --output artifacts/search-${{ matrix.books }}.json
+          node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --baseline-ref 3e8c284a364a033e49686695b2a6271db6cc0730 ${{ matrix.mode == 'grouped' && '--grouped' || '' }} --output artifacts/search-${{ matrix.books }}-${{ matrix.mode }}.json
       - name: Upload complete measured results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: search-speed-${{ matrix.books }}
-          path: artifacts/search-${{ matrix.books }}.json
+          name: search-speed-${{ matrix.books }}-${{ matrix.mode }}
+          path: artifacts/search-${{ matrix.books }}-${{ matrix.mode }}.json
           if-no-files-found: warn
+          retention-days: 30
+
+
+  million-books:
+    name: One million books (numeric engine, exact output)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Compare frozen baseline with current compact engine
+        run: |
+          mkdir -p /tmp/catalog-baseline artifacts
+          git archive 3e8c284a364a033e49686695b2a6271db6cc0730 | tar -x -C /tmp/catalog-baseline
+          node --max-old-space-size=4096 scripts/million-search-benchmark.cjs 272 /tmp/catalog-baseline/script.js > artifacts/million-before.jsonl
+          node --max-old-space-size=4096 scripts/million-search-benchmark.cjs 273 > artifacts/million-after.jsonl
+          node -e 'const fs=require("fs");const read=f=>fs.readFileSync(f,"utf8").trim().split("\n").map(JSON.parse).filter(x=>x.q);const a=read("artifacts/million-before.jsonl"),b=read("artifacts/million-after.jsonl");if(a.length!==b.length||a.some((r,i)=>r.q!==b[i].q||r.hash!==b[i].hash||r.n!==b[i].n))process.exit(1);'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: million-book-search
+          path: artifacts/million-*.jsonl
           retention-days: 30

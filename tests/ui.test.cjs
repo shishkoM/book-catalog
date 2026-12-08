@@ -14,6 +14,10 @@ function loadUi(overrides = {}) {
   source = source.replace(/\}\)\(\);\s*$/, `
     globalThis.ui = {
       state, el, splitTopics, groupCatalogEditions, groupCatalogEditionsAsync,
+      toggleSearchDiagnostics, updateSearchDiagnosticsPanel, diagLog, applyTheme, typeFilterPopupPlacement,
+      startupPhases() { return catalogueStartupMetrics.phases.slice(); },
+      setDiagnosticMetrics(values) { Object.assign(searchDiagnostics, values); updateSearchDiagnosticsPanel(); },
+      diagnosticStats() { return { ...diagBuffer.stats(), enabled: detailedDiagnosticsEnabled }; },
       sortBookList, sortCatalogAsync, sortBookListAsyncForIndex, sortValue,
       commonEditionValue, commonOrPartialEditionValue, reconcileVirtualRows,
       mountRelatedVirtualList, disposeRelatedBooks,
@@ -244,6 +248,7 @@ test('related-result cache is bounded by reference bytes and drops old snapshots
   const ui = loadUi();
   const records = Array.from({ length: 10000 }, (_, i) => book(i));
   ui.state.manualBooks = records;
+  ui.state.hiddenRepositories.add('not-present');
   for (let i = 0; i < 50; i += 1) ui.filterRelatedBooks(records.slice());
   assert.ok(ui.relatedCache().bytes <= 2 * 1024 * 1024);
   assert.ok(ui.relatedCache().size < 40, 'byte cap applies before entry cap for large results');
@@ -252,6 +257,8 @@ test('related-result cache is bounded by reference bytes and drops old snapshots
   assert.equal(ui.relatedCache().size, 0, 'a new catalogue render drops closed-dialog references immediately');
   ui.filterRelatedBooks(ui.state.manualBooks);
   assert.equal(ui.relatedCache().size, 1);
+  ui.state.hiddenRepositories.clear();
+  assert.equal(ui.filterRelatedBooks(ui.state.manualBooks), ui.state.manualBooks, "unfiltered list shares the indexed array");
 });
 
 const restoreState = values => ({ schemaVersion: 1, query: 'הלכה', draftQuery: 'טיוטה שלא נשלחה', undoQuery: 'תורה', scrollRow: 123.5, selectedManualIds: ['0', 'missing'], ...values });
@@ -432,4 +439,256 @@ test('layout frame batches reads before writes, caches geometry during scrolling
   ui.disposeCatalogUi();
   assert.equal(frames.size, 0); assert.ok(observers.every(observer => observer.disconnected));
   assert.equal(ui.layoutStats().listeners, 0); assert.equal(ui.layoutStats().ancestorListeners, 0);
+});
+
+test('catalogue with no editable records does not scan hundreds of thousands of display rows for selection', () => {
+  const ui = loadUi();
+  const rows = [{ title: 'ספר' }];
+  rows[Symbol.iterator] = () => { throw new Error('unnecessary selection scan'); };
+  ui.state.manualBooks = [];
+  ui.setRows(rows);
+  ui.prepareCatalogSelection();
+  assert.equal(ui.getSelection().ids.size, 0);
+});
+
+test('decorated sort preserves original comparator across languages, equal keys and directions', async () => {
+  const ui = loadUi();
+  const books = ['ספר 10', 'ספר 2', 'ספר 2', '', 'English', '123', 'א', 'אָ', 'ABC'].map((title, i) =>
+    book(i, { title, author: i % 2 ? 'מחבר' : 'English', repository: i % 3 ? 'מאגר א' : 'מאגר ב' }));
+  for (const key of ['title', 'author', 'repository']) for (const direction of ['asc', 'desc']) {
+    const actual = await ui.sortCatalogAsync(books, key, direction, null);
+    assert.deepEqual(plain(actual), plain(ui.sortBookList(books, key, direction)));
+    assert.equal(actual.length, books.length);
+  }
+});
+
+test('styled diagnostic panel preserves opt-in collection, live measurements, counters and reopening', () => {
+  const appended = [], controls = new Map(), counters = new Map();
+  const node = key => ({ textContent: '', dataset: { diagStat: key }, listeners: {},
+    addEventListener(type, callback) { this.listeners[type] = callback; } });
+  const panel = {
+    hidden: true, attributes: {},
+    setAttribute(key, value) { this.attributes[key] = value; },
+    querySelector(selector) {
+      if (!controls.has(selector)) controls.set(selector, node(selector));
+      return controls.get(selector);
+    },
+    querySelectorAll(selector) {
+      assert.equal(selector, '[data-diag-stat]');
+      for (const key of ['saved','dropped','scroll','searches','builds','restores','errors']) counters.set(key, node(key));
+      return [...counters.values()];
+    }
+  };
+  const ui = loadUi({document: { addEventListener(){}, querySelector(){return null;},
+    createElement(tag){assert.equal(tag,'section');return panel;},
+    body: {appendChild(value){appended.push(value);}}
+  }});
+  assert.equal(ui.diagnosticStats().enabled, false);
+  ui.toggleSearchDiagnostics();
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.className, 'diagnostics-panel');
+  assert.equal(panel.attributes['aria-labelledby'], 'diagnostics-heading');
+  assert.equal(appended.length, 1);
+  for (const key of ['query','index','filter','render','paint','total','count','enabled','close','export','copy','clear','export-result']) assert.match(panel.innerHTML, new RegExp('data-diag-'+key+'(?:[ >])'));
+  ui.diagLog('search_complete');
+  assert.equal(counters.get('searches').textContent,'1');
+  assert.equal(counters.get('saved').textContent,'0');
+  controls.get('[data-diag-enabled]').listeners.change({target:{checked:true}});
+  ui.diagLog('search_complete');
+  assert.equal(ui.diagnosticStats().entries,1);
+  assert.equal(counters.get('searches').textContent,'2');
+  assert.equal(counters.get('saved').textContent,'1');
+  ui.setDiagnosticMetrics({query:'תורה',indexMs:2,filterMs:10.5,renderMs:1,paintMs:3,totalMs:16.5,resultCount:1234});
+  assert.equal(controls.get('[data-diag-query]').textContent,'תורה');
+  assert.equal(controls.get('[data-diag-total]').textContent,'16.5 ms');
+  assert.equal(controls.get('[data-diag-count]').textContent,'1,234');
+  controls.get('[data-diag-close]').listeners.click();
+  assert.equal(panel.hidden,true);
+  ui.diagLog('search_complete');
+  assert.equal(counters.get('searches').textContent,'2','hidden panel does not update');
+  ui.toggleSearchDiagnostics();
+  assert.equal(counters.get('searches').textContent,'3');
+  assert.equal(appended.length,1);
+  assert.equal(ui.diagnosticStats().enabled,true);
+});
+
+test('host theme applies surface, density and UI font, resets missing roles independently of reading font size', () => {
+  const props=new Map(), style={setProperty(k,v){props.set(k,v)},removeProperty(k){props.delete(k)}};
+  const ui=loadUi({document:{addEventListener(){},querySelector(){return null;},documentElement:{style},body:{classList:{toggle(){}}}}});
+  ui.applyTheme({mode:'dark',colorScheme:{primary:'#abc',surface:'#111'},surfaces:{panel:'#222',card:'#333',regionBorder:null},radius:8,density:{topBarHeight:44,fieldHeight:36},typography:{uiFont:'Segoe UI, sans-serif',fontSize:32,lineHeight:2}});
+  assert.equal(props.get('--font-ui'),'Segoe UI, sans-serif');
+  assert.equal(props.get('--surface-panel'),'#222');
+  assert.equal(props.get('--surface-region-border'),'transparent');
+  assert.equal(props.get('--top-bar-height'),'44px');
+  assert.equal(props.get('--font-size-reading'),'32px');
+  assert.equal(props.has('--font-size-base'),false);
+  assert.equal(style.colorScheme,'dark');
+  ui.applyTheme({mode:'light',colorScheme:{primary:'#123'},typography:{uiFontFamily:'Rubik',fontSize:18}});
+  assert.equal(props.has('--surface-panel'),false);
+  assert.equal(props.has('--top-bar-height'),false);
+  assert.equal(props.has('--surface-region-border'),false);
+  assert.equal(style.colorScheme,'light');
+});
+test('startup phase summaries survive disabled detailed diagnostics without collecting query content', () => {
+  const ui=loadUi();
+  ui.diagLog('catalogue_cache_read_complete',{elapsedMs:42,readMs:30,ingestMs:12,query:'private'});
+  ui.diagLog('search_start',{query:'private'});
+  assert.equal(ui.diagnosticStats().entries,0);
+  const phases=plain(ui.startupPhases());
+  assert.equal(phases.length,1);
+  assert.equal(phases[0].elapsedMs,42);
+  assert.equal(phases[0].readMs,30);
+  assert.equal('query' in phases[0],false);
+});
+
+test('type filter popup stays above the pinned catalog header and top bar stays highest', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'style.css'), 'utf8');
+  const layer = selector => {
+    const rule = css.split(selector + ' {')[1]?.split('}')[0];
+    assert.ok(rule, 'missing style for ' + selector);
+    const match = rule.match(/z-index:\s*(\d+)/);
+    assert.ok(match, 'missing z-index for ' + selector);
+    return Number(match[1]);
+  };
+  // The options have their own z-index but are confined to the sticky
+  // filters stacking context, so the parent's layer must win.
+  assert.ok(layer('.filters') > layer('.catalog-header-viewport.pinned'));
+  assert.ok(layer('.filters') > layer('.catalog-header-viewport'));
+  assert.ok(layer('.topbar') > layer('.filters'));
+});
+
+test('type menu fits the available viewport and never opens underneath the toolbar', () => {
+  const ui = loadUi();
+  const placement = (rect, height, bar) => JSON.parse(JSON.stringify(ui.typeFilterPopupPlacement(rect, height, bar)));
+  assert.deepEqual(placement({ top: 100, bottom: 148 }, 900, 56), { opensUp: false, space: 740 });
+  assert.deepEqual(placement({ top: 250, bottom: 298 }, 400, 56), { opensUp: true, space: 182 });
+  assert.deepEqual(placement({ top: 100, bottom: 148 }, 200, 56), { opensUp: false, space: 40 });
+  assert.deepEqual(placement({ top: 10, bottom: 300 }, 200, 56), { opensUp: false, space: 0 });
+});
+
+test('all shipped modals are labelled by a real title and have reachable contents', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'style.css'), 'utf8');
+  const dialogs = [...html.matchAll(/<dialog\b([^>]+)>/g)];
+  assert.equal(dialogs.length, 8);
+  for (const [, attrs] of dialogs) {
+    const title = attrs.match(/aria-labelledby="([^"]+)"/)?.[1];
+    assert.ok(title, attrs);
+    assert.ok(html.includes('<h2 id="' + title + '"'), title);
+  }
+  const rule = selector => css.split(selector + ' {')[1].split('}')[0];
+  assert.match(rule('.export-dialog-content'), /overflow: auto/);
+  assert.doesNotMatch(rule('.details-grid'), /max-height|overflow: hidden/);
+  assert.doesNotMatch(rule('.details-description'), /line-clamp/);
+  assert.match(rule('.personal-folder-selected-actions'), /flex-wrap:wrap/);
+  assert.match(rule('\n.search-tools'), /flex-wrap: wrap/);
+});
+
+test('themed authors and topics suppress inherited native tooltips in every row', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'script.js'), 'utf8');
+  assert.match(source, /if \(value && !\['author', 'subject', 'additionalSubjects'\]\.includes\(column\.key\)\) cell\.title/);
+  assert.match(source, /function setBookHoverDetails\(target, book, kind, fallback\) \{\s*target\.title = ''/);
+});
+
+test('compact secondary sort exactly preserves all tie breakers, directions and snapshot invalidation', async () => {
+  const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+  const c = loadSearchRuntime({ extraExports: 'sortCatalogAsync,matchingTitlePositions,catalogHeavyScheduler,rememberSortView,takeRecentSortView,choosePhysicalMatchHistory,rememberPhysicalMatches,regroupCatalogueFromView,reusableGroupedView,clearSecondarySortOrder,unfilteredViewStorageKey,setPersistedTitle(record) { persistedUnfilteredView = record; },' });
+  try {
+    const titles = ['ספר 2','ספר 10','אָב','אב','ABC','abc','','123','ספר-2'];
+    const authors = ['אבי','אָבי','English','english','','123','מחבר 2','מחבר 10'];
+    const repos = ['מאגר 2','מאגר 10','מאגר-2','HebrewBooks','אוצריא'];
+    const input = Array.from({length: 5500}, (_, i) => ({
+      id: String(i), uid: 'id'+(i%31), title: titles[i%titles.length], author: authors[i%authors.length],
+      repository: repos[i%repos.length], catalogSource: 'manual', topics: ['הלכה, מוסר','מוסר','', 'הלכה'][i%4],
+      type: i%2?'text':'pdf', printingYear: String(1800+i%244)
+    }));
+    const books = c.setBooks(input);
+    c.state.repositoryOrder = ['אוצריא','מאגר 10'];
+    await c.sortCatalogAsync(books, 'title', 'asc', null);
+    assert.ok(c.matchingTitlePositions(books));
+    for (const key of ['author','repository','subject','additionalSubjects','type','printingYear']) {
+      for (const direction of ['asc','desc']) {
+        const actual = await c.sortCatalogAsync(books, key, direction, null);
+        const expected = c.sortBookList(books, key, direction);
+        assert.equal(actual.length, books.length);
+        for (let i=0;i<actual.length;i++) assert.equal(actual[i], expected[i], key+' '+direction+' '+i);
+      }
+    }
+    // A cold restart can derive the same vector from the persisted ascending
+    // title order instead of building the title sort again.
+    const ord = c.sortBookList(books, 'title', 'asc'), pos = new Map(books.map((item,i) => [item,i]));
+    c.clearSecondarySortOrder();
+    c.setPersistedTitle({ ...c.indexSnapshotMetadata(books), version: 6,
+      viewKey: c.unfilteredViewStorageKey(c.unfilteredViewKey('title','asc')),
+      sortedPositions: Uint32Array.from(ord, item => pos.get(item)) });
+    c.state.sortKey = 'author';
+    assert.ok(c.matchingTitlePositions(books));
+    const restoredSort = await c.sortCatalogAsync(books, 'author', 'desc', null);
+    assert.deepEqual(plain(restoredSort), plain(c.sortBookList(books, 'author','desc')));
+    c.setPersistedTitle(null);
+    const previous = c.groupCatalogEditions(ord);
+    c.state.refreshSettings.showEditions = true;
+    c.state.sortKey = 'title'; c.state.sortDirection = 'asc';
+    c.setBase(books, previous);
+    c.state.sortKey = 'author';
+    const reusable = c.reusableGroupedView(books);
+    assert.equal(reusable, previous);
+    const sorted = await c.sortCatalogAsync(books, 'author', 'asc', null);
+    const regrouped = await c.regroupCatalogueFromView(sorted, reusable, null, () => true);
+    assert.deepEqual(plain(regrouped), plain(c.groupCatalogEditions(sorted)));
+    c.setTypes(['pdf']);
+    assert.equal(c.reusableGroupedView(books), null);
+    c.setTypes([]);
+    const view = { source: books, key: 'cached-column', books };
+    c.rememberSortView(view, books);
+    assert.equal(c.takeRecentSortView(books, 'cached-column'), view);
+    c.rememberSortView(view, books);
+    c.state.sortKey = 'title';
+    const query = c.parseAdvancedQuery('מחבר');
+    const history = c.choosePhysicalMatchHistory(books, query, c.unfilteredViewKey());
+    c.rememberPhysicalMatches(books, c.unfilteredViewKey(), query, history.signature, new Uint32Array([1,3]));
+    c.state.sortKey = 'author';
+    assert.ok(c.choosePhysicalMatchHistory(books, query, c.unfilteredViewKey()).exact);
+    c.setTypes(['pdf']);
+    assert.equal(c.choosePhysicalMatchHistory(books, query, c.unfilteredViewKey()).exact, false);
+    c.state.repositoryOrder = ['מאגר 2'];
+    assert.equal(c.matchingTitlePositions(books), null);
+    c.invalidateCatalogDerivedData();
+    assert.equal(c.takeRecentSortView(books, 'cached-column'), null);
+  } finally { c.catalogHeavyScheduler.dispose(); }
+});
+
+test('large distinct-author dictionary uses cooperative exact order beyond 8192 values', async () => {
+  const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+  const c = loadSearchRuntime({ extraExports: 'sortCatalogAsync,catalogHeavyScheduler,' });
+  try {
+    const n = 12000, books = c.setBooks(Array.from({length:n}, (_,i) => ({
+      id:String(i), title:'ספר '+(n-i), author:'מחבר '+(i*17%n), catalogSource:'manual', repository:'אוצריא'
+    })));
+    await c.sortCatalogAsync(books, 'title', 'asc', null);
+    for (const direction of ['asc','desc']) {
+      const result = await c.sortCatalogAsync(books,'author',direction,null);
+      const expected = c.sortBookList(books,'author',direction);
+      assert.equal(result.length,n);
+      assert.ok(result.every((item,i)=>item===expected[i]));
+    }
+  } finally { c.catalogHeavyScheduler.dispose(); }
+});
+
+test('compact sort vector survives a temporary large sort memory peak within the shared budget', async () => {
+  const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+  const c = loadSearchRuntime({ extraExports: 'sortCatalogAsync,catalogHeavyScheduler,catalogMemoryBudget,syncCatalogMemoryBudget,matchingTitlePositions,' });
+  try {
+    const books = c.setBooks(Array.from({length:5000},(_,i)=>({id:String(i),title:'ספר '+i,author:'מחבר '+i%5,repository:'אוצריא'})));
+    await c.sortCatalogAsync(books,'title','asc',null);
+    const release = c.catalogMemoryBudget.pin('test:temporary-job');
+    try {
+      c.catalogMemoryBudget.track('test:temporary-job',{bytes:140*1024*1024,entries:1,evict(){}});
+      c.syncCatalogMemoryBudget();
+      assert.ok(c.matchingTitlePositions(books));
+    } finally { c.catalogMemoryBudget.remove('test:temporary-job'); release(); }
+    assert.ok(c.matchingTitlePositions(books));
+    c.invalidateCatalogDerivedData();
+    assert.equal(c.matchingTitlePositions(books),null);
+  } finally { c.catalogHeavyScheduler.dispose(); }
 });

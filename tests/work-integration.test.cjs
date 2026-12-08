@@ -62,14 +62,15 @@ test('shared production budget evicts across full/field caches and exact fallbac
   c.catalogHeavyScheduler.dispose();
 });
 
-test('active production queries pin their indexes and trim deferred owners when finished', async () => {
+test('active production queries pin only the indexes they actually lease', async () => {
   const c = runtime(), books = c.setBooks([{ id: 'a', title: 'alpha' }]);
   const full = await c.build(books), field = await c.buildFieldSearchIndex('title', books, 0);
   full.estimateMemoryBytes = field.estimateMemoryBytes = 80 * 1024 * 1024;
+  const releaseFull = c.catalogMemoryBudget.pin('index:search'), releaseField = c.catalogMemoryBudget.pin('index:field:title');
   c.setBusy(true); c.setIndex(books, full); c.setFieldIndex('title', books, field); c.syncCatalogMemoryBudget();
   assert.equal(c.catalogMemoryBudget.stats().overBudget, true);
   assert.ok(c.catalogMemoryBudget.stats().pinnedBytes >= 160 * 1024 * 1024);
-  c.setBusy(false); c.syncCatalogMemoryBudget();
+  releaseFull(); releaseField(); c.setBusy(false); c.syncCatalogMemoryBudget();
   assert.equal(c.catalogMemoryBudget.stats().overBudget, false);
   assert.ok(c.catalogMemoryBudget.stats().evictions > 0); c.catalogHeavyScheduler.dispose();
 });
@@ -95,13 +96,14 @@ test('per-book weak memos account overwritten values and release their counters 
   c.catalogHeavyScheduler.dispose();
 });
 
-test('sort and edition memos share the entry cap without retaining book keys strongly', () => {
-  const c = runtime(), books = c.setBooks(Array.from({ length: 7000 }, (_, i) => ({ id: String(i), title: `Title ${i}`, author: 'Author' })));
+test('sort and edition weak memos are byte-budgeted as aggregate owners', () => {
+  const c = runtime(), books = c.setBooks(Array.from({ length: 11000 }, (_, i) => ({ id: String(i), title: `Title ${i}`, author: 'Author' })));
   for (const book of books) { c.sortValue(book, 'title'); c.editionGroupKey(book); }
   assert.ok(c.memoStats().reduce((sum, stats) => sum + stats.entries, 0) > 20000);
   c.syncCatalogMemoryBudget();
   assert.ok(c.catalogMemoryBudget.stats().entries <= 20000);
-  assert.ok(c.memoStats().reduce((sum, stats) => sum + stats.entries, 0) <= 20000);
+  assert.ok(c.memoStats().reduce((sum, stats) => sum + stats.entries, 0) > 20000, 'weak entries are not independent cache owners');
+  assert.ok(c.catalogMemoryBudget.stats().bytes <= 128 * 1024 * 1024);
   assert.equal(c.sortValue(books[0], 'title'), 'Title 0');
   assert.ok(c.editionGroupKey(books[0]).includes('title 0'));
   c.catalogHeavyScheduler.dispose();
@@ -130,5 +132,45 @@ test('memory accounting does not coalesce same-time serialized records from diff
   const result = await Promise.all([c.accountStoredIndexMemory(first, { optional: false }), c.accountStoredIndexMemory(second, { optional: false })]);
   assert.equal(result[0], first); assert.equal(result[1], second);
   assert.ok(second.estimateMemoryBytes > first.estimateMemoryBytes);
+  c.catalogHeavyScheduler.dispose();
+});
+
+test('superseded paused catalogue task releases all actual memory pins', async () => {
+  const c = runtime(); let current = true, entered;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const task = c.runCatalogHeavyTask('obsolete:query', async ctx => {
+    ctx.accountMemory(300 * 1024 * 1024); entered(); await ctx.checkpoint();
+  }, { optional: false, isCurrent: () => current });
+  await ready;
+  current = false;
+  await assert.rejects(task, { name: 'AbortError' });
+  assert.equal(c.catalogMemoryBudget.stats().pinnedBytes, 0);
+  assert.equal(c.catalogHeavyScheduler.stats().retained, 0);
+  c.catalogHeavyScheduler.dispose();
+});
+
+test('shared grouped search results charge only new arrays while the base remains retained', async () => {
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, catalogRowsMemoryBytes, catalogQueryRowsMemoryBytes, catalogMemoryBudget, syncCatalogMemoryBudget, catalogHeavyScheduler,' });
+  c.state.refreshSettings.showEditions = true;
+  const books = c.setBooks(Array.from({length:12000}, (_,i)=>({id:String(i),title:'הלכה '+Math.floor(i/3),author:'מחבר',type:'pdf'})));
+  const base = c.filteredBooks(books,''); c.setBase(books,base);
+  const rows = await c.prepareExactSearchResults(books,'הלכה',c.setQuery('הלכה'));
+  assert.equal(rows.length,base.length);
+  assert.ok(c.catalogQueryRowsMemoryBytes(rows) < c.catalogRowsMemoryBytes(rows)/20);
+  c.syncCatalogMemoryBudget();
+  c.catalogMemoryBudget.track('test:pressure',{bytes:128*1024*1024,entries:1});
+  assert.ok(c.catalogMemoryBudget.stats().bytes<=128*1024*1024);
+  assert.equal(c.filteredBooks(books,''),base,'memory pressure must not discard the current browsing model');
+  c.catalogHeavyScheduler.dispose();
+});
+
+test('ordinary titles avoid negative special-group memos without changing pointed-path grouping', () => {
+  const c=runtime();
+  for(let i=0;i<10000;i++) assert.equal(c.authorTitleSetGroup({path:'הלכות / שבת '+i}),null);
+  assert.equal(c.memoStats()[1].entries,0);
+  const book={path:'שו״ת גאונִים איגרות',repository:'unofficialbooks',author:'רבי ישראל'};
+  const special=c.authorTitleSetGroup(book);
+  assert.equal(special?.kind,'author-title-set');
+  assert.equal(c.authorTitleSetGroup(book),special);
   c.catalogHeavyScheduler.dispose();
 });

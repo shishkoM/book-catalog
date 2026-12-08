@@ -58,14 +58,32 @@
     const ordered = lists.slice().sort((a, b) => a.length - b.length);
     if (!ordered[0].length) return EMPTY;
     if (ordered.length === 1) return ordered[0];
-    const seed = ordered[0], output = scratch.take(seed.length); let count = 0, work = 0;
-    for (let i = 0; i < seed.length; i++) {
-      const value = seed[i]; let found = true;
-      for (let j = 1; j < ordered.length; j++) { if (!contains(ordered[j], value)) { found = false; break; } if (++work % SLICE === 0) yield; }
-      if (found) output[count++] = value;
-      if (++work % SLICE === 0) yield;
+    const seed = ordered[0], output = scratch.take(seed.length);
+    let current = seed, length = seed.length, work = 0;
+    for (let j = 1; j < ordered.length && length; j++) {
+      const other = ordered[j]; let count = 0;
+      // Dense similarly sized postings are cheaper to merge sequentially than
+      // performing a binary search for each value. Sparse seeds still use
+      // binary lookup to avoid walking a catalogue-wide posting.
+      if (other.length > length * 16) {
+        for (let i = 0; i < length; i++) {
+          const value = current[i];
+          if (contains(other, value)) output[count++] = value;
+          if (++work % SLICE === 0) yield;
+        }
+      } else {
+        let i = 0, k = 0;
+        while (i < length && k < other.length) {
+          const a = current[i], b = other[k];
+          if (a === b) { output[count++] = a; i++; k++; }
+          else if (a < b) i++;
+          else k++;
+          if (++work % SLICE === 0) yield;
+        }
+      }
+      current = output; length = count;
     }
-    return output.subarray(0, count);
+    return output.subarray(0, length);
   }
   function* zero(array) { for (let offset = 0; offset < array.length; offset += SLICE) { array.fill(0, offset, Math.min(array.length, offset + SLICE)); if (offset + SLICE < array.length) yield; } }
   function* bitmapPositions(bits, universe, capacity, scratch) {
@@ -88,6 +106,29 @@
     const bits = scratch.take(Math.ceil(universe / 32)); yield* zero(bits);
     for (let i = 0; i < values.length; i++) { const value = values[i]; if (value < universe) bits[value >>> 5] |= 1 << (value & 31); if ((i + 1) % SLICE === 0) yield; }
     const result = yield* bitmapPositions(bits, universe, Math.min(values.length, universe), scratch);
+    scratch.release(bits); return result;
+  }
+  // Map physical positions to sorted unique view rows without allocating an
+  // intermediate catalogue-sized array on dense searches.
+  function* mapUnique(positions, mapping, universe, scratch) {
+    if (!positions.length) return EMPTY;
+    if (positions.length <= Math.min(2048, Math.max(64, Math.ceil(universe / 64)))) {
+      const mapped = scratch.take(positions.length); let count = 0;
+      for (let i = 0; i < positions.length; i++) {
+        const row = mapping[positions[i]];
+        if (row >= 0 && row < universe) mapped[count++] = row;
+        if ((i + 1) % SLICE === 0) yield;
+      }
+      const result = yield* unique(mapped.subarray(0, count), universe, scratch);
+      scratch.release(mapped); return result;
+    }
+    const bits = scratch.take(Math.ceil(universe / 32)); yield* zero(bits);
+    for (let i = 0; i < positions.length; i++) {
+      const row = mapping[positions[i]];
+      if (row >= 0 && row < universe) bits[row >>> 5] |= 1 << (row & 31);
+      if ((i + 1) % SLICE === 0) yield;
+    }
+    const result = yield* bitmapPositions(bits, universe, Math.min(positions.length, universe), scratch);
     scratch.release(bits); return result;
   }
   function* union(lists, universe, scratch) {
@@ -127,5 +168,5 @@
       }
     } finally { if (typeof iterator.return === 'function') iterator.return(); }
   }
-  return { EMPTY, ScratchLimitError, createScratchPool, contains, intersect, union, unique, membership, run, runSync };
+  return { EMPTY, ScratchLimitError, createScratchPool, contains, intersect, union, unique, mapUnique, membership, run, runSync };
 });

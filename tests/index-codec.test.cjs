@@ -218,3 +218,11 @@ test('a real built search index restores from binary with identical query member
   assert.ok(restored); c.setIndex(books, restored);
   for (let i = 0; i < queries.length; i++) assert.deepEqual(ids(c.filteredBooks(books, queries[i])), expected[i], queries[i]);
 });
+
+test('dense delta decoding covers all varint widths and uint32 maximum', async () => {
+  const lists=[Uint32Array.of(0,0,127,255,16639,2113791,270549247,4294967295),Uint32Array.from({length:100000},(_,i)=>i)];
+  const record={bookCount:0xffffffff,key:'test', data:{futureLists:lists}};
+  const encoded=await codec.encode(record,{pause});
+  const result=await codec.decode(encoded.buffer,{pause});
+  assert.deepEqual(result.record,record);
+});

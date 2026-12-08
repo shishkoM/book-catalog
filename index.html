@@ -71,7 +71,7 @@
     <div id="emptyState" class="empty hidden">לא נמצאו ספרים התואמים לסינון.</div>
   </main>
 
-  <dialog id="bookDialog">
+  <dialog id="bookDialog" aria-labelledby="dialogTitle">
     <form id="bookForm" method="dialog">
       <div class="dialog-title-row"><h2 id="dialogTitle">הוספת ספר ידני</h2><button id="closeDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
       <div class="dialog-body-grid">
@@ -98,9 +98,9 @@
     </form>
   </dialog>
 
-  <dialog id="exportDialog">
+  <dialog id="exportDialog" aria-labelledby="exportDialogTitle">
     <div class="export-dialog-content">
-      <div class="dialog-title-row"><h2>ייצוא נתוני הקטלוג</h2><button id="closeExportDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
+      <div class="dialog-title-row"><h2 id="exportDialogTitle">ייצוא נתוני הקטלוג</h2><button id="closeExportDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
       <p class="dialog-hint">בחר מאגר אחד או יותר לייצוא.</p>
       <label class="export-option select-all-option"><input id="selectAllRepositories" type="checkbox" checked><span>סימון הכול</span></label>
       <div id="exportRepositoryList" class="export-repository-list"></div>
@@ -109,7 +109,7 @@
   </dialog>
 
 
-  <dialog id="settingsDialog">
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
     <div class="export-dialog-content settings-dialog-content">
       <div class="dialog-title-row"><h2 id="settingsTitle">הגדרות</h2><button id="closeSettingsDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
 
@@ -184,9 +184,9 @@
   </dialog>
 
 
-  <dialog id="importConflictDialog">
+  <dialog id="importConflictDialog" aria-labelledby="importConflictTitle">
     <div class="export-dialog-content">
-      <div class="dialog-title-row"><h2>נתונים שונים בקובץ Excel</h2></div>
+      <div class="dialog-title-row"><h2 id="importConflictTitle">נתונים שונים בקובץ Excel</h2></div>
       <p id="importConflictBody" class="import-conflict-body"></p>
       <div class="dialog-actions conflict-actions">
         <button id="importConflictHost" class="tonal-button" type="button">להעדיף את נתוני המאגר</button>
@@ -195,7 +195,7 @@
     </div>
   </dialog>
 
-  <dialog id="detailsDialog">
+  <dialog id="detailsDialog" aria-labelledby="detailsTitle">
     <div class="details-dialog-content">
       <div class="dialog-title-row"><h2 id="detailsTitle">תצוגה מקדימה ופרטים נוספים</h2><button id="closeDetailsDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
       <div id="detailsLoading" class="details-loading" role="status">טוען את פרטי הספר…</div>
@@ -203,7 +203,7 @@
     </div>
   </dialog>
 
-  <dialog id="authorDialog">
+  <dialog id="authorDialog" aria-labelledby="authorTitle">
     <div class="author-dialog-content">
       <div class="dialog-title-row"><h2 id="authorTitle">ספרי המחבר</h2><button id="closeAuthorDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
       <div id="authorMeta" class="author-meta" aria-live="polite"></div>
@@ -211,14 +211,14 @@
     </div>
   </dialog>
 
-  <dialog id="topicDialog">
+  <dialog id="topicDialog" aria-labelledby="topicTitle">
     <div class="topic-dialog-content">
       <div class="dialog-title-row"><h2 id="topicTitle">ספרים בנושא</h2><button id="closeTopicDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
       <div id="topicBookList" class="topic-book-list"></div>
     </div>
   </dialog>
 
-  <dialog id="editionDialog">
+  <dialog id="editionDialog" aria-labelledby="editionTitle">
     <div class="edition-dialog-content">
       <div class="dialog-title-row edition-title-row"><div class="edition-title-block"><h2 id="editionTitle">מהדורות הספר</h2><div id="editionAuthorTitle" class="edition-author-title"></div><div id="editionCommonMeta" class="edition-common-meta"></div></div><button id="closeEditionDialog" class="icon-button" type="button" aria-label="סגירה">×</button></div>
       <div id="editionBookList" class="edition-book-list"></div>
