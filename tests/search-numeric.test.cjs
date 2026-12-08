@@ -281,3 +281,41 @@ test('trigram fingerprint rejects separated bigrams without excluding any exact 
     assert.ok(candidates.length < books.length/2, 'separated bigram false positives must be reduced');
   } finally { session.close(); c.catalogHeavyScheduler.dispose(); }
 });
+
+test('size audit counts shared compact search and all columns exactly once', async () => {
+  const c=loadSearchRuntime({
+    extraExports:'ensureLargeSearchMasks, largeSearchMasks, compactIndexAuditInfo, verifyIndexSizes, catalogHeavyScheduler, storedCompact() { return disk; },',
+    setup:`let disk=null; window.indexedDB={};
+      openCatalogCache=async()=>({close(){},transaction(_,mode){
+        const tx={objectStore(){return {get(key){const req={result:key==='searchCompactSignatures'?disk:null};Promise.resolve().then(()=>req.onsuccess?.());return req;},
+          put(record){disk=record;Promise.resolve().then(()=>tx.oncomplete?.());}}}};return tx;
+      }});`
+  });
+  c.state.refreshSettings.indexesEnabled=true;
+  const books=c.setBooks([{id:'a',title:'אור',author:'דוד'},{id:'b',title:'שבת',author:'משה'}]);
+  await c.ensureLargeSearchMasks(books,0);
+  const info=c.compactIndexAuditInfo(c.storedCompact(),books);
+  assert.equal(info.fields.length,12);
+  assert.equal(info.bytes,c.largeSearchMasks.bytes);
+  const targets={search:{},fieldSearch:{}};
+  c.el.refreshIndexList={querySelector(selector){return selector.includes('"fieldSearch"')?targets.fieldSearch:selector.includes('"search"')?targets.search:null;}};
+  c.el.indexSizeAuditStatus={};
+  await c.verifyIndexSizes();
+  assert.match(c.el.indexSizeAuditStatus.textContent,/12\/12/);
+  assert.match(c.el.indexSizeAuditStatus.textContent,/נספר פעם אחת/);
+  assert.match(targets.search.textContent,/אינדקס קומפקטי/);
+  assert.match(targets.fieldSearch.textContent,/12\/12/);
+  assert.equal(c.compactIndexAuditInfo({...c.storedCompact(),version:2},books),null);
+  c.catalogHeavyScheduler.dispose();
+});
+
+test('native refresh count excludes unrelated cached providers', () => {
+  const c=loadSearchRuntime({extraExports:'nativeRefreshCounts,'});
+  const native={id:'a',title:'אור',source:'internal'};
+  const external={id:'x',title:'ספר',source:'external',external:{provider:'otzar'}};
+  const before=[native,external];
+  const after=[native,external,{id:'b',title:'חדש',source:'internal'},{id:'y',title:'נוסף',source:'external',external:{provider:'responsa'}}];
+  assert.equal(c.nativeRefreshCounts(before,after).count,2);
+  assert.equal(c.nativeRefreshCounts(before,after).added,1);
+  assert.equal(c.nativeRefreshCounts(before,before).added,0);
+});

@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 274;
+  const BUILD_TRACKING_ID = 275;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -4400,10 +4400,10 @@
         if (previousBooks !== persistedNativeBooks) enriched = await mergeCachedHostMetadata(enriched, previousBooks);
         const incoming = await deduplicateBooksAsync(enriched);
         const changed = await store.compareAndReplace('otzaria', incoming, { complete: true });
-        if (changed || restoredBaseline) adoptProviderBooks(store);
+        const adopted = (changed || restoredBaseline) && adoptProviderBooks(store);
         state.loading = false;
         const showHostNow = !deferCommit || !['otzar', 'responsa', 'hebrewbooks'].some(key => state.refreshSettings.sources[key]);
-        if (showHostNow && appRunMode !== 'background' && changed) { setCatalogLoadingStatus(false); rebuildTypeFilter(); render(); }
+        if (showHostNow && appRunMode !== 'background' && adopted) { setCatalogLoadingStatus(false); rebuildTypeFilter(); render(); }
         return true;
       }, { forceRefresh: options.refresh === true || options.forceSourceReload === true });
       if (!deferCommit && appRunMode !== 'background') void scheduleCategoryPathEnrichment();
@@ -4651,10 +4651,16 @@
     startCatalogBackgroundQueue({ onlyMissing: !state.refreshSettings.auto });
   }
 
+  function nativeRefreshCounts(previous, current) {
+    const native = current.filter(book => catalogProviderKey(book) === 'otzaria');
+    if (previous === current) return { count: native.length, added: 0 };
+    const before = new Set(previous.filter(book => catalogProviderKey(book) === 'otzaria').map(hostIdentityKey));
+    return { count: native.length, added: native.filter(book => !before.has(hostIdentityKey(book))).length };
+  }
+
   async function refreshLibraries() {
     if (el.refreshLibraries.disabled || catalogRefreshInProgress) return;
     const previous = state.hostBooks;
-    const previousKeys = new Set(previous.map(hostIdentityKey));
     const previousCatalogueCount = combinedBooks().length;
     const previousCatalogueSnapshot = indexSnapshotMetadata(combinedBooks()).snapshot;
     catalogRefreshInProgress = true;
@@ -4672,12 +4678,10 @@
         const loaded = await loadHostBooks(refreshOptions);
         const refreshResult = refreshOptions.refreshResult || {};
         if (!loaded) { state.hostBooks = previous; throw new Error('טעינת ספריית אוצריא נכשלה'); }
-        invalidateCatalogDerivedData();
-        rebuildTypeFilter(); render();
-        const added = state.hostBooks.filter(book => !previousKeys.has(hostIdentityKey(book))).length;
+        const { count, added } = nativeRefreshCounts(previous, state.hostBooks);
         const scannedAdded = Number(refreshResult.addedBooks) || 0;
         const scannedUpdated = Number(refreshResult.updatedBooks) || 0;
-        showNotice(`אוצריא נטען: ${state.hostBooks.length.toLocaleString('he-IL')} ספרים${added ? ` · ${added.toLocaleString('he-IL')} חדשים` : ''}${scannedAdded ? ` · ${scannedAdded.toLocaleString('he-IL')} קבצים נוספו` : ''}${scannedUpdated ? ` · ${scannedUpdated.toLocaleString('he-IL')} קבצים עודכנו` : ''}.`);
+        showNotice(`אוצריא נטען: ${count.toLocaleString('he-IL')} ספרים${added ? ` · ${added.toLocaleString('he-IL')} חדשים` : ''}${scannedAdded ? ` · ${scannedAdded.toLocaleString('he-IL')} קבצים נוספו` : ''}${scannedUpdated ? ` · ${scannedUpdated.toLocaleString('he-IL')} קבצים עודכנו` : ''}.`);
       }
       if (selected.otzar || selected.responsa || selected.hebrewbooks || selected.printing) { await startCatalogBackgroundQueue(); const failed = [...catalogSourceStatus.values()].filter(item => item.state === 'error'); if (failed.length) showNotice(`הרענון הסתיים עם שגיאה: ${failed.map(item => `${item.label}: ${item.error}`).join(' · ')}`, true); }
       const refreshedCatalogueCount = combinedBooks().length;
@@ -8986,6 +8990,24 @@
     return Boolean(record?.compressedData && ['gzip-json-v1', 'binary-search-v1', 'gzip-binary-search-v1'].includes(record.storageFormat));
   }
 
+  function compactIndexAuditInfo(record, books = combinedBooks()) {
+    if (!record || record.version !== 3 || record.bookCount !== books.length ||
+        !recordMatchesCatalogSnapshot(record, books) ||
+        !(record.first instanceof Uint8Array) || record.first.length !== books.length ||
+        !(record.grams instanceof Uint32Array) || record.grams.length !== books.length * LARGE_GRAM_WORDS ||
+        !Array.isArray(record.fields)) return null;
+    const selected = ['*', ...FIELD_INDEX_FIELDS];
+    if (record.fields.length !== selected.length ||
+        !record.fields.every((pair, i) => Array.isArray(pair) && pair[0] === selected[i] && validLargeColumn(pair[1], books.length)) ||
+        !(record.fields[0][1] instanceof Uint32Array)) return null;
+    // Typed payloads have exact lengths, but IndexedDB's string/object overhead
+    // is estimated. Count the shared compact record only once.
+    const bytes = record.fields.reduce((total, pair) => total + largeColumnBytes(pair[1]),
+      record.first.byteLength + record.grams.byteLength) + 4096;
+    return { short: 'search', bytes, exact: false, compressed: false, complete: true,
+      missing: false, compact: true, fields: selected.slice(1) };
+  }
+
   async function verifyIndexSizes() {
     const button = el.verifyIndexSizes, status = el.indexSizeAuditStatus;
     if (button?.disabled) return;
@@ -8998,9 +9020,25 @@
     });
     try {
       db = await openCatalogCache();
-      for (const [dbKey, short] of [['searchIndex', 'search'], ['topicsIndex', 'topics'], ['authorsIndex', 'authors']]) {
+      const compactRecord = await readRecord(LARGE_SEARCH_RECORD_KEY);
+      const compact = compactIndexAuditInfo(compactRecord);
+      if (compact) {
+        results.push(compact);
+        saveIndexSize('search', compact.bytes, false);
+        const target = el.refreshIndexList?.querySelector('[data-index-size="search"]');
+        if (target) target.textContent = `אינדקס קומפקטי: ${formatIndexSize(compact.bytes)} (נשמר; אומדן אחסון)`;
+      }
+      for (const [dbKey, indexShort] of [['searchIndex', 'search'], ['topicsIndex', 'topics'], ['authorsIndex', 'authors']]) {
+        const short = compact && indexShort === 'search' ? 'search-legacy' : indexShort;
         let record = await readRecord(dbKey);
-        if (!record) { clearIndexSize(short); results.push({ short, bytes: 0, exact: false, compressed: false, complete: false, missing: true }); continue; }
+        if (!record) {
+          if (short === 'search-legacy') {
+            const sidecar = await readRecord('searchIndexShort');
+            if (sidecar) results.push({ short, bytes: hasStoredIndexPayload(sidecar) ? sidecar.compressedData.byteLength : await estimateStoredSizeBytes(sidecar), exact: hasStoredIndexPayload(sidecar), compressed: false, complete: true, missing: false });
+            continue;
+          }
+          clearIndexSize(short); results.push({ short, bytes: 0, exact: false, compressed: false, complete: false, missing: true }); continue;
+        }
         let exact = hasStoredIndexPayload(record);
         if (!exact && indexRecordPersistenceEnabled(dbKey) && indexRecordMatchesRelease(record, dbKey, { log: false })) {
           const packed = await compressIndexRecord(record);
@@ -9017,12 +9055,12 @@
         let bytes = exact ? record.compressedData.byteLength : await estimateStoredSizeBytes(record);
         let compressed = Boolean(exact && record.storageFormat.startsWith('gzip-'));
         let complete = true;
-        if (short === 'search') {
+        if (indexShort === 'search') {
           const sidecar = await readRecord('searchIndexShort');
           if (sidecar) { const sidecarExact = hasStoredIndexPayload(sidecar); bytes += sidecarExact ? sidecar.compressedData.byteLength : await estimateStoredSizeBytes(sidecar); exact = Boolean(exact && sidecarExact); compressed = compressed && Boolean(sidecarExact && sidecar.storageFormat.startsWith('gzip-')); }
           else if (record.version >= 10) complete = false;
         }
-        if (complete) saveIndexSize(short, bytes, Boolean(exact)); else clearIndexSize(short);
+        if (short !== 'search-legacy') { if (complete) saveIndexSize(short, bytes, Boolean(exact)); else clearIndexSize(short); }
         results.push({ short, bytes, exact: Boolean(exact), compressed, complete, missing: false, missingParts: complete ? [] : ['searchIndexShort'] });
         const target = el.refreshIndexList?.querySelector(`[data-index-size="${short}"]`);
         if (target) target.textContent = `גודל: ${formatIndexSize(bytes)} ${exact ? '(גודל שמור; מדויק)' : '(אומדן)'}${complete ? '' : ' — חסרה רשומת החיפוש הקצר'}`;
@@ -9043,10 +9081,12 @@
         fieldDetails.push({ field, missing: false, bytes, exact, compressed, storageFormat: record.storageFormat === 'gzip-json-v1' ? 'gzip-json-v1 (delta-varint payload)' : (record.data?.format || record.storageFormat || 'legacy'), binaryBytes: record.binaryBytes ?? null, uniquePostingLists: record.uniquePostingLists ?? null, sharedPostingLists: record.sharedPostingLists ?? null, shortPostingsComplete: record.shortPostingsComplete === true, bookCount: record.bookCount ?? null, version: record.version ?? null, savedAt: record.savedAt ?? null });
         await delay(0);
       }
-      if (fieldFound === FIELD_INDEX_FIELDS.length) saveIndexSize('fieldSearch', fieldTotal, fieldExact); else clearIndexSize('fieldSearch');
+      if (compact) clearIndexSize('fieldSearch');
+      else if (fieldFound === FIELD_INDEX_FIELDS.length) saveIndexSize('fieldSearch', fieldTotal, fieldExact); else clearIndexSize('fieldSearch');
       const fieldTarget = el.refreshIndexList?.querySelector('[data-index-size="fieldSearch"]');
-      if (fieldTarget) fieldTarget.textContent = fieldFound ? `גודל: ${formatIndexSize(fieldTotal)} (${fieldFound}/${FIELD_INDEX_FIELDS.length} עמודות${fieldExact ? '; בתים בפועל נמדדו' : '; כולל אומדן'}${fieldFound < FIELD_INDEX_FIELDS.length ? '; חסרות עמודות' : ''})` : 'לא נבנה';
-      results.push({ short: 'fieldSearch', bytes: fieldTotal, exact: fieldFound > 0 && fieldExact, compressed: fieldFound > 0 && fieldCompressed, complete: fieldFound === FIELD_INDEX_FIELDS.length, found: fieldFound, totalFields: FIELD_INDEX_FIELDS.length, fields: fieldDetails, missing: fieldFound === 0 });
+      if (fieldTarget && compact) fieldTarget.textContent = `${compact.fields.length}/${FIELD_INDEX_FIELDS.length} עמודות באינדקס הקומפקטי (כלולות בגודל החיפוש)`;
+      else if (fieldTarget) fieldTarget.textContent = fieldFound ? `גודל: ${formatIndexSize(fieldTotal)} (${fieldFound}/${FIELD_INDEX_FIELDS.length} עמודות${fieldExact ? '; בתים בפועל נמדדו' : '; כולל אומדן'}${fieldFound < FIELD_INDEX_FIELDS.length ? '; חסרות עמודות' : ''})` : 'לא נבנה';
+      if (!compact || fieldFound) results.push({ short: compact ? 'fieldSearch-legacy' : 'fieldSearch', bytes: fieldTotal, exact: fieldFound > 0 && fieldExact, compressed: fieldFound > 0 && fieldCompressed, complete: compact || fieldFound === FIELD_INDEX_FIELDS.length, found: fieldFound, totalFields: FIELD_INDEX_FIELDS.length, fields: fieldDetails, missing: fieldFound === 0 });
       const present = results.filter(item => !item.missing), total = present.reduce((sum, item) => sum + item.bytes, 0);
       const hasMissing = results.some(item => item.missing || item.complete === false);
       const hasEstimates = present.some(item => !item.exact);
@@ -9058,7 +9098,7 @@
         : hasEstimates ? ' — כולל אומדנים לרשומות שלא ניתן למדוד במדויק'
         : ' — הרשומות הקיימות נמדדו לפי הבתים השמורים בפועל';
       if (hasMissing) measurement += '; חסרות רשומות אינדקס';
-      let message = `סך נתוני כל האינדקסים: ${formatIndexSize(total)}${measurement}. פירוט: ` + results.map(item => `${item.short}: ${item.missing ? 'לא נבנה' : formatIndexSize(item.bytes)}${item.missingParts?.length ? ' (חסרה רשומת החיפוש הקצר)' : ''}`).join(' | ') + `; אינדקסי עמודות: ${fieldFound}/${FIELD_INDEX_FIELDS.length}.`;
+      let message = `סך נתוני כל האינדקסים: ${formatIndexSize(total)}${measurement}. פירוט: ` + results.map(item => `${item.short}: ${item.missing ? 'לא נבנה' : formatIndexSize(item.bytes)}${item.missingParts?.length ? ' (חסרה רשומת החיפוש הקצר)' : ''}`).join(' | ') + `; אינדקסי עמודות: ${compact ? compact.fields.length : fieldFound}/${FIELD_INDEX_FIELDS.length}${compact ? ' (כלולים באינדקס החיפוש, נספר פעם אחת)' : ''}.`;
       try { if (navigator.storage?.estimate) { const estimate = await navigator.storage.estimate(); if (Number.isFinite(estimate.usage)) { message += ` שימוש כולל באחסון סביבת אוצריא: ${formatIndexSize(estimate.usage)}`; if (Number.isFinite(estimate.quota)) message += ` מתוך ${formatIndexSize(estimate.quota)}`; message += ' (כולל נתונים נוספים של סביבת אוצריא).'; } } } catch (_) {}
       if (status) status.textContent = message;
       diagLog('index_size_audit_complete', { indexes: results, totalBytes: total, allExact, allCompressed, hasMissing, hasEstimates, browserStorageUsage: await (async () => { try { return (await navigator.storage?.estimate?.())?.usage ?? null; } catch (_) { return null; } })() });
@@ -9311,14 +9351,12 @@
     if (key === 'otzaria') {
       try {
         const previous = state.hostBooks;
-        const previousKeys = new Set(previous.map(hostIdentityKey));
         const refreshOptions = { refresh: true };
         const loaded = await loadHostBooks(refreshOptions);
         const refreshResult = refreshOptions.refreshResult || {};
         if (!loaded) throw new Error('טעינת ספריית אוצריא נכשלה');
-        invalidateCatalogDerivedData(); rebuildTypeFilter(); render();
-        const added = state.hostBooks.filter(book => !previousKeys.has(hostIdentityKey(book))).length;
-        showNotice(`אוצריא רועננה: ${state.hostBooks.length.toLocaleString('he-IL')} ספרים${added ? ` · ${added.toLocaleString('he-IL')} חדשים` : ''}${Number(refreshResult.updatedBooks) ? ` · ${Number(refreshResult.updatedBooks).toLocaleString('he-IL')} קבצים עודכנו` : ''}.`);
+        const { count, added } = nativeRefreshCounts(previous, state.hostBooks);
+        showNotice(`אוצריא רועננה: ${count.toLocaleString('he-IL')} ספרים${added ? ` · ${added.toLocaleString('he-IL')} חדשים` : ''}${Number(refreshResult.updatedBooks) ? ` · ${Number(refreshResult.updatedBooks).toLocaleString('he-IL')} קבצים עודכנו` : ''}.`);
       } catch (error) { showNotice(`הרענון של ${label} נכשל: ${clean(error?.message || error)}`, true); }
       return;
     }
