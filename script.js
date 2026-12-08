@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 270;
+  const BUILD_TRACKING_ID = 271;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -3057,35 +3057,38 @@
       state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false &&
       searchIndexCache.books === books && recordMatchesCatalogSnapshot(searchIndexCache.index, books) &&
       !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
-    const residual = proofIndex && query.clauses.some(clause => clause.kind === 'text') ? { clauses: query.clauses.filter(clause => {
-      if (clause.kind !== 'text') return true;
+    const residual = { clauses: query.clauses.filter(clause => {
+      if (narrowed && history.record.clauses.some(previous => clauseImplies(previous, clause))) return false;
+      if (!narrowed && useIndexes && candidates !== null && state.refreshSettings.indexesEnabled &&
+          state.refreshSettings.indexes?.fieldSearch !== false && clause.kind === 'field' &&
+          !(clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) {
+        const owner = fieldSearchIndexCaches.get(clause.field), normalized = normalizeText(clause.value);
+        const width = Array.from(normalized).length;
+        if (owner?.books === books && recordMatchesCatalogSnapshot(owner.index, books) &&
+            !indexNeedsTitleRepair(owner.index, clause.field) && width > 0 && width <= 3 &&
+            (width === 3 || owner.index.shortPostingsComplete || owner.index.shortQueries?.has(normalized))) return false;
+      }
+      if (!proofIndex || clause.kind !== 'text') return true;
       const words = searchClauseWords(clause);
       return !words.length || !words.every(word => Array.from(word).length <= 2 && proofIndex.shortAnyBooks.has(word));
-    }) } : query;
+    }) };
     const count = candidates?.length ?? books.length;
     // Broad single-word scans with a partial index often match a repeated
     // repository label. Do not allocate a full normalized document per book.
     const sole = residual.clauses.length === 1 && residual.clauses[0].kind === 'text' ? searchClauseWords(residual.clauses[0]) : null;
     const broadWord = count >= 20000 && sole?.length === 1 ? sole[0] : null;
     const broadMatcher = broadWord ? compileRawWordMatcher(broadWord) : null;
-    // Choose the low-allocation route only when sampled candidates show
-    // that repository metadata is a common match. Other words benefit more
-    // from the existing reusable document cache. Sampling affects performance,
-    // never membership, and reads at most 64 records.
-    let useBroadVerifier = false;
-    if (broadMatcher) {
-      let hits = 0;
-      for (let sample = 0; sample < 64; sample++) {
-        const position = Math.floor(sample * count / 64);
-        const book = books[candidates ? candidates[position] : position];
-        if (broadMatcher.test(book.repository || '') || broadMatcher.test(repositoryLabel(book))) hits++;
-      }
-      useBroadVerifier = hits >= 8;
-    }
-    const verify = useBroadVerifier ? createBroadWordVerifier(broadMatcher, broadWord) : book => matchesAdvancedQuery(book, residual);
+    // The bounded per-query metadata memo avoids normalizing a document
+    // for every candidate, including when a common word is absent.
+    const fieldClause = residual.clauses.length === 1 && residual.clauses[0].kind === 'field' ? residual.clauses[0] : null;
+    const fieldVerifier = count >= 20000 && fieldClause ? createSingleFieldWordVerifier(fieldClause) : null;
+    const verify = broadMatcher ? createBroadWordVerifier(broadMatcher, broadWord) : fieldVerifier || (book => matchesAdvancedQuery(book, residual));
     let matches, matched = 0, deadline = searchDiagNow() + 8;
     if (history.exact) { matches = candidates; matched = matches.length; }
-    else {
+    else if (candidates && !residual.clauses.length && !selectedTypes.size && !hiddenRepositories.size) {
+      matches = candidates; matched = matches.length;
+      rememberPhysicalMatches(books, viewKey, query, history.signature, matches);
+    } else {
       const found = scratch.take(count);
       for (let i = 0; i < count; i++) {
         const position = candidates ? candidates[i] : i, book = books[position];
@@ -3098,11 +3101,8 @@
     }
     const baseRows = unfilteredViewCache.source === books && unfilteredViewCache.key === viewKey ? unfilteredViewCache.books : null;
     if (baseRows) {
-      const lookup = yield* numericQueryViewLookup(books, viewKey, baseRows), mapped = scratch.take(matched);
-      let mappedCount = 0;
-      for (let i = 0; i < matched; i++) { const rowId = lookup.positionToRow[matches[i]]; if (rowId >= 0) mapped[mappedCount++] = rowId; if ((i + 1) % 768 === 0) yield; }
-      const rowIds = yield* BookCatalogQuery.unique(mapped.subarray(0, mappedCount), baseRows.length, scratch);
-      scratch.release(mapped);
+      const lookup = yield* numericQueryViewLookup(books, viewKey, baseRows);
+      const rowIds = yield* BookCatalogQuery.mapUnique(matches, lookup.positionToRow, baseRows.length, scratch);
       const membership = strictGroups ? yield* BookCatalogQuery.membership(matches, books.length, scratch) : null;
       const rows = []; let work = 0, newRowBytes = 0;
       for (const rowId of rowIds) {
@@ -3118,7 +3118,7 @@
           if (selected.length === lookup.offsets[rowId + 1] - lookup.offsets[rowId]) rows.push(row);
           else if (selected.length) { rows.push({ ...row, ...selected[0], _editionGroup: selected, _repositoryLabels: [...labels] }); newRowBytes += 768 + selected.length * 8 + labels.size * 8; }
         }
-        if (++work % 768 === 0 || searchDiagNow() >= deadline) { yield; deadline = searchDiagNow() + 8; }
+        if (++work % 768 === 0 || (work % 32 === 0 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
       }
       querySharedRowsMemory.set(rows, { token: catalogViewMemoryToken(baseRows), bytes: 256 + rows.length * 8 + newRowBytes });
       return { rows, grouped: true, candidateCount: count, matchCount: matched, membership: membership?.kind || 'row-ids' };
@@ -3167,10 +3167,13 @@
     return { rows, grouped: Boolean(base), candidateCount: books.length, matchCount: rows.length, membership: 'streaming-budget-fallback' };
   }
 
-  function fastTitlePrefix(title, prefix, rawPrefix) {
+  function fastTitlePrefix(title, prefix, rawPrefix, rawFirst) {
     // A stable title starting with an alphanumeric character requires no
     // stripping or Unicode normalization before comparing a simple prefix.
-    if (rawPrefix && /^[a-z0-9\u05d0-\u05ea]/i.test(title) && !/[^\x00-\x7f\u05d0-\u05ea]/.test(title)) return rawPrefix.test(title);
+    if (rawPrefix && /^[a-z0-9\u05d0-\u05ea]/i.test(title)) {
+      if (rawPrefix.test(title)) return true;
+      if ((rawFirst && !rawFirst.test(title)) || !/[^\x00-\x7f\u05d0-\u05ea]/.test(title)) return false;
+    }
     return normalizedSearchValue(title).startsWith(prefix);
   }
 
@@ -3178,10 +3181,12 @@
     if (query.clauses.length !== 1 || query.clauses[0].kind !== 'text') return rows;
     const prefix = normalizeText(query.clauses[0].value), leading = [], remaining = [];
     const raw = compileRawWordMatcher(prefix), rawPrefix = raw ? new RegExp('^' + raw.source, 'i') : null;
+    const rawFirst = raw ? new RegExp('^' + compileRawWordMatcher(prefix[0]).source, 'i') : null;
     for (let i = 0; i < rows.length; i++) {
-      (fastTitlePrefix(bookDisplayTitle(rows[i]), prefix, rawPrefix) ? leading : remaining).push(rows[i]);
+      (fastTitlePrefix(bookDisplayTitle(rows[i]), prefix, rawPrefix, rawFirst) ? leading : remaining).push(rows[i]);
       if ((i + 1) % 768 === 0) yield;
     }
+    if (!leading.length || !remaining.length) return rows;
     const prioritized = leading.concat(remaining);
     const shared = querySharedRowsMemory.get(rows);
     if (shared) querySharedRowsMemory.set(prioritized, shared);
@@ -12838,6 +12843,28 @@
       contains(book.printingPlace) || contains(book.printingYear) || contains(book.serialNumber) ||
       contains(book.type) || contains(displayFileType(book.type));
   }
+  function createSingleFieldWordVerifier(clause) {
+    if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue)) return null;
+    const word = clause.value, matcher = compileRawWordMatcher(word);
+    if (!matcher) return null;
+    const memo = new Map(); let units = 0;
+    const test = value => {
+      if (value == null || value === '') return false;
+      const raw = typeof value === 'string' ? value : String(value);
+      const previous = memo.get(raw);
+      if (previous !== undefined) return previous;
+      const matched = matcher.test(raw) || (/[^\x00-\x7f\u05d0-\u05ea]/.test(raw) && normalizeText(raw).includes(word));
+      if (memo.size < 256 && units + raw.length <= 4096) { memo.set(raw, matched); units += raw.length; }
+      return matched;
+    };
+    switch (clause.field) {
+      case 'title': return book => test(bookDisplayTitle(book));
+      case 'author': return book => test(book.author || '') || test(book.additionalAuthors || '');
+      case 'repository': return book => test(book.repository || '') || test(repositoryLabel(book));
+      case 'type': return book => test(book.type || '') || test(displayFileType(book.type));
+      default: return book => test(book[clause.field]);
+    }
+  }
   function createBroadWordVerifier(matcher, word) {
     // Local, bounded memo for repeated catalogue metadata; never retains book
     // objects or survives the query. Unique titles/path strings are not cached.
@@ -12845,13 +12872,29 @@
       const raw = value == null ? '' : String(value);
       return matcher.test(raw) || (/[^\x00-\x7f\u05d0-\u05ea]/.test(raw) && normalizeText(raw).includes(word));
     };
-    const repeated = new Map(); let units = 0;
+    const repeated = new Map(), manualLabels = new Map(); let units = 0;
     const memo = value => {
-      const raw = value == null ? '' : String(value);
+      if (value == null || value === '') return false;
+      const raw = String(value);
       if (repeated.has(raw)) return repeated.get(raw);
       const matched = test(raw);
       if (repeated.size < 512 && units + raw.length <= 8192) { repeated.set(raw, matched); units += raw.length; }
       return matched;
+    };
+    const labelMatches = book => {
+      // A plain manual row has no attached metadata: its canonical label
+      // depends only on repository. Cache that exact computation locally.
+      if (book.source === 'manual' && !book._database && !book.database && !book.attachedDatabase &&
+          !book.sourceDatabase && !book.repositoryMetadata && !book.databaseName && !book.database_name &&
+          !book.databaseFile && !book.database_file && !book.libraryName && !book.library_name &&
+          !clean(book.bookUid).startsWith('db:')) {
+        const key = book.repository || '';
+        if (manualLabels.has(key)) return manualLabels.get(key);
+        const result = memo(repositoryLabel(book));
+        if (manualLabels.size < 64 && typeof key === 'string' && key.length <= 128) manualLabels.set(key, result);
+        return result;
+      }
+      return memo(repositoryLabel(book));
     };
     return book => {
       const cached = coldQueryDocs.get(book) ?? searchCache.get(book);
@@ -12860,7 +12903,7 @@
         test(bookDisplayTitle(book)) || memo(book.additionalAuthors) || memo(book.note) ||
         test(book.path) || memo(book.publisher) || memo(book.printingPlace) ||
         memo(book.extraTitles) || memo(book.printingYear) || test(book.serialNumber) ||
-        memo(book.type) || memo(displayFileType(book.type)) || memo(repositoryLabel(book));
+        memo(book.type) || memo(displayFileType(book.type)) || labelMatches(book);
     };
   }
   const advancedVerificationCache = new WeakMap();

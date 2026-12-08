@@ -108,6 +108,29 @@
     const result = yield* bitmapPositions(bits, universe, Math.min(values.length, universe), scratch);
     scratch.release(bits); return result;
   }
+  // Map physical positions to sorted unique view rows without allocating an
+  // intermediate catalogue-sized array on dense searches.
+  function* mapUnique(positions, mapping, universe, scratch) {
+    if (!positions.length) return EMPTY;
+    if (positions.length <= Math.min(2048, Math.max(64, Math.ceil(universe / 64)))) {
+      const mapped = scratch.take(positions.length); let count = 0;
+      for (let i = 0; i < positions.length; i++) {
+        const row = mapping[positions[i]];
+        if (row >= 0 && row < universe) mapped[count++] = row;
+        if ((i + 1) % SLICE === 0) yield;
+      }
+      const result = yield* unique(mapped.subarray(0, count), universe, scratch);
+      scratch.release(mapped); return result;
+    }
+    const bits = scratch.take(Math.ceil(universe / 32)); yield* zero(bits);
+    for (let i = 0; i < positions.length; i++) {
+      const row = mapping[positions[i]];
+      if (row >= 0 && row < universe) bits[row >>> 5] |= 1 << (row & 31);
+      if ((i + 1) % SLICE === 0) yield;
+    }
+    const result = yield* bitmapPositions(bits, universe, Math.min(positions.length, universe), scratch);
+    scratch.release(bits); return result;
+  }
   function* union(lists, universe, scratch) {
     if (!lists.length) return EMPTY;
     if (lists.length === 1) return lists[0];
@@ -145,5 +168,5 @@
       }
     } finally { if (typeof iterator.return === 'function') iterator.return(); }
   }
-  return { EMPTY, ScratchLimitError, createScratchPool, contains, intersect, union, unique, membership, run, runSync };
+  return { EMPTY, ScratchLimitError, createScratchPool, contains, intersect, union, unique, mapUnique, membership, run, runSync };
 });

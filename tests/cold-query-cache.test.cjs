@@ -134,3 +134,15 @@ test('broad query verifier and raw prefix agree with exact normalization on mixe
     }
   }
 });
+
+test('single field word verifier agrees with exact field normalization', () => {
+  const c = loadSearchRuntime({extraExports:'createSingleFieldWordVerifier, advancedFieldValue, normalizeText,'});
+  const values = ['', 'מֶלֶךְ', 'ךםןףץ', 'ＡＢＣ', 'a-b', 'א״ב', ' 123 ', 0, 42, null];
+  for (const field of ['title','author','topics','repository','type','printingYear','publisher','printingPlace','path','note'])
+    for (const value of values) for (const raw of ['מלך','אב','abc','a','1','0','42','אוצ','צ']) {
+      const book = { id: 'x', [field]: value };
+      const word = c.normalizeText(raw);
+      const verify = c.createSingleFieldWordVerifier({kind:'field',field,value:word,rawValue:raw});
+      assert.equal(verify(book), c.advancedFieldValue(book,field).includes(word), field+' / '+value+' / '+raw);
+    }
+});

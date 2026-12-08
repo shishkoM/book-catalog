@@ -147,3 +147,34 @@ test('mixed field and one-letter searches use exact short postings without docum
   c.setBase(books, c.filteredBooks(books, '')); await c.build(books); c.forbidDocuments();
   assert.deepEqual(output(await c.prepareExactSearchResults(books, 'מחבר:דוד,z', c.setQuery('מחבר:דוד,z'), { useIndexes: true })), ['yes']);
 });
+
+test('mapped sparse and dense row ids preserve order, missing rows and deduplication', () => {
+  const pool = Q.createScratchPool(), scratch = pool.session();
+  try {
+    for (const n of [20, 15000]) {
+      const mapping = Int32Array.from({ length: n }, (_, i) => i % 7 ? (i * 13) % 4000 : -1);
+      const positions = Uint32Array.from({ length: n }, (_, i) => i);
+      const oracle = [...new Set(Array.from(mapping).filter(i => i >= 0 && i < 4000))].sort((a, b) => a - b);
+      assert.deepEqual(Array.from(Q.runSync(Q.mapUnique(positions, mapping, 4000, scratch))), oracle);
+    }
+  } finally { scratch.close(); }
+  assert.equal(pool.stats().activeBytes, 0);
+});
+
+test('exact field short and trigram postings do not re-normalize candidates', async () => {
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, forbidFields() { advancedFieldValue = () => { throw new Error("field rescan"); }; },' });
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks([{ id: 'yes', title: 'one', author: 'רבי דוד' }, { id: 'no', title: 'two', author: 'משה' }]);
+  c.setBase(books, c.filteredBooks(books, ''));
+  c.setFieldIndex('author', books, await c.buildFieldSearchIndex('author', books, 0));
+  c.forbidFields();
+  for (const q of ['מחבר:דו', 'מחבר:דוד']) assert.deepEqual(output(await c.prepareExactSearchResults(books, q, c.setQuery(q), { useIndexes: true })), ['yes']);
+});
+
+test('narrowed history proves unchanged clauses but not newly tightened clauses', async () => {
+  const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults,' });
+  c.state.refreshSettings.showEditions = false; c.state.refreshSettings.indexesEnabled = false;
+  const books = c.setBooks([{ id: 'yes', title: 'הלכות שבת', author: 'דוד' }, { id: 'badtitle', title: 'הלכה פסח', author: 'דוד' }, { id: 'badauthor', title: 'הלכות שבת', author: 'משה' }]);
+  c.setBase(books, c.filteredBooks(books, ''));
+  for (const [q, expected] of [['מחבר:דוד,הלכ',['badtitle','yes']], ['מחבר:דוד,הלכות',['yes']]]) assert.deepEqual(output(await c.prepareExactSearchResults(books, q, c.setQuery(q), { useIndexes: false })), expected);
+});
