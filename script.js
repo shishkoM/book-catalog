@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 286;
+  const BUILD_TRACKING_ID = 287;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -973,7 +973,9 @@
       void detectHebrewBooksPlugin();
       await loadStartupPreferences();
     })();
-    await Promise.all([loadCachedHostBooks(), loadPersistedUnfilteredView(), preferencesReady]);
+    await Promise.all([loadCachedHostBooks(), loadPersistedUnfilteredView(), preferencesReady.then(() =>
+      appliedSearchQuery.trim() && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false
+        ? loadLastSearchResult() : null)]);
     state.loading = false;
     applySearchMode();
     diagLog('catalogue_startup_inputs_ready', {
@@ -998,6 +1000,7 @@
         diagLog('catalogue_startup_cached_render_requested', { elapsedMs: searchDiagNow() - requestStartedAt });
         const cachedPreparation = initialCatalogPreparation?.promise;
         if (cachedPreparation) await cachedPreparation;
+        else if (exactSearchPreparation?.promise) await exactSearchPreparation.promise;
       } else {
         setCatalogLoadingStatus(true);
       }
@@ -3752,7 +3755,17 @@
       (fastVerify && single?.kind === 'field' ? createSingleFieldWordVerifier(single) : null) ||
       (book => matchesAdvancedQuery(book, remaining));
     const verifyRepo = repoClauses.length ? createRepositoryVerifier(repoClauses) : null;
-    const exactWord = compact && count >= 1000 && remainingWords?.length === 1 ? yield* largeExactWordVerifier(books, remainingWords[0]) : null;
+    let exactWord = null;
+    if (compact && count >= 1000 && remainingWords?.length) {
+      const verifiers = [];
+      for (const word of [...new Set(remainingWords)]) {
+        const verifier = yield* largeExactWordVerifier(books, word);
+        if (!verifier) { verifiers.length = 0; break; }
+        verifiers.push(verifier);
+      }
+      if (verifiers.length) exactWord = verifiers.length === 1 ? verifiers[0] :
+        (book, position) => verifiers.every(verify => verify(book, position));
+    }
     const dictionaryProof = !exactWord && compact && count >= 1000 && remainingWords?.length ? yield* largeDictionaryTextProof(books, remainingWords) : null;
     const verify = (book, position) => (!verifyRepo || verifyRepo(book)) &&
       (exactWord ? ((book.author === 0 || book.additionalAuthors === 0 || book.repository === 0 || book.type === 0) ? verifyRest(book) : exactWord(book, position)) : (dictionaryProof?.(position) || verifyRest(book)));
@@ -3919,6 +3932,88 @@
     return recent.rows;
   }
 
+  // One snapshot-bound saved search, with positions rather than book objects.
+  const LAST_SEARCH_RECORD_KEY = 'lastExactSearch';
+  let lastSearchRecord = null, lastSearchSaveTimer = null;
+  async function loadLastSearchResult() {
+    if (!window.indexedDB) return;
+    let db;
+    try {
+      db = await openCatalogCache();
+      lastSearchRecord = await new Promise((resolve, reject) => {
+        const request = db.transaction('catalogs', 'readonly').objectStore('catalogs').get(LAST_SEARCH_RECORD_KEY);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    } catch (_) { lastSearchRecord = null; }
+    finally { try { db?.close(); } catch (_) {} }
+  }
+  function* restoreLastSearchRows(record, books, viewKey, signature) {
+    if (!record || record.version !== 1 || record.querySignature !== signature ||
+        record.viewKey !== viewKey || record.sourceCount !== books.length ||
+        !recordMatchesCatalogSnapshot(record, books) || !validPackedView(record.rows)) return null;
+    const rows = new Array(record.rows.representatives.length);
+    for (let i = 0; i < rows.length; i++) {
+      const row = restorePackedViewRow(record.rows, i, books);
+      if (!row) return null;
+      rows[i] = row;
+      if ((i & 4095) === 4095) yield;
+    }
+    return rows;
+  }
+  function scheduleLastSearchSave(result) {
+    if (!result || !window.indexedDB || !hostCatalogSnapshotCommitted() ||
+        !state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.search === false) return;
+    clearTimeout(lastSearchSaveTimer);
+    lastSearchSaveTimer = setTimeout(() => {
+      lastSearchSaveTimer = null;
+      const current = () => exactSearchResultCache === result &&
+        result.source === combinedBooks() && result.viewKey === unfilteredViewKey() &&
+        result.signature === physicalQuerySignature(parseAdvancedQuery(appliedSearchQuery)) && state.refreshSettings.indexesEnabled &&
+        state.refreshSettings.indexes?.search !== false && hostCatalogSnapshotCommitted();
+      if (!current()) return;
+      void runCatalogHeavyTask('persist:last-exact-search', async task => {
+        const positions = new Map();
+        task.accountMemory?.(result.source.length * 32 + result.rows.length * 12);
+        for (let i = 0; i < result.source.length; i++) {
+          positions.set(result.source[i], i);
+          if ((i & 8191) === 8191) await catalogTaskCheckpoint(task, false);
+        }
+        if (!current()) return;
+        const packed = await BookCatalogQuery.run(serializeUnfilteredRowsSteps(result.rows, result.source, positions), {
+          pause: () => catalogTaskCheckpoint(task, false), isCurrent: current
+        });
+        if (!packed || !current()) return;
+        const record = { key: LAST_SEARCH_RECORD_KEY, version: 1, ...indexSnapshotMetadata(result.source),
+          sourceCount: result.source.length, viewKey: result.viewKey, querySignature: result.signature,
+          rows: packed, availableColumnKeys: activeColumnsCache.source === result.source ?
+            [...(activeColumnsCache.availableKeys || [])] : null };
+        let db;
+        try {
+          db = await task.wait(openCatalogCache());
+          if (!current()) return;
+          await task.wait(new Promise((resolve, reject) => {
+            const tx = db.transaction('catalogs', 'readwrite');
+            tx.objectStore('catalogs').put(record);
+            tx.oncomplete = resolve; tx.onerror = reject; tx.onabort = reject;
+          }));
+          diagLog('search_saved_result_persisted', { resultRows: result.rows.length, catalogueBooks: result.source.length });
+        } finally { try { db?.close(); } catch (_) {} }
+      }, { optional: true, priority: 100, memoryPins: ['query:exact'], isCurrent: current }).catch(() => {});
+    }, 350);
+  }
+  function useSavedSearchColumns(record, books) {
+    const defined = new Set(columnDefinitions().map(column => column.key));
+    const keys = record.availableColumnKeys;
+    if (!Array.isArray(keys) || !keys.length || !keys.every(key => defined.has(key))) return;
+    const availableKeys = new Set(keys);
+    activeColumnsCache = { source: books, sourceCount: books.length, hostStamp: hostBooksCacheStamp,
+      hostBooksRef: state.hostBooks, manualBooks: state.manualBooks,
+      visibleKey: [...state.hiddenRepositories].sort().join('\u001f'),
+      hiddenKey: [...state.hiddenColumns].sort().join('\u001f'), orderKey: state.columnOrder.join('\u001f'),
+      availableKeys, columns: columnsWithData(availableKeys) };
+  }
+
   async function prepareExactSearchResults(books, queryText, generation, { useIndexes = false, task = null } = {}) {
     if (!task) {
       const cached = exactSearchRows(books, queryText); if (cached) { catalogMemoryBudget.touch('query:exact'); return cached; }
@@ -3932,8 +4027,43 @@
     if (cached) return cached;
     const stillCurrent = () => generation === searchRunGeneration && queryText === appliedSearchQuery &&
       books === combinedBooks() && viewKey === unfilteredViewKey();
-    const query = parseAdvancedQuery(queryText), scratch = queryScratchPool.session();
+    const query = parseAdvancedQuery(queryText);
     const options = { pause: () => catalogTaskCheckpoint(task, false), isCurrent: stillCurrent };
+    if (lastSearchRecord) {
+      const record = lastSearchRecord; lastSearchRecord = null;
+      const signature = physicalQuerySignature(query);
+      const saved = useIndexes && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false ? await BookCatalogQuery.run(restoreLastSearchRows(record, books, viewKey, signature), options) : null;
+      if (saved && stillCurrent()) {
+        exactSearchResultCache = { source: books, query: queryText, signature, viewKey, rows: saved };
+        useSavedSearchColumns(record, books);
+        diagLog('search_saved_result_restored', { resultRows: saved.length, catalogueBooks: books.length });
+        return saved;
+      }
+    }
+    // Use saved compact signatures on a different startup query, but do not
+    // block first paint constructing a missing index.
+    if (useIndexes && catalogueStartupMetrics.firstRowsCommittedMs === null && window.indexedDB &&
+        books.length >= LARGE_SEARCH_THRESHOLD && !largeSearchMasks.fields.size &&
+        !largeSearchMasks.promise && !largeSearchAttempted.has(books)) {
+      const saved = await readLargeSignatureRecord(books, ['*', ...FIELD_INDEX_FIELDS], true, task);
+      if (saved && stillCurrent()) {
+        largeSearchMasks.source = books; largeSearchMasks.fields = saved.map;
+        largeSearchMasks.grams = saved.grams; largeSearchMasks.first = saved.first;
+        largeSearchMasks.bytes = saved.bytes + 4096; largeSearchMasks.persisted = true;
+        largeSearchAttempted.add(books);
+        diagLog('search_startup_compact_restored', { catalogueBooks: books.length, bytes: saved.bytes });
+      }
+    }
+    if (window.indexedDB && catalogueStartupMetrics.firstRowsCommittedMs === null &&
+        unfilteredViewCache.source !== books && persistedViewMatches(books, viewKey)) {
+      const restored = await restorePersistedUnfilteredViewAsync(books, viewKey, null, task);
+      if (restored && stillCurrent()) {
+        unfilteredViewCache = { source: books, key: viewKey, books: restored };
+        useSavedSearchColumns(persistedUnfilteredView, books);
+      }
+    }
+    if (!stillCurrent()) return null;
+    const scratch = queryScratchPool.session();
     let collected;
     try { collected = await BookCatalogQuery.run(collectNumericSearchRows(books, query, viewKey, scratch, useIndexes), options); }
     catch (error) {
@@ -3953,6 +4083,7 @@
     if (!rows || !stillCurrent()) return null;
     if (exactSearchResultCache?.source === books && exactSearchResultCache.viewKey === viewKey) rememberExactResult(exactSearchResultCache);
     exactSearchResultCache = { source: books, query: queryText, signature: physicalQuerySignature(query), viewKey, rows };
+    scheduleLastSearchSave(exactSearchResultCache);
     syncCatalogMemoryBudget();
     diagLog('search_numeric_complete', { catalogueBooks: books.length, candidateBooks: collected.candidateCount,
       matchedBooks: collected.matchCount, resultRows: rows.length, indexed: useIndexes,
@@ -4005,6 +4136,7 @@
     const startedAt = searchDiagNow();
     const rows = await prepareExactSearchResults(books, appliedSearchQuery, generation, { useIndexes: true });
     if (!rows || generation !== searchRunGeneration || books !== combinedBooks()) return false;
+    scheduleLastSearchSave(exactSearchResultCache);
     searchDiagnostics.filterMs = searchDiagNow() - startedAt;
     searchInProgress = false;
     setCatalogLoadingStatus(false); hideNotice(); resetAndRender();
@@ -4038,7 +4170,7 @@
     // restore/build. The existing exact, cooperative path can show correct
     // results while startup's low-priority index warmup proceeds separately.
     // Subsequent searches use the numeric index as soon as it is ready.
-    if (cachedBooks.length >= LARGE_SEARCH_THRESHOLD) {
+    if (lastSearchRecord || cachedBooks.length >= LARGE_SEARCH_THRESHOLD) {
       const completed = await runExactSearch(generation, { useIndexes: true });
       if (cachedBooks === combinedBooks() && !pluginSuspended) void ensureLargeSearchMasks(cachedBooks).catch(error =>
         diagLog('large_search_masks_failed', { message: String(error?.message || error) }));
@@ -9448,6 +9580,7 @@
       });
       // Clear the in-memory catalogue too. Otherwise the visible external books
       // remain on screen and loadHostBooks() can carry them forward into the next cache.
+      lastSearchRecord = null; clearTimeout(lastSearchSaveTimer);
       state.hostBooks = [];
       catalogProviderStore = null; catalogStoreBooks = null;
       catalogSourceCoordinator?.dispose(); catalogSourceCoordinator = null;
@@ -10481,6 +10614,9 @@
   }
 
   function serializeUnfilteredRows(rows, sourceBooks, positions) {
+    return BookCatalogQuery.runSync(serializeUnfilteredRowsSteps(rows, sourceBooks, positions));
+  }
+  function* serializeUnfilteredRowsSteps(rows, sourceBooks, positions) {
     if (!positions) {
       positions = new Map();
       for (let i = 0; i < sourceBooks.length; i += 1) positions.set(sourceBooks[i], i);
@@ -10512,6 +10648,7 @@
       if (row?.displayTitle != null && row.displayTitle !== sourceBooks[representativePosition]?.displayTitle) (meta ||= {}).displayTitle = row.displayTitle;
       if (row?._groupDisplayTitle) (meta ||= {}).groupDisplayTitle = row._groupDisplayTitle;
       if (meta) packed.metadata[i] = meta;
+      if ((i & 4095) === 4095) yield;
     }
     packed.offsets[rows.length] = offset;
     return packed;
@@ -13951,12 +14088,13 @@
     const word = clause.value, matcher = compileRawWordMatcher(word);
     if (!matcher) return null;
     const memo = new Map(); let units = 0;
+    const literal = /^[\u05d0-\u05ea0-9]+$/.test(word) && !/[כמנפצ]/.test(word);
     const test = value => {
       if (value == null || value === '') return false;
       const raw = typeof value === 'string' ? value : String(value);
       const previous = memo.get(raw);
       if (previous !== undefined) return previous;
-      const matched = matcher.test(raw) || (/[^\x00-\x7f\u05d0-\u05ea]/.test(raw) && normalizeText(raw).includes(word));
+      const matched = (literal ? raw.includes(word) : matcher.test(raw)) || (/[^\x00-\x7f\u05d0-\u05ea]/.test(raw) && normalizeText(raw).includes(word));
       if (memo.size < 256 && units + raw.length <= 4096) { memo.set(raw, matched); units += raw.length; }
       return matched;
     };

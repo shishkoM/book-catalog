@@ -397,7 +397,7 @@ test('single-word compact search uses exact field proofs for short global querie
   c.state.refreshSettings.showEditions=false;
   c.state.refreshSettings.indexesEnabled=false;
   c.setBase(books,c.filteredBooks(books,''));
-  const queries=['אב','אבי','הל','מש','של','19','מאגר:מאגר,אב'];
+  const queries=['אב','אבי','הל','מש','של','19','מאגר:מאגר,אב','אב הלכה','מש אב','אב של'];
   const expected=queries.map(q=>output(c.filteredBooks(books,q)));
   books=c.setBooks(Array.from(books, book=>({...book})));
   c.setBase(books,c.filteredBooks(books,''));
@@ -411,4 +411,42 @@ test('single-word compact search uses exact field proofs for short global querie
     }
     assert.ok(calls()>0,'a broad single word uses the exact compact verifier');
   } finally {c.catalogHeavyScheduler.dispose();}
+});
+
+test('saved exact search restores grouped rows in the same order and rejects changed snapshot, query or view', async () => {
+  const c = loadSearchRuntime({ extraExports: 'restoreLastSearchRows, serializeUnfilteredRows, physicalQuerySignature, unfilteredViewKey, prepareExactSearchResults,' });
+  const fixture = generateFixture({ count: 1500, seed: 1729 });
+  const books = c.setBooks(fixture);
+  c.state.refreshSettings.showEditions = true;
+  const query = 'מאגר:אוצריא';
+  const rows = await c.prepareExactSearchResults(books, query, c.setQuery(query), { useIndexes: false });
+  const key = c.unfilteredViewKey(), signature = c.physicalQuerySignature(c.parseAdvancedQuery(query));
+  const record = { version: 1, ...c.indexSnapshotMetadata(books), sourceCount: books.length, viewKey: key,
+    querySignature: signature, rows: c.serializeUnfilteredRows(rows, books) };
+  assert.ok(record.rows);
+  const restored = Q.runSync(c.restoreLastSearchRows(record, books, key, signature));
+  const rowIds = rows => Array.from(rows, r => [r.id, Array.from(r._editionGroup || [r], b => b.id), r.displayTitle]);
+  assert.deepEqual(rowIds(restored), rowIds(rows));
+  assert.equal(Q.runSync(c.restoreLastSearchRows(record, books, key + 'x', signature)), null);
+  assert.equal(Q.runSync(c.restoreLastSearchRows(record, books, key, signature + 'x')), null);
+  const changed = c.setBooks(fixture.slice().reverse());
+  assert.equal(Q.runSync(c.restoreLastSearchRows(record, changed, key, signature)), null);
+});
+
+test('startup saved search bypasses numeric scan and returns authoritative exact rows', async () => {
+  const c = loadSearchRuntime({ extraExports: `prepareExactSearchResults, serializeUnfilteredRows, physicalQuerySignature, catalogHeavyScheduler,
+    seedSaved(record) { lastSearchRecord = record; collectNumericSearchRows = function*() { throw Error('unexpected rescan'); }; },` });
+  const books = c.setBooks(generateFixture({ count: 2000, seed: 1729 }));
+  c.state.refreshSettings.showEditions = false;
+  c.state.refreshSettings.indexesEnabled = true;
+  const q = 'אב';
+  const expected = c.filteredBooks(books,q);
+  const record = {version:1, ...c.indexSnapshotMetadata(books), sourceCount: books.length, viewKey:c.unfilteredViewKey(),
+    querySignature:c.physicalQuerySignature(c.parseAdvancedQuery(q)), rows:c.serializeUnfilteredRows(expected,books)};
+  assert.ok(record.rows);
+  c.seedSaved(record);
+  try {
+    const rows = await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:true});
+    assert.deepEqual(Array.from(rows,r=>r.id),Array.from(expected,r=>r.id));
+  } finally { c.catalogHeavyScheduler.dispose(); }
 });
