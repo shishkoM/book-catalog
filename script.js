@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 292;
+  const BUILD_TRACKING_ID = 293;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -3557,7 +3557,7 @@
           }
           if (hasGrams) {
             const p = i * LARGE_GRAM_WORDS;
-            for (const j of gramOffsets) if (((data[p+j] & grams[j]) >>> 0) !== grams[j]) continue nextSeed;
+            for (let j = 0; j < LARGE_GRAM_WORDS; j++) if (((data[p+j] & grams[j]) >>> 0) !== grams[j]) continue nextSeed;
           }
           out[count++] = i;
         }
@@ -3580,7 +3580,7 @@
         }
         if (hasGrams) {
           const p = i * LARGE_GRAM_WORDS;
-          for (const j of gramOffsets) if (((data[p + j] & grams[j]) >>> 0) !== grams[j]) continue next;
+          for (let j = 0; j < LARGE_GRAM_WORDS; j++) if (((data[p + j] & grams[j]) >>> 0) !== grams[j]) continue next;
         }
         out[count++] = i;
       }
