@@ -1,4 +1,5 @@
 name: Build Otzaria plugin
+run-name: "Catalogue | ${{ github.event.head_commit.message || github.event.pull_request.title || github.ref_name }}"
 
 on:
   workflow_dispatch:
@@ -20,8 +21,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: catalog-build-${{ github.ref }}
-  cancel-in-progress: true
+  group: catalog-build-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   validate:
@@ -80,7 +81,7 @@ jobs:
       - name: Upload downloadable packages
         uses: actions/upload-artifact@v4
         with:
-          name: book-catalog-${{ steps.plugin.outputs.version }}
+          name: book-catalog-${{ steps.plugin.outputs.version }}-build${{ steps.plugin.outputs.build }}
           path: dist/*
           if-no-files-found: error
           retention-days: 30
@@ -89,20 +90,33 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.CATALOG_RELEASE_TOKEN || github.token }}
           VERSION: ${{ steps.plugin.outputs.version }}
+          BUILD: ${{ steps.plugin.outputs.build }}
+          PACKAGE: ${{ steps.plugin.outputs.package }}
+          CHECKSUM: ${{ steps.plugin.outputs.checksum }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          FILE="dist/book-catalog-${VERSION}.otzplugin"
+          TAG="build-${BUILD}"
+          FILE="dist/${PACKAGE}"
           test -s "$FILE"
-          if ! gh release create "$TAG" "$FILE" \
+          TARGET=$(git ls-remote --tags origin "refs/tags/$TAG" | cut -f1)
+          if [[ -n "$TARGET" && "$TARGET" != "$GITHUB_SHA" ]]; then
+            echo "::error::Build $BUILD already belongs to $TARGET. Increment BUILD_TRACKING_ID before publishing different code."
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Build $BUILD already published; preserving its original assets."
+            exit 0
+          fi
+          LATEST=false
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" == "$GITHUB_SHA" ]]; then
+            LATEST=true
+          fi
+          gh release create "$TAG" "$FILE" "${FILE%.otzplugin}.zip" "dist/$CHECKSUM" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "Book catalog ${VERSION} - build ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
-            --notes "Install the attached .otzplugin directly in Otzaria. Manifest version: ${VERSION}; CI build: ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}." \
-            --latest; then
-            echo "::warning::GitHub denied creating a direct-download Release. Enable Actions > General > Workflow permissions > Read and write permissions, or configure a CATALOG_RELEASE_TOKEN secret with contents:write permissions."
-            echo "### Direct download blocked by repository permissions" >> "$GITHUB_STEP_SUMMARY"
-            echo "GitHub denied publishing the .otzplugin as a Release asset. The .otzplugin is still built and available inside the ZIP under Artifacts." >> "$GITHUB_STEP_SUMMARY"
-            echo "To enable direct-file downloads for future builds, grant Actions write permissions in repository settings." >> "$GITHUB_STEP_SUMMARY"
-          fi
+            --title "Book catalog ${VERSION} - Build ${BUILD}" \
+            --notes "Install the attached .otzplugin directly in Otzaria. Plugin build: ${BUILD}; manifest version: ${VERSION}; commit: ${GITHUB_SHA}; CI run: ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}." \
+            --latest="$LATEST"
+          echo "### Build ${BUILD} published" >> "$GITHUB_STEP_SUMMARY"
+          echo "Package: ${PACKAGE}" >> "$GITHUB_STEP_SUMMARY"

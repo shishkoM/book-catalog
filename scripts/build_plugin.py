@@ -137,13 +137,16 @@ def validate():
     if not match or match.group(1) != version:
         raise ValueError("manifest.json and PLUGIN_RELEASE_VERSION disagree")
     validate_design(files)
-    return version, files
+    tracking = re.findall(r"const BUILD_TRACKING_ID\s*=\s*([1-9][0-9]*)\s*;", source)
+    if len(tracking) != 1:
+        raise ValueError("Expected exactly one positive BUILD_TRACKING_ID")
+    return version, tracking[0], files
 
 
 def build(output_dir):
-    version, files = validate()
+    version, tracking, files = validate()
     output_dir.mkdir(parents=True, exist_ok=True)
-    package = output_dir / f"book-catalog-{version}.otzplugin"
+    package = output_dir / f"book-catalog-{version}-build{tracking}.otzplugin"
     temporary = package.with_suffix(".tmp")
     try:
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
@@ -165,11 +168,11 @@ def build(output_dir):
     zip_copy = package.with_suffix(".zip")
     shutil.copyfile(package, zip_copy)
     digest = hashlib.sha256(package.read_bytes()).hexdigest()
-    checksum = output_dir / f"book-catalog-{version}.sha256"
+    checksum = output_dir / f"book-catalog-{version}-build{tracking}.sha256"
     checksum.write_text(f"{digest}  {package.name}\n{digest}  {zip_copy.name}\n", encoding="utf-8")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            output.write(f"version={version}\n")
+            output.write(f"version={version}\nbuild={tracking}\npackage={package.name}\nchecksum={checksum.name}\n")
     print(f"Built {package.name}: {len(files)} files, {package.stat().st_size:,} bytes")
     print(f"SHA-256: {digest}")
 

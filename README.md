@@ -5,6 +5,7 @@
 ## גרסה
 
 - גרסת חנות: `0.1.0`
+- מספר הבנייה הנוכחי נקבע ב־`BUILD_TRACKING_ID` ב־[`script.js`](script.js), ומופיע גם בחלונית האבחון.
 - גרסת אוצריא מינימלית: `0.9.98`
 - מזהה התוסף: `book-catalog`
 
@@ -38,10 +39,10 @@ python3 scripts/build_plugin.py
 
 1. פתחו את [Build Otzaria plugin](https://github.com/shishkoM/book-catalog/actions/workflows/build-plugin.yml) בלשונית Actions.
 2. לחצו **Run workflow**, בחרו את הענף `main` ואשרו הפעלה.
-3. בסיום הריצה, פתחו את הריצה והורידו את `book-catalog-<version>` מאזור **Artifacts**.
+3. בסיום הריצה, פתחו את הריצה והורידו את `book-catalog-<version>-build<number>` מאזור **Artifacts**.
 4. חלצו את ה־ZIP ש־GitHub מספק: בתוכו נמצאים חבילת ההתקנה, עותק ה־ZIP וקובץ SHA-256.
 
-הבדיקות והבנייה מופעלות גם בעקבות שינוי קוד ב־`main` ובפתיחת Pull Request. הן כוללות בדיקות Node ו־Chromium. הפעלה ידנית מוסיפה מדידות לפני/אחרי על 10,000, 100,000 ו־300,000 ספרים. חבילה עולה רק לאחר שהבדיקות שנבחרו עוברות. מספר הגרסה נקרא מתוך `manifest.json`. התוצרים נשמרים ב־Artifacts למשך 30 יום.
+הבדיקות והבנייה מופעלות גם בעקבות שינוי קוד ב־`main` ובפתיחת Pull Request. הן כוללות בדיקות Node ו־Chromium. חבילה עולה רק לאחר שהבדיקות שנבחרו עוברות. מספר הגרסה נקרא מתוך `manifest.json`, ומספר הבנייה מתוך `BUILD_TRACKING_ID`. בכל בנייה חדשה יש להגדיל את מספר הבנייה, לציין אותו בכותרת הקומיט ולדחוף ל־`main`. לאחר בדיקות מוצלחות מתפרסם Release נפרד בשם `build-<number>` עם חבילת התקנה ממוספרת וקובץ SHA-256. הפעלה חוזרת של אותו קומיט לא דורסת הפצה קיימת, ומספר בנייה אינו ניתן לשימוש מחדש עבור קומיט אחר. התוצרים נשמרים ב־Artifacts למשך 30 יום, וב־[Releases](https://github.com/shishkoM/book-catalog/releases) באופן קבוע.
 
 ## תיקוני ביצועים ונכונות — Issue #1
 
