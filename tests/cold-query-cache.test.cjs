@@ -146,3 +146,18 @@ test('single field word verifier agrees with exact field normalization', () => {
       assert.equal(verify(book), c.advancedFieldValue(book,field).includes(word), field+' / '+value+' / '+raw);
     }
 });
+
+test('repository memo handles source provider, aliases, attached metadata and cross-field phrases exactly', () => {
+  const c=loadSearchRuntime({extraExports:'createRepositoryVerifier, advancedFieldValue, normalizeText,'});
+  const values=['אוצר החכמה','userbooks','unofficialbooks','מאגר בדיקה','', 'מֶלֶךְ'];
+  const source=['manual','external','library','user','o','u','attached','d:custom'];
+  const books=[];
+  for(const s of source) for(const repository of values) for(const provider of ['otzar','hebrewbooks','responsa','']) {
+    books.push({source:s,repository,external:{provider},bookUid:'fixture'});
+    books.push({source:s,repository,external:{provider},bookUid:'db:unofficialbooks:1',_database:{displayName:'אוצריא - אחר'}});
+  }
+  for(const raw of ['אוצר','אישי','חכמה אוצר','מלך','בדיקה','לא רשמי','hebrewbooks','בר אילנ']) {
+    const value=c.normalizeText(raw), verify=c.createRepositoryVerifier([{kind:'field',field:'repository',value}]);
+    for(const book of books) assert.equal(verify(book),c.advancedFieldValue(book,'repository').includes(value), JSON.stringify(book)+' / '+raw);
+  }
+});

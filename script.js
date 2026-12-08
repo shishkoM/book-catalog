@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 271;
+  const BUILD_TRACKING_ID = 272;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -199,13 +199,14 @@
     // history of additional results so switching queries does not rescan.
     const bytes = catalogQueryRowsMemoryBytes(record.rows);
     if (bytes > RECENT_EXACT_LIMIT) return;
-    const old = recentExactResults.get(record.query);
-    if (old) { recentExactBytes -= old.bytes; recentExactResults.delete(record.query); }
+    const key = record.signature ?? physicalQuerySignature(parseAdvancedQuery(record.query));
+    const old = recentExactResults.get(key);
+    if (old) { recentExactBytes -= old.bytes; recentExactResults.delete(key); }
     while (recentExactResults.size && (recentExactResults.size >= 8 || recentExactBytes + bytes > RECENT_EXACT_LIMIT)) {
       const key = recentExactResults.keys().next().value;
       recentExactBytes -= recentExactResults.get(key).bytes; recentExactResults.delete(key);
     }
-    recentExactResults.set(record.query, { ...record, bytes }); recentExactBytes += bytes;
+    recentExactResults.set(key, { ...record, signature: key, bytes }); recentExactBytes += bytes;
     scheduleCatalogMemorySync();
   }
   let exactSearchPreparation = null;
@@ -3046,20 +3047,32 @@
     const eligible = book => (!hiddenRepositories.size || repositoryIsVisible(book, hiddenRepositories)) && (!selectedTypes.size || selectedTypes.has(book.type));
     const strictGroups = query.clauses.some(clause => clause.kind === 'field' && ['repository', 'type'].includes(clause.field));
     const history = choosePhysicalMatchHistory(books, query, viewKey);
-    let candidates = history.exact ? history.record.positions : yield* numericSearchCandidatePositions(books, query, scratch, useIndexes);
-    const narrowed = Boolean(!history.exact && history.record && (!candidates || history.record.positions.length < candidates.length));
-    if (narrowed) { scratch.release(candidates); candidates = history.record.positions; }
+    // A previous result is an exact, snapshot-bound constraint. Don't rebuild
+    // postings for clauses already proved by it; intersect only new constraints.
+    const narrowed = Boolean(!history.exact && history.record);
+    const pending = narrowed ? { clauses: query.clauses.filter(clause =>
+      !history.record.clauses.some(previous => clauseImplies(previous, clause))) } : query;
+    let candidates = history.exact ? history.record.positions : yield* numericSearchCandidatePositions(books, pending, scratch, useIndexes);
+    const indexedCandidates = !history.exact && candidates !== null;
+    if (narrowed) {
+      if (candidates) {
+        const prior = candidates;
+        candidates = yield* BookCatalogQuery.intersect([history.record.positions, prior], scratch);
+        if (candidates !== prior) scratch.release(prior);
+      } else candidates = history.record.positions;
+    }
     // The numeric intersection includes every short text posting. For mixed
     // queries these are exact proof of the text clause too; only the residual
     // field/phrase/range clauses need document verification. History narrowing
-    // can bypass the current postings, so never apply the proof there.
-    const proofIndex = !narrowed && useIndexes && candidates !== null &&
+    // without postings cannot prove current indexed clauses. When both are
+    // available intersect them, preserving both proofs.
+    const proofIndex = indexedCandidates && useIndexes &&
       state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false &&
       searchIndexCache.books === books && recordMatchesCatalogSnapshot(searchIndexCache.index, books) &&
       !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
     const residual = { clauses: query.clauses.filter(clause => {
       if (narrowed && history.record.clauses.some(previous => clauseImplies(previous, clause))) return false;
-      if (!narrowed && useIndexes && candidates !== null && state.refreshSettings.indexesEnabled &&
+      if (indexedCandidates && useIndexes && state.refreshSettings.indexesEnabled &&
           state.refreshSettings.indexes?.fieldSearch !== false && clause.kind === 'field' &&
           !(clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) {
         const owner = fieldSearchIndexCaches.get(clause.field), normalized = normalizeText(clause.value);
@@ -3075,14 +3088,19 @@
     const count = candidates?.length ?? books.length;
     // Broad single-word scans with a partial index often match a repeated
     // repository label. Do not allocate a full normalized document per book.
-    const sole = residual.clauses.length === 1 && residual.clauses[0].kind === 'text' ? searchClauseWords(residual.clauses[0]) : null;
-    const broadWord = count >= 20000 && sole?.length === 1 ? sole[0] : null;
-    const broadMatcher = broadWord ? compileRawWordMatcher(broadWord) : null;
     // The bounded per-query metadata memo avoids normalizing a document
     // for every candidate, including when a common word is absent.
-    const fieldClause = residual.clauses.length === 1 && residual.clauses[0].kind === 'field' ? residual.clauses[0] : null;
-    const fieldVerifier = count >= 20000 && fieldClause ? createSingleFieldWordVerifier(fieldClause) : null;
-    const verify = broadMatcher ? createBroadWordVerifier(broadMatcher, broadWord) : fieldVerifier || (book => matchesAdvancedQuery(book, residual));
+    const repoClauses = count >= 20000 ? residual.clauses.filter(clause => clause.kind === 'field' && clause.field === 'repository') : [];
+    const remaining = repoClauses.length ? { clauses: residual.clauses.filter(clause => !repoClauses.includes(clause)) } : residual;
+    const single = remaining.clauses.length === 1 ? remaining.clauses[0] : null;
+    const remainingWords = single?.kind === 'text' ? searchClauseWords(single) : null;
+    const remainingMatcher = count >= 20000 && remainingWords?.length === 1 ? compileRawWordMatcher(remainingWords[0]) : null;
+    const verifyRest = !remaining.clauses.length ? () => true :
+      remainingMatcher ? createBroadWordVerifier(remainingMatcher, remainingWords[0]) :
+      (count >= 20000 && single?.kind === 'field' ? createSingleFieldWordVerifier(single) : null) ||
+      (book => matchesAdvancedQuery(book, remaining));
+    const verifyRepo = repoClauses.length ? createRepositoryVerifier(repoClauses) : null;
+    const verify = verifyRepo ? book => verifyRepo(book) && verifyRest(book) : verifyRest;
     let matches, matched = 0, deadline = searchDiagNow() + 8;
     if (history.exact) { matches = candidates; matched = matches.length; }
     else if (candidates && !residual.clauses.length && !selectedTypes.size && !hiddenRepositories.size) {
@@ -3109,14 +3127,25 @@
         const row = baseRows[rowId];
         if (!strictGroups || lookup.offsets[rowId + 1] - lookup.offsets[rowId] === 1) rows.push(row);
         else {
-          const selected = [], labels = new Set();
-          for (let p = lookup.offsets[rowId]; p < lookup.offsets[rowId + 1]; p++) {
-            const position = lookup.members[p];
-            if (membership.has(position)) { const book = books[position]; selected.push(book); const label = repositoryKey(book); if (label) labels.add(label); }
+          const start = lookup.offsets[rowId], end = lookup.offsets[rowId + 1];
+          let all = true;
+          for (let p = start; p < end; p++) {
+            if (!membership.has(lookup.members[p])) { all = false; break; }
             if (++work % 768 === 0) yield;
           }
-          if (selected.length === lookup.offsets[rowId + 1] - lookup.offsets[rowId]) rows.push(row);
-          else if (selected.length) { rows.push({ ...row, ...selected[0], _editionGroup: selected, _repositoryLabels: [...labels] }); newRowBytes += 768 + selected.length * 8 + labels.size * 8; }
+          if (all) rows.push(row);
+          else {
+            const selected = [], labels = new Set();
+            for (let p = start; p < end; p++) {
+              const position = lookup.members[p];
+              if (membership.has(position)) {
+                const book = books[position]; selected.push(book);
+                const label = repositoryKey(book); if (label) labels.add(label);
+              }
+              if (++work % 768 === 0) yield;
+            }
+            if (selected.length) { rows.push({ ...row, ...selected[0], _editionGroup: selected, _repositoryLabels: [...labels] }); newRowBytes += 768 + selected.length * 8 + labels.size * 8; }
+          }
         }
         if (++work % 768 === 0 || (work % 32 === 0 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
       }
@@ -3205,12 +3234,14 @@
 
   function exactSearchRows(books, query, viewKey = unfilteredViewKey()) {
     const cached = exactSearchResultCache;
-    if (cached && cached.source === books && cached.query === query && cached.viewKey === viewKey) return cached.rows;
-    const recent = recentExactResults.get(query);
+    const signature = physicalQuerySignature(parseAdvancedQuery(query));
+    if (cached && cached.source === books && cached.viewKey === viewKey &&
+        (cached.signature ?? physicalQuerySignature(parseAdvancedQuery(cached.query))) === signature) return cached.rows;
+    const recent = recentExactResults.get(signature);
     if (recent?.source !== books || recent.viewKey !== viewKey) return null;
-    recentExactResults.delete(query); recentExactBytes -= recent.bytes;
+    recentExactResults.delete(signature); recentExactBytes -= recent.bytes;
     if (cached && cached.source === books && cached.viewKey === viewKey) rememberExactResult(cached);
-    exactSearchResultCache = { source: books, viewKey, query, rows: recent.rows };
+    exactSearchResultCache = { source: books, viewKey, query, signature, rows: recent.rows };
     catalogMemoryBudget.touch('query:recent');
     scheduleCatalogMemorySync();
     return recent.rows;
@@ -3249,7 +3280,7 @@
     if (!collected.grouped) rows = await groupCatalogEditionsAsync(rows, null, stillCurrent, task);
     if (!rows || !stillCurrent()) return null;
     if (exactSearchResultCache?.source === books && exactSearchResultCache.viewKey === viewKey) rememberExactResult(exactSearchResultCache);
-    exactSearchResultCache = { source: books, query: queryText, viewKey, rows };
+    exactSearchResultCache = { source: books, query: queryText, signature: physicalQuerySignature(query), viewKey, rows };
     syncCatalogMemoryBudget();
     diagLog('search_numeric_complete', { catalogueBooks: books.length, candidateBooks: collected.candidateCount,
       matchedBooks: collected.matchCount, resultRows: rows.length, indexed: useIndexes,
@@ -12842,6 +12873,33 @@
       contains(book.extraTitles) || contains(book.note) || contains(book.path) || contains(book.publisher) ||
       contains(book.printingPlace) || contains(book.printingYear) || contains(book.serialNumber) ||
       contains(book.type) || contains(displayFileType(book.type));
+  }
+  function createRepositoryVerifier(clauses) {
+    const simple = new Map(), rawMatches = new Map();
+    return book => {
+      const rawRepo = book.repository;
+      if (typeof rawRepo === 'string' && rawRepo) {
+        let hit = rawMatches.get(rawRepo);
+        if (hit === undefined) { const value = normalizeText(rawRepo); hit = clauses.every(clause => value.includes(clause.value)); if (rawMatches.size < 128 && rawRepo.length <= 256) rawMatches.set(rawRepo, hit); }
+        if (hit) return true;
+      }
+      // Attached or unusual records retain the full normalization path.
+      const source = book.source, raw = book.repository || '', provider = book.external?.provider || '';
+      if ((source === 'external' || source === 'manual' || source === 'library' || source === 'o' || source === 'user' || source === 'u') &&
+          typeof raw === 'string' && typeof provider === 'string' && raw.length <= 256 && provider.length <= 64 &&
+          !book._database && !book.database && !book.attachedDatabase && !book.sourceDatabase && !book.repositoryMetadata &&
+          !book.databaseName && !book.database_name && !book.databaseFile && !book.database_file &&
+          !book.libraryName && !book.library_name && !clean(book.bookUid).startsWith('db:')) {
+        const key = JSON.stringify([source, raw, provider]);
+        const cached = simple.get(key);
+        if (cached !== undefined) return cached;
+        const value = advancedFieldValue(book, 'repository'), matched = clauses.every(clause => value.includes(clause.value));
+        if (simple.size < 128) simple.set(key, matched);
+        return matched;
+      }
+      const value = advancedFieldValue(book, 'repository');
+      return clauses.every(clause => value.includes(clause.value));
+    };
   }
   function createSingleFieldWordVerifier(clause) {
     if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue)) return null;

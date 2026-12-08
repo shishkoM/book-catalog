@@ -7,6 +7,7 @@ on:
       - .github/workflows/verify-search-speed.yml
       - script.js
       - catalog-work.js
+      - catalog-index-codec.js
       - catalog-query.js
       - scripts/browser-benchmark.cjs
       - tests/helpers/browser-runtime.cjs
@@ -16,6 +17,7 @@ on:
       - .github/workflows/verify-search-speed.yml
       - script.js
       - catalog-work.js
+      - catalog-index-codec.js
       - catalog-query.js
       - scripts/browser-benchmark.cjs
       - tests/helpers/browser-runtime.cjs
@@ -54,9 +56,9 @@ jobs:
         run: |
           npm install --prefix .ci-deps --no-package-lock --ignore-scripts playwright@1.62.1
           .ci-deps/node_modules/.bin/playwright install --with-deps chromium
-      - name: Compare against Build 270
+      - name: Compare against Build 271
         run: |
-          node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --baseline-ref 1fad7311a732868eea1c4a36e31b76a218c477eb ${{ matrix.mode == 'grouped' && '--grouped' || '' }} --output artifacts/search-${{ matrix.books }}-${{ matrix.mode }}.json
+          node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --baseline-ref 68d239baea9ff44a527ef1c1e3ca860784c13073 ${{ matrix.mode == 'grouped' && '--grouped' || '' }} --output artifacts/search-${{ matrix.books }}-${{ matrix.mode }}.json
       - name: Upload complete measured results
         if: always()
         uses: actions/upload-artifact@v4

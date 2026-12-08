@@ -178,3 +178,18 @@ test('narrowed history proves unchanged clauses but not newly tightened clauses'
   c.setBase(books, c.filteredBooks(books, ''));
   for (const [q, expected] of [['מחבר:דוד,הלכ',['badtitle','yes']], ['מחבר:דוד,הלכות',['yes']]]) assert.deepEqual(output(await c.prepareExactSearchResults(books, q, c.setQuery(q), { useIndexes: false })), expected);
 });
+
+test('equivalent queries reuse exactly the same rendered result without rescanning', async () => {
+  const c = loadSearchRuntime({extraExports:'prepareExactSearchResults, exactSearchRows,'});
+  c.state.refreshSettings.showEditions = true;
+  const books = c.setBooks([{id:'a',title:'אוצר',repository:'מאגר בדיקה',author:'דוד'}, {id:'b',title:'ספר',repository:'מאגר אחר',author:'משה'}]);
+  c.setBase(books,c.filteredBooks(books,''));
+  const q='מאגר:בדיקה';
+  const rows=await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:false});
+  assert.equal(c.exactSearchRows(books,'מאגר:בדיקה,'),rows);
+  assert.equal(c.exactSearchRows(books,'מאגר:אחר'),null);
+  const q2='מאגר:בדיקה,מחבר:דוד';
+  const rows2=await c.prepareExactSearchResults(books,q2,c.setQuery(q2),{useIndexes:false});
+  assert.equal(c.exactSearchRows(books,'מחבר:דוד,מאגר:בדיקה'),rows2);
+  assert.equal(c.exactSearchRows(books,'מאגר:בדיקה,'),rows);
+});
