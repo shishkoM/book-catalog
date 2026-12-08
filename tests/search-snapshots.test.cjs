@@ -150,3 +150,18 @@ test('personal folder placeholders count nested paths without duplicating physic
   assert.deepEqual(Array.from(rows, row => [row.id || row.path, row._folderBookCount || 0]),
     [['visible', 0], ['Root', 4], ['Root / A', 2], ['Root / B', 1]]);
 });
+
+test('folder root shortcut preserves normalized slash, whitespace and object paths', () => {
+  const c = runtime();
+  c.folderSettings().Root = { selected: true, showFolder: false };
+  const rows = c.setBooks([
+    { id: 'a', path: ' /  /Root\\folder / a ' },
+    { id: 'b', path: ['Root', 'folder'] },
+    { id: 'c', path: { parts: ['Root', 'folder'] } },
+    { id: 'd', categoryPath: 'Root / a' },
+    { id: 'e', path: 'Root2 / a' },
+    { id: 'f', path: 'Other / Root' },
+    { id: 'g', path: ' / ' }
+  ]);
+  assert.deepEqual(Array.from(rows, row => row.id), ['e','f','g']);
+});

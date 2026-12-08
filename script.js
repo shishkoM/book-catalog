@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 287;
+  const BUILD_TRACKING_ID = 288;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -3437,7 +3437,12 @@
   function* largeMaskCandidates(books, query, scratch, seed = null) {
     if (largeSearchMasks.source !== books || !largeSearchMasks.fields.size) return null;
     catalogMemoryBudget.touch('index:large-search');
-    const conditions = [], proved = new Set();
+    const conditions = [], proved = new Set(), byColumn = new Map();
+    const addMask = (column, mask) => {
+      const prior = byColumn.get(column);
+      if (prior) prior[1] = (prior[1] | mask) >>> 0;
+      else { const condition = [column, mask]; byColumn.set(column, condition); conditions.push(condition); }
+    };
     const grams = new Uint32Array(LARGE_GRAM_WORDS), tmp = new Uint32Array(LARGE_GRAM_WORDS);
     let hasGrams = false;
     for (const clause of query.clauses) {
@@ -3459,7 +3464,7 @@
         if (!hits) return { positions: EMPTY_SEARCH_POSITIONS, proved };
         conditions.push([values.codes, accepted]);
       } else {
-        if (mask) conditions.push([values, mask]);
+        if (mask) addMask(values, mask);
         if (clause.value.length === 1 && mask) proved.add(clause);
       }
       if (field === '*' && largeSearchMasks.grams) {
@@ -3475,10 +3480,15 @@
       // Avoid scanning the entire catalogue and allocating/intersecting another posting.
       for (let start = 0; start < seed.length; start += 8192) {
         const end = Math.min(start + 8192, seed.length);
-        nextSeed: for (let k = start; k < end; k++) {
+        if (conditions.length === 1 && !hasGrams) {
+          const [values, mask] = conditions[0];
+          if (typeof mask === 'number') {
+            for (let k = start; k < end; k++) { const i = seed[k]; if (((values[i] & mask) >>> 0) === mask) out[count++] = i; }
+          } else for (let k = start; k < end; k++) { const i = seed[k]; if (mask[values[i]]) out[count++] = i; }
+        } else nextSeed: for (let k = start; k < end; k++) {
           const i = seed[k];
           for (let j = 0; j < conditions.length; j++) {
-            const [values, mask] = conditions[j], value = values[i];
+            const condition = conditions[j], mask = condition[1], value = condition[0][i];
             if (typeof mask === 'number' ? ((value & mask) >>> 0) !== mask : !mask[value]) continue nextSeed;
           }
           if (hasGrams) {
@@ -4000,7 +4010,7 @@
           diagLog('search_saved_result_persisted', { resultRows: result.rows.length, catalogueBooks: result.source.length });
         } finally { try { db?.close(); } catch (_) {} }
       }, { optional: true, priority: 100, memoryPins: ['query:exact'], isCurrent: current }).catch(() => {});
-    }, 350);
+    }, 1200);
   }
   function useSavedSearchColumns(record, books) {
     const defined = new Set(columnDefinitions().map(column => column.key));
@@ -6887,6 +6897,19 @@
     return previousTitle !== clean(book.displayTitle || book.title) ? 2 : 1;
   }
 
+  function firstPathComponent(value) {
+    if (typeof value !== 'string') return null;
+    // Match normalizePath's first non-empty trimmed segment; non-string
+    // paths remain on the canonical normalizer.
+    const parts = /[^\\/]+/g;
+    let match;
+    while ((match = parts.exec(value))) {
+      const first = match[0].trim();
+      if (first) return first;
+    }
+    return '';
+  }
+
   function combinedBooks() {
     if (catalogDerivedCache.hostBooks === state.hostBooks && catalogDerivedCache.manualBooks === state.manualBooks && catalogDerivedCache.books &&
         sameCatalogSnapshot(catalogDerivedCache.snapshot, currentCatalogSnapshot())) return catalogDerivedCache.books;
@@ -6897,6 +6920,7 @@
       .filter(([, config]) => config?.selected === true)
       .sort((a, b) => a[0].length - b[0].length);
     const folderConfigByPath = new Map(selectedFolders);
+    const selectedRoots = new Set(selectedFolders.map(([folder]) => folder.split(" / ")[0]));
     const personalFolderGroups = new Map();
     const cleanLegacyViewMetadata = cachedHostBooksNeedingViewCleanup === state.hostBooks;
     let cleanedViewBooks = 0, restoredPhysicalTitles = 0;
@@ -6907,7 +6931,9 @@
         if (cleaned) cleanedViewBooks += 1;
         if (cleaned === 2) restoredPhysicalTitles += 1;
       }
-      const path = selectedFolders.length ? normalizePath(host.path || host.categoryPath) : '';
+      const rawPath = selectedFolders.length ? host.path || host.categoryPath : null;
+      const root = selectedFolders.length ? firstPathComponent(rawPath) : '';
+      const path = selectedFolders.length && (root === null || selectedRoots.has(root)) ? normalizePath(rawPath) : '';
       // Check ancestors shortest-first, preserving parent precedence without
       // scanning every selected folder for every physical book.
       let folder = '', config;

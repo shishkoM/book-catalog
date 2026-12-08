@@ -450,3 +450,22 @@ test('startup saved search bypasses numeric scan and returns authoritative exact
     assert.deepEqual(Array.from(rows,r=>r.id),Array.from(expected,r=>r.id));
   } finally { c.catalogHeavyScheduler.dispose(); }
 });
+
+test('merged compact letter masks and seeded single-mask scans preserve all candidates', async () => {
+  const c = loadSearchRuntime({ extraExports: 'ensureLargeSearchMasks, largeMaskCandidates, queryScratchPool, catalogHeavyScheduler,' });
+  const books = c.setBooks(generateFixture({count: 6000,seed:1729}));
+  c.state.refreshSettings.indexesEnabled = true;
+  await c.ensureLargeSearchMasks(books,0);
+  const session = c.queryScratchPool.session();
+  try {
+    for (const query of ['א,ב,ג,ד,ה,ו,ז,ח,ט,י','א,ב','שם:א,שם:ב','א,שם:ב']) {
+      const parsed=c.parseAdvancedQuery(query);
+      const expected = Array.from(books,(book,i)=>c.matchesAdvancedQuery(book,parsed)?i:-1).filter(i=>i>=0);
+      const full=Q.runSync(c.largeMaskCandidates(books,parsed,session));
+      assert.deepEqual(Array.from(full.positions),expected,query);
+      const seed=Uint32Array.from(Array.from({length:3000},(_,i)=>i*2));
+      const narrowed=Q.runSync(c.largeMaskCandidates(books,parsed,session,seed));
+      assert.deepEqual(Array.from(narrowed.positions),expected.filter(i=>i%2===0),query);
+    }
+  } finally { session.close(); c.catalogHeavyScheduler.dispose(); }
+});
