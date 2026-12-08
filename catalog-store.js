@@ -53,9 +53,17 @@
       const keys = record.columns;
       if (!Array.isArray(keys) || !keys.length || keys.some(key => typeof key !== 'string' || key === '__proto__') || new Set(keys).size !== keys.length || typeof record.json !== 'string') throw new Error('Invalid compact provider schema');
       const rows = JSON.parse(record.json);
-      if (!Array.isArray(rows) || rows.length !== count || rows.some(row => !Array.isArray(row) || row.length !== keys.length)) throw new Error('Invalid compact provider rows');
-      if (sameKeys(keys, normalizedBookKeys)) books = rows.map(normalizedBookFromValues);
-      else books = rows.map(row => { const book = {}; for (let i = 0; i < keys.length; i++) book[keys[i]] = row[i]; return book; });
+      if (!Array.isArray(rows) || rows.length !== count) throw new Error('Invalid compact provider rows');
+      const normalized = sameKeys(keys, normalizedBookKeys), width = keys.length;
+      books = new Array(count);
+      // Validate and materialize in one pass, using the common fixed-shape
+      // constructor for normalized books. No change to the stored format.
+      for (let i = 0; i < count; i++) {
+        const row = rows[i];
+        if (!Array.isArray(row) || row.length !== width) throw new Error('Invalid compact provider rows');
+        if (normalized) books[i] = normalizedBookFromValues(row);
+        else { const book = {}; for (let k = 0; k < width; k++) book[keys[k]] = row[k]; books[i] = book; }
+      }
     }
     if (!Array.isArray(books) || books.length !== count) throw new Error('Invalid provider chunk');
     return books;
@@ -448,6 +456,9 @@
         if (!record) return { value: null };
         if (record.version === 1 && Array.isArray(record.books)) return { value: { ...record, complete, legacy: true, summary: values.get('catalogSummary') } };
         if (record.version !== 3 || !Array.isArray(record.sources)) throw new Error('Unsupported catalogue manifest');
+        // Bound preallocation to the declared safe integer length; malformed
+        // counts fail the same snapshot validation before allocating memory.
+        if (!Number.isSafeInteger(record.bookCount) || record.bookCount < 0) throw new Error('Invalid catalogue snapshot count');
         const rows = [], descriptors = new Map(), providerRows = new Map(), legacyChunks = [];
         for (const ref of record.sources) {
           const descriptor = values.get(ref.recordKey);
@@ -461,7 +472,13 @@
             const stored = values.get(chunk.key);
             const chunkBooks = storedBooks(stored, chunk.count);
             if (stored.version === 1 && !stored.codecChecked) legacyChunks.push(chunk.key);
-            for (const book of chunkBooks) { rows.push(book); if (sourceRows !== rows) sourceRows.push(book); }
+            // A bounded chunk is safe to append in bulk. Avoid two JS calls
+            // plus an identity branch per physical book.
+            // A custom chunk size is capped at 8192 at write time.
+            if (chunkBooks.length <= 8192) {
+              rows.push(...chunkBooks);
+              if (sourceRows !== rows) sourceRows.push(...chunkBooks);
+            } else for (const book of chunkBooks) { rows.push(book); if (sourceRows !== rows) sourceRows.push(book); }
             count += chunkBooks.length;
           }
           if (count !== descriptor.bookCount) throw new Error('Provider snapshot count mismatch');

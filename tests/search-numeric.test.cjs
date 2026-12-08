@@ -377,7 +377,7 @@ test('seeded compact candidate scan matches full posting intersection and never 
   const scratch=Q.createScratchPool().session();
   try {
     const seed=Uint32Array.from({length:1000},(_,i)=>i*3), copy=seed.slice();
-    for(const q of ['א','אב','מחבר:יעקב','מאגר:בדיקה א','נושא:ת,א','שם:שערי']) {
+    for(const q of ['א','אב','נו','מא','הלכה','מחבר:יעקב','מאגר:בדיקה א','נושא:ת,א','שם:שערי','חסר:הערה']) {
       const full=Q.runSync(c.largeMaskCandidates(books,c.parseAdvancedQuery(q),scratch));
       const narrowed=Q.runSync(c.largeMaskCandidates(books,c.parseAdvancedQuery(q),scratch,seed));
       const accepted=new Set(full.positions);
@@ -415,7 +415,7 @@ test('single-word compact search uses exact field proofs for short global querie
   c.state.refreshSettings.showEditions=false;
   c.state.refreshSettings.indexesEnabled=false;
   c.setBase(books,c.filteredBooks(books,''));
-  const queries=['אב','אבי','הל','מש','של','19','מאגר:מאגר,אב','אב הלכה','מש אב','אב של'];
+  const queries=['אב','אבי','הל','מש','של','19','מאגר:מאגר,אב','אב הלכה','מש אב','אב של','שם:אור,אב','שם:אביב,מש','שם:אור,אב,לא:שלום','חסר:הערה,אב','חסר:הערה','חסר:מוציא לאור,שם:אור'];
   const expected=queries.map(q=>output(c.filteredBooks(books,q)));
   books=c.setBooks(Array.from(books, book=>({...book})));
   c.setBase(books,c.filteredBooks(books,''));

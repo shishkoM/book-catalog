@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 291;
+  const BUILD_TRACKING_ID = 292;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -3210,14 +3210,16 @@
     return mask >>> 0;
   }
   const LARGE_GRAM_WORDS = 6; // 128-bit bigrams + 64-bit independent trigrams.
-  function largeGramSignature(value, out) {
+  function largeGramSignatureAndMask(value, out) {
     out.fill(0);
-    let prev = 0, prev2 = 0;
+    let prev = 0, prev2 = 0, mask = 0;
     for (let i = 0; i < value.length; i++) {
       const code = value.charCodeAt(i);
       // ASCII letters/digits and normalized Hebrew only. Other Unicode stays
       // on the exact matcher; no unsupported gram may reject a result.
-      const supported = largeLetterBit(code) || (code >= 97 && code <= 122);
+      const letter = largeLetterBit(code);
+      mask |= letter;
+      const supported = letter || (code >= 97 && code <= 122);
       if (supported && prev) {
         const hash = Math.imul(prev, 0x9e3779b1) ^ Math.imul(code, 0x85ebca6b);
         const bit = (hash ^ (hash >>> 16)) & 127;
@@ -3230,6 +3232,10 @@
       }
       prev2 = prev; prev = supported ? code : 0;
     }
+    return mask >>> 0;
+  }
+  function largeGramSignature(value, out) {
+    largeGramSignatureAndMask(value, out);
     return out;
   }
   const LARGE_SEARCH_RECORD_KEY = 'searchCompactSignatures';
@@ -3290,22 +3296,23 @@
   function createLargeColumn(count) {
     return { codes: new Uint16Array(count), values: [], ids: new Map(), bytes: 0, masks: null };
   }
-  async function appendLargeColumn(column, value, i, count, task) {
+  function appendLargeColumn(column, value, i, count, task) {
     if (column.masks) { column.masks[i] = largeCharacterMask(value); return; }
     let id = column.ids.get(value);
     if (id === undefined) {
       const cost = 48 + value.length * 2;
       if (column.values.length >= 65536 || column.bytes + cost > count * 2) {
         // Backfill exactly once, then release the temporary dictionary.
-        const masks = new Uint32Array(count), lookup = Uint32Array.from(column.values, largeCharacterMask);
-        for (let start = 0; start < i; start += 8192) {
-          const end = Math.min(start + 8192, i);
-          for (let j = start; j < end; j++) masks[j] = lookup[column.codes[j]];
-          await catalogTaskCheckpoint(task, false);
-        }
-        masks[i] = largeCharacterMask(value);
-        column.masks = masks; column.codes = null; column.values = null; column.ids = null; column.bytes = 0;
-        return;
+        return (async () => {
+          const masks = new Uint32Array(count), lookup = Uint32Array.from(column.values, largeCharacterMask);
+          for (let start = 0; start < i; start += 8192) {
+            const end = Math.min(start + 8192, i);
+            for (let j = start; j < end; j++) masks[j] = lookup[column.codes[j]];
+            await catalogTaskCheckpoint(task, false);
+          }
+          masks[i] = largeCharacterMask(value);
+          column.masks = masks; column.codes = null; column.values = null; column.ids = null; column.bytes = 0;
+        })();
       }
       id = column.values.length; column.values.push(value); column.ids.set(value, id); column.bytes += cost;
     }
@@ -3399,8 +3406,8 @@
       let deadline = searchDiagNow() + 8;
       if (!saved) for (let i = 0; i < books.length; i++) {
         const book = books[i], haystack = bookSearchHaystack(book);
-        map.get('*')[i] = largeCharacterMask(haystack);
-        if (grams) { largeGramSignature(haystack, localGram); grams.set(localGram, i * LARGE_GRAM_WORDS); }
+        map.get('*')[i] = grams ? largeGramSignatureAndMask(haystack, localGram) : largeCharacterMask(haystack);
+        if (grams) grams.set(localGram, i * LARGE_GRAM_WORDS);
         for (let j = 0; j < columns.length; j++) {
           const [field, column] = columns[j], value = advancedFieldValue(book, field);
           if (column.masks) column.masks[i] = largeCharacterMask(value);
@@ -3409,14 +3416,17 @@
             // expansion can need a checkpoint.
             const id = column.ids.get(value);
             if (id !== undefined) column.codes[i] = id;
-            else await appendLargeColumn(column, value, i, books.length, task);
+            else {
+              const conversion = appendLargeColumn(column, value, i, books.length, task);
+              if (conversion) await conversion;
+            }
           }
           if (field === 'title' && value) { const bit = largeLetterBit(value.charCodeAt(0)); if (bit) first[i] = 32 - Math.clz32(bit); }
         }
         if ((i & 255) === 255 && searchDiagNow() >= deadline) {
           task.accountMemory?.(books.length * (5 + 4 * LARGE_GRAM_WORDS) + columns.reduce((total, pair) => total +
             (pair[1].masks?.byteLength || pair[1].codes.byteLength + pair[1].bytes * 2), 0));
-          await catalogTaskCheckpoint(task); deadline = searchDiagNow() + 8;
+          await catalogTaskCheckpoint(task, false); deadline = searchDiagNow() + 8;
         }
       }
       if (!saved) {
@@ -3467,6 +3477,17 @@
     const grams = new Uint32Array(LARGE_GRAM_WORDS), tmp = new Uint32Array(LARGE_GRAM_WORDS);
     let hasGrams = false;
     for (const clause of query.clauses) {
+      if (clause.kind === 'missing' && state.refreshSettings.indexes?.fieldSearch !== false) {
+        const column = largeSearchMasks.fields.get(clause.field);
+        if (column && !(column instanceof Uint32Array)) {
+          const accepted = new Uint8Array(column.values.length);
+          const empty = column.values.indexOf('');
+          proved.add(clause);
+          if (empty < 0) return { positions: EMPTY_SEARCH_POSITIONS, proved };
+          accepted[empty] = 1; conditions.push([column.codes, accepted]);
+        }
+        continue;
+      }
       if (clause.kind !== 'text' && clause.kind !== 'field') continue;
       if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '')) continue;
       if (clause.kind === 'field' && state.refreshSettings.indexes?.fieldSearch === false) continue;
@@ -3496,6 +3517,28 @@
     if (!conditions.length && !hasGrams) return null;
     const out = scratch.take(seed?.length ?? books.length), data = largeSearchMasks.grams;
     let count = 0;
+    const gramOffsets = [];
+    for (let j = 0; j < LARGE_GRAM_WORDS; j++) if (grams[j]) gramOffsets.push(j);
+    // Two-character Hebrew/digit searches need exactly one fingerprint word.
+    // The old generic loop inspected all six words for every candidate and
+    // repeatedly dispatched the same mask type. Specialize the dominant case.
+    if (conditions.length === 1 && typeof conditions[0][1] === 'number' && gramOffsets.length === 1) {
+      const [values, mask] = conditions[0], offset = gramOffsets[0], gram = grams[offset] >>> 0;
+      const length = seed?.length ?? books.length;
+      for (let start = 0; start < length; start += 8192) {
+        const end = Math.min(start + 8192, length);
+        if (seed) {
+          for (let k = start; k < end; k++) {
+            const i = seed[k];
+            if (((values[i] & mask) >>> 0) === mask && ((data[i * LARGE_GRAM_WORDS + offset] & gram) >>> 0) === gram) out[count++] = i;
+          }
+        } else for (let i = start; i < end; i++) {
+          if (((values[i] & mask) >>> 0) === mask && ((data[i * LARGE_GRAM_WORDS + offset] & gram) >>> 0) === gram) out[count++] = i;
+        }
+        if (end < length) yield;
+      }
+      return { positions: out.subarray(0, count), proved, seeded: Boolean(seed) };
+    }
     if (seed) {
       // Test only exact previous matches, already ordered by physical position.
       // Avoid scanning the entire catalogue and allocating/intersecting another posting.
@@ -3514,7 +3557,7 @@
           }
           if (hasGrams) {
             const p = i * LARGE_GRAM_WORDS;
-            for (let j = 0; j < LARGE_GRAM_WORDS; j++) if (((data[p+j] & grams[j]) >>> 0) !== grams[j]) continue nextSeed;
+            for (const j of gramOffsets) if (((data[p+j] & grams[j]) >>> 0) !== grams[j]) continue nextSeed;
           }
           out[count++] = i;
         }
@@ -3537,7 +3580,7 @@
         }
         if (hasGrams) {
           const p = i * LARGE_GRAM_WORDS;
-          for (let j = 0; j < LARGE_GRAM_WORDS; j++) if (((data[p + j] & grams[j]) >>> 0) !== grams[j]) continue next;
+          for (const j of gramOffsets) if (((data[p + j] & grams[j]) >>> 0) !== grams[j]) continue next;
         }
         out[count++] = i;
       }
@@ -3662,7 +3705,16 @@
     const first = clause.kind === 'text' ? largeSearchMasks.first : null;
     if (clause.kind === 'text' && !first) return null;
     const leading = first ? [] : null, prefixCode = 32 - Math.clz32(mask), rows = [];
-    const members = lookup.members;
+    const members = lookup.members, offsets = lookup.offsets;
+    // Most rows are physical singletons even in grouped mode. Reuse their
+    // stored first-letter code; only synthetic group titles require normalization.
+    // A one-byte, snapshot-owned memo avoids renormalizing group titles on every query.
+    let groupFirst = lookup.groupFirst;
+    if (first && !singletons && !groupFirst) {
+      groupFirst = lookup.groupFirst = new Uint8Array(base.length);
+      groupFirst.fill(255);
+      lookup.estimateMemoryBytes += groupFirst.byteLength;
+    }
     if (all && !first) {
       querySharedRowsMemory.set(base, { token: catalogViewMemoryToken(base), bytes: 256 });
       return { rows: base, grouped: true, prioritized: true, candidateCount: lookup.members.length, matchCount: lookup.members.length, membership: 'direct-compact' };
@@ -3670,7 +3722,18 @@
     let physicalMatches = 0, work = 0, newRowBytes = 0;
     if (!singletons) {
       for (let i = 0; i < base.length; i++) {
-        const start = lookup.offsets[i], end = lookup.offsets[i + 1];
+        const start = offsets[i], end = offsets[i + 1];
+        // No group membership loop, duplicate checks, or title calls for the
+        // ordinary single-book row (the common case in a grouped catalogue).
+        if (end === start + 1 && base[i] === books[members[start]]) {
+          const p = members[start];
+          if (codes ? accepted[codes[p]] : ((column[p] & mask) >>> 0) === mask) {
+            physicalMatches++;
+            (first && first[p] === prefixCode ? leading : rows).push(base[i]);
+          }
+          if ((++work & 8191) === 0) yield;
+          continue;
+        }
         let matched = 0;
         for (let j = start; j < end; j++) {
           const p = members[j];
@@ -3692,8 +3755,11 @@
             newRowBytes += 768 + selected.length * 8 + labels.size * 8;
             continue;
           }
-          const starts = first && (end === start + 1 && base[i] === books[members[start]]
-            ? first[members[start]] === prefixCode : normalizeText(bookDisplayTitle(base[i])).startsWith(clause.value));
+          if (first && groupFirst[i] === 255) {
+            const bit = largeLetterBit(normalizeText(bookDisplayTitle(base[i])).charCodeAt(0));
+            groupFirst[i] = bit ? 32 - Math.clz32(bit) : 0;
+          }
+          const starts = first && groupFirst[i] === prefixCode;
           (starts ? leading : rows).push(base[i]);
         }
       }
@@ -3726,8 +3792,9 @@
     const reduced = strictClauses.length ? query.clauses.filter(clause => clause.kind !== 'text' ||
       !searchClauseWords(clause).every(word => /^[a-z0-9\u05d0-\u05ea]+$/.test(word) &&
         strictClauses.some(field => field.value.includes(word)))) : query.clauses;
+    const numericStarted = searchDiagNow();
     const direct = yield* directCompactSearchRows(books, reduced.length === query.clauses.length ? query : { clauses: reduced }, viewKey, useIndexes);
-    if (direct) return direct;
+    if (direct) { direct.phaseMs = { direct: searchDiagNow() - numericStarted }; return direct; }
     const history = choosePhysicalMatchHistory(books, query, viewKey);
     // A previous result is an exact, snapshot-bound constraint. Don't rebuild
     // postings for clauses already proved by it; intersect only new constraints.
@@ -3771,6 +3838,7 @@
       return !words.length || !words.every(word => Array.from(word).length <= 2 && proofIndex.shortAnyBooks.has(word));
     }) };
     const count = candidates?.length ?? books.length;
+    const candidatesReady = searchDiagNow();
     // Broad single-word scans with a partial index often match a repeated
     // repository label. Do not allocate a full normalized document per book.
     // The bounded per-query metadata memo avoids normalizing a document
@@ -3798,8 +3866,36 @@
         (book, position) => verifiers.every(verify => verify(book, position));
     }
     const dictionaryProof = !exactWord && compact && count >= 1000 && remainingWords?.length ? yield* largeDictionaryTextProof(books, remainingWords) : null;
-    const verify = (book, position) => (!verifyRepo || verifyRepo(book)) &&
-      (exactWord ? ((book.author === 0 || book.additionalAuthors === 0 || book.repository === 0 || book.type === 0) ? verifyRest(book) : exactWord(book, position)) : (dictionaryProof?.(position) || verifyRest(book)));
+    let mixedProof = null;
+    if (compact && count >= 1000 && remaining.clauses.length > 1) {
+      const textClauses = remaining.clauses.filter(clause => clause.kind === 'text');
+      const proofs = [];
+      for (const clause of textClauses) {
+        const words = searchClauseWords(clause), verifiers = [];
+        for (const word of words) {
+          const verifier = yield* largeExactWordVerifier(books, word);
+          if (!verifier) { verifiers.length = 0; break; }
+          verifiers.push(verifier);
+        }
+        if (verifiers.length) proofs.push({ clause, verifiers });
+      }
+      if (proofs.length) {
+        const optimized = new Set(proofs.map(proof => proof.clause));
+        const other = { clauses: remaining.clauses.filter(clause => !optimized.has(clause)) };
+        const checks = proofs.flatMap(proof => proof.verifiers);
+        mixedProof = (book, position) => (!other.clauses.length || matchesAdvancedQuery(book, other)) &&
+          checks.every(check => check(book, position));
+      }
+    }
+    const verify = (book, position) => {
+      if (verifyRepo && !verifyRepo(book)) return false;
+      if (exactWord || mixedProof) {
+        // Preserve the canonical global coercion of unusual numeric metadata.
+        if (book.author === 0 || book.additionalAuthors === 0 || book.repository === 0 || book.type === 0) return verifyRest(book);
+        return (exactWord || mixedProof)(book, position);
+      }
+      return dictionaryProof?.(position) || verifyRest(book);
+    };
     let matches, matched = 0, deadline = searchDiagNow() + 8;
     if (history.exact) { matches = candidates; matched = matches.length; }
     else if (candidates && !residual.clauses.length && !selectedTypes.size && !hiddenRepositories.size) {
@@ -3810,12 +3906,13 @@
       for (let i = 0; i < count; i++) {
         const position = candidates ? candidates[i] : i, book = books[position];
         if ((!selectedTypes.size && !hiddenRepositories.size || eligible(book)) && verify(book, position)) found[matched++] = position;
-        if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
+        if ((i & 1023) === 1023 || ((i & 63) === 63 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
       }
       matches = found.subarray(0, matched);
       rememberPhysicalMatches(books, viewKey, query, history.signature, matches);
       scratch.release(candidates);
     }
+    const verifiedAt = searchDiagNow();
     const baseRows = unfilteredViewCache.source === books && unfilteredViewCache.key === viewKey ? unfilteredViewCache.books : null;
     if (baseRows) {
       const lookup = yield* numericQueryViewLookup(books, viewKey, baseRows);
@@ -3866,7 +3963,8 @@
       }
       const resultRows = leading?.length ? leading.concat(rows) : rows;
       querySharedRowsMemory.set(resultRows, { token: catalogViewMemoryToken(baseRows), bytes: 256 + resultRows.length * 8 + newRowBytes });
-      return { rows: resultRows, prioritized: Boolean(leading), grouped: true, candidateCount: count, matchCount: matched, membership: membership?.kind || 'row-ids' };
+      return { rows: resultRows, prioritized: Boolean(leading), grouped: true, candidateCount: count, matchCount: matched, membership: membership?.kind || 'row-ids',
+        phaseMs: { candidates: candidatesReady - numericStarted, verification: verifiedAt - candidatesReady, rows: searchDiagNow() - verifiedAt } };
     }
     const physical = [];
     if (!strictGroups && state.refreshSettings.showEditions !== false && matched) {
@@ -4119,7 +4217,7 @@
     syncCatalogMemoryBudget();
     diagLog('search_numeric_complete', { catalogueBooks: books.length, candidateBooks: collected.candidateCount,
       matchedBooks: collected.matchCount, resultRows: rows.length, indexed: useIndexes,
-      membership: collected.membership || 'numeric-positions', scratch: queryScratchPool.stats() });
+      membership: collected.membership || 'numeric-positions', phaseMs: collected.phaseMs || null, scratch: queryScratchPool.stats() });
     return rows;
   }
 
@@ -6975,20 +7073,14 @@
     const folderConfigByPath = new Map(selectedFolders);
     const selectedRoots = new Set(selectedFolders.map(([folder]) => folder.split(" / ")[0]));
     const personalFolderGroups = new Map();
-    const cleanLegacyViewMetadata = cachedHostBooksNeedingViewCleanup === state.hostBooks;
-    let cleanedViewBooks = 0, restoredPhysicalTitles = 0;
-    const hosts = [];
-    for (const host of state.hostBooks) {
-      if (cleanLegacyViewMetadata) {
-        const cleaned = stripLegacyHostViewMetadata(host);
-        if (cleaned) cleanedViewBooks += 1;
-        if (cleaned === 2) restoredPhysicalTitles += 1;
-      }
-      const rawPath = selectedFolders.length ? host.path || host.categoryPath : null;
-      const root = selectedFolders.length ? firstPathComponent(rawPath) : '';
-      const path = selectedFolders.length && (root === null || selectedRoots.has(root)) ? normalizePath(rawPath) : '';
-      // Check ancestors shortest-first, preserving parent precedence without
-      // scanning every selected folder for every physical book.
+    // Paths are frequently shared by hundreds of books. Cache only strings,
+    // in this snapshot construction, including negative matches.
+    const folderPathMemo = new Map();
+    const resolveFolder = rawPath => {
+      const cached = typeof rawPath === 'string' ? folderPathMemo.get(rawPath) : undefined;
+      if (cached !== undefined) return cached;
+      const root = firstPathComponent(rawPath);
+      const path = root === null || selectedRoots.has(root) ? normalizePath(rawPath) : '';
       let folder = '', config;
       if (path) {
         let end = path.indexOf(' / ');
@@ -7000,12 +7092,30 @@
         if (!folder && folderConfigByPath.has(path)) folder = path;
         config = folderConfigByPath.get(folder);
       }
+      let result = null;
       if (config) {
+        const child = config.showFolder === true && config.childrenMode === 'separate'
+          ? path.slice(folder.length).replace(/^\s*\/\s*/, '').split(' / ')[0] : '';
+        result = { folder, config, groupPath: child ? folder + ' / ' + child : folder };
+      }
+      if (typeof rawPath === 'string' && rawPath.length <= 1024 && folderPathMemo.size < 8192) folderPathMemo.set(rawPath, result);
+      return result;
+    };
+    const cleanLegacyViewMetadata = cachedHostBooksNeedingViewCleanup === state.hostBooks;
+    let cleanedViewBooks = 0, restoredPhysicalTitles = 0;
+    const hosts = [];
+    for (const host of state.hostBooks) {
+      if (cleanLegacyViewMetadata) {
+        const cleaned = stripLegacyHostViewMetadata(host);
+        if (cleaned) cleanedViewBooks += 1;
+        if (cleaned === 2) restoredPhysicalTitles += 1;
+      }
+      const excluded = selectedFolders.length ? resolveFolder(host.path || host.categoryPath) : null;
+      if (excluded) {
+        const { folder, config, groupPath } = excluded;
         if (config.showFolder === true) {
           let groups = personalFolderGroups.get(folder);
           if (!groups) personalFolderGroups.set(folder, groups = new Map());
-          const child = config.childrenMode === 'separate' ? path.slice(folder.length).replace(/^\s*\/\s*/, '').split(' / ')[0] : '';
-          const groupPath = child ? `${folder} / ${child}` : folder;
           const entry = groups.get(groupPath);
           if (entry) entry.count++;
           else groups.set(groupPath, { host, count: 1 });
@@ -8564,11 +8674,11 @@
       for (let i = start; i < stop; i++) {
         const book = books[i];
         if (primaryMatches(book?.author) || additionalMatches(book?.additionalAuthors)) matches.push(book);
-        if ((i & 127) === 127 && searchDiagNow() >= deadline) { await catalogTaskCheckpoint(task); deadline = searchDiagNow() + 8; }
+        if ((i & 127) === 127 && searchDiagNow() >= deadline) { await catalogTaskCheckpoint(task, false); deadline = searchDiagNow() + 8; }
       }
       if (generation !== authorDialogGeneration) return [];
       task.accountMemory?.(512 * 1024 + matches.length * 8);
-      if (stop < books.length) await catalogTaskCheckpoint(task);
+      if (stop < books.length) await catalogTaskCheckpoint(task, false);
     }
     const ordered = await sortBookListAsyncForIndex(matches, null, null, task);
     diagLog('related_direct_lookup', { index: 'authors', value: clean(author), scannedBooks: books.length, matchedBooks: ordered.length, elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
@@ -8625,11 +8735,11 @@
       const stop = Math.min(start + 5000, books.length);
       for (let i = start; i < stop; i++) {
         if (topicMatches(books[i]?.topics)) matches.push(books[i]);
-        if ((i & 127) === 127 && searchDiagNow() >= deadline) { await catalogTaskCheckpoint(task); deadline = searchDiagNow() + 8; }
+        if ((i & 127) === 127 && searchDiagNow() >= deadline) { await catalogTaskCheckpoint(task, false); deadline = searchDiagNow() + 8; }
       }
       if (generation !== topicDialogGeneration) return [];
       task.accountMemory?.(512 * 1024 + matches.length * 8);
-      if (stop < books.length) await catalogTaskCheckpoint(task);
+      if (stop < books.length) await catalogTaskCheckpoint(task, false);
     }
     const ordered = await sortBookListAsyncForIndex(matches, topic, null, task);
     diagLog('related_direct_lookup', { index: 'topics', value: clean(topic), scannedBooks: books.length, matchedBooks: ordered.length, elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
@@ -8677,20 +8787,36 @@
         sortKeys?.set(book, keys);
       }
       decorated[index] = decorateCatalogSortRow(book, index, 'title', keys.title, repositoryMemo);
-      if (index && index % 1200 === 0) await catalogTaskCheckpoint(task);
+      if (index && index % 1200 === 0) await catalogTaskCheckpoint(task, false);
     }
     const compare = (a, b) => compareDecoratedCatalogRows(a, b, 1);
+    // Native stable sort on bounded runs exploits already ordered input, then
+    // merge only where necessary. The same comparator (including tie-breaks)
+    // preserves the exact old order.
+    const runSize = 1024;
+    for (let start = 0; start < decorated.length; start += runSize) {
+      const run = decorated.slice(start, start + runSize).sort(compare);
+      for (let i = 0; i < run.length; i++) decorated[start + i] = run[i];
+      if (start + runSize < decorated.length) await catalogTaskCheckpoint(task, false);
+    }
     let source = decorated, target = new Array(decorated.length), operations = 0;
-    for (let width = 1; width < source.length; width *= 2) {
+    for (let width = runSize; width < source.length; width *= 2) {
       for (let left = 0; left < source.length; left += width * 2) {
         const mid = Math.min(left + width, source.length), right = Math.min(left + width * 2, source.length);
+        if (mid === right || compare(source[mid - 1], source[mid]) <= 0) {
+          for (let p = left; p < right; p++) {
+            target[p] = source[p];
+            if (++operations % 5000 === 0) await catalogTaskCheckpoint(task, false);
+          }
+          continue;
+        }
         let i = left, j = mid, out = left;
         while (i < mid && j < right) {
           target[out++] = compare(source[i], source[j]) <= 0 ? source[i++] : source[j++];
-          if (++operations % 5000 === 0) await catalogTaskCheckpoint(task);
+          if (++operations % 5000 === 0) await catalogTaskCheckpoint(task, false);
         }
-        while (i < mid) target[out++] = source[i++];
-        while (j < right) target[out++] = source[j++];
+        while (i < mid) { target[out++] = source[i++]; if (++operations % 5000 === 0) await catalogTaskCheckpoint(task, false); }
+        while (j < right) { target[out++] = source[j++]; if (++operations % 5000 === 0) await catalogTaskCheckpoint(task, false); }
       }
       [source, target] = [target, source];
     }
@@ -8700,7 +8826,7 @@
       const preferred = [], remainder = [];
       for (let i = 0; i < ordered.length; i += 1) {
         (key && normalizeText(ordered[i]?.title).startsWith(key) ? preferred : remainder).push(ordered[i]);
-        if (i && i % 5000 === 0) await catalogTaskCheckpoint(task);
+        if (i && i % 5000 === 0) await catalogTaskCheckpoint(task, false);
       }
       ordered = preferred.concat(remainder);
     }
@@ -8732,12 +8858,13 @@
     };
     const normalize = value => labels.has(value) ? labels.get(value) : remember(labels, value,
       kind === 'topics' ? canonicalTopicKey(value) : normalizeAuthorKey(value));
+    const seen = new Set();
     for (let start = 0; start < books.length; start += DERIVED_INDEX_CHUNK_SIZE) {
       const stop = Math.min(start + DERIVED_INDEX_CHUNK_SIZE, books.length);
       for (let i = start; i < stop; i++) {
         const book = books[i];
         const values = kind === 'topics' ? valuesFor(book?.topics) : [clean(book?.author), ...valuesFor(book?.additionalAuthors)].filter(Boolean);
-        const seen = new Set();
+        seen.clear();
         for (const value of values) {
           const key = normalize(value);
           if (!key || seen.has(key)) continue;
@@ -8748,7 +8875,7 @@
         }
       }
       task.accountMemory?.(index.estimateMemoryBytes);
-      if (stop < books.length) await catalogTaskCheckpoint(task);
+      if (stop < books.length) await catalogTaskCheckpoint(task, false);
     }
     labels.clear(); lists.clear();
     const sortKeys = new WeakMap();
@@ -8759,7 +8886,7 @@
       // Hundreds of tiny lists fit in a single slice; large lists still yield
       // during decoration, comparison and the topic-prefix partition above.
       if (searchDiagNow() - sliceStartedAt >= 8) {
-        await catalogTaskCheckpoint(task);
+        await catalogTaskCheckpoint(task, false);
         sliceStartedAt = searchDiagNow();
       }
     }
@@ -11174,6 +11301,16 @@
       for (let left = 0; left < source.length; left += width * 2) {
         const mid = Math.min(left + width, source.length);
         const right = Math.min(left + width * 2, source.length);
+        if (mid === right || compare(source[mid - 1], source[mid]) <= 0) {
+          for (let p = left; p < right; p++) {
+            target[p] = source[p];
+            if (++work >= CATALOG_SORT_COMPARE_BUDGET) {
+              work = 0; await catalogTaskCheckpoint(task, false);
+              if (!current()) return null;
+            }
+          }
+          continue;
+        }
         let a = left, b = mid, out = left;
         while (a < mid && b < right) {
           target[out++] = compare(source[a], source[b]) <= 0 ? source[a++] : source[b++];
