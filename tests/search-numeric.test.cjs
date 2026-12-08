@@ -319,3 +319,31 @@ test('native refresh count excludes unrelated cached providers', () => {
   assert.equal(c.nativeRefreshCounts(before,after).added,1);
   assert.equal(c.nativeRefreshCounts(before,before).added,0);
 });
+
+test('direct compact results preserve sorted rows, edition groups, visibility and strict provider filters', async () => {
+  const c=loadSearchRuntime({extraExports:'ensureLargeSearchMasks, directCompactSearchRows, prepareExactSearchResults, catalogHeavyScheduler, liveSearchDelay,'});
+  c.state.refreshSettings.indexesEnabled=true;
+  const fixture=generateFixture({count:1500,seed:1122});
+  const queries=['א','ש','3','מחבר:רבי','נושא:ת','שם:ש','מאגר:אוצר','סוג:pdf','הלכה','שערי הלכה'];
+  for(const grouped of [false,true]) {
+    c.state.refreshSettings.showEditions=grouped;
+    let books=c.setBooks(fixture.map(b=>({...b})));
+    c.state.hiddenRepositories.add(books[7].repository);
+    c.setTypes(['pdf','text']);
+    c.setBase(books,c.filteredBooks(books,''));
+    const expected=new Map();
+    c.state.refreshSettings.indexesEnabled=false;
+    for(const q of queries) expected.set(q,JSON.stringify(await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:false})));
+    books=c.setBooks(fixture.map(b=>({...b})));
+    c.setBase(books,c.filteredBooks(books,''));
+    c.state.refreshSettings.indexesEnabled=true;
+    assert.equal(c.liveSearchDelay(),300);
+    await c.ensureLargeSearchMasks(books,0);
+    assert.equal(c.liveSearchDelay(),80);
+    const direct=Q.runSync(c.directCompactSearchRows(books,c.parseAdvancedQuery('א'),c.unfilteredViewKey(),true));
+    assert.equal(direct.membership,'direct-compact');
+    assert.equal(JSON.stringify(direct.rows),expected.get('א'));
+    for(const q of queries) assert.equal(JSON.stringify(await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:true})),expected.get(q),q);
+  }
+  c.catalogHeavyScheduler.dispose();
+});

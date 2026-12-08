@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 275;
+  const BUILD_TRACKING_ID = 276;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -1123,7 +1123,7 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
       if (state.refreshSettings.searchImmediate === false) return;
-      searchDebounceTimer = setTimeout(runLiveSearch, 300);
+      searchDebounceTimer = setTimeout(runLiveSearch, liveSearchDelay());
     });
     listenCatalogUi(el.query, 'keydown', event => {
       if (event.key === 'Enter') { event.preventDefault(); submitSearch(); }
@@ -3387,10 +3387,95 @@
     };
   }
 
+  function liveSearchDelay() {
+    // Keep the cold debounce while expensive work is unavoidable. A ready
+    // compact index can respond promptly without waiting another 300 ms.
+    const books = combinedBooks();
+    return state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false &&
+      largeSearchMasks.source === books && largeSearchMasks.fields.size &&
+      numericQueryViewCache?.source === books && numericQueryViewCache.viewKey === unfilteredViewKey() ? 80 : 300;
+  }
+
+  function* directCompactSearchRows(books, query, viewKey, useIndexes) {
+    // The warm prepared view already supplies the final sorted row order.
+    // Exact single-clause signatures need neither physical postings, a copied
+    // history entry, a row bitmap, nor a second pass over the results.
+    if (!useIndexes || !state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.search === false ||
+        largeSearchMasks.source !== books || query.clauses.length !== 1) return null;
+    const base = unfilteredViewCache.source === books && unfilteredViewCache.key === viewKey ? unfilteredViewCache.books : null;
+    const lookup = numericQueryViewCache;
+    if (!base || lookup?.source !== books || lookup.rows !== base || lookup.viewKey !== viewKey) return null;
+    const singletons = state.refreshSettings.showEditions === false && lookup.members.length === base.length;
+    const clause = query.clauses[0];
+    if (clause.kind !== 'text' && clause.kind !== 'field') return null;
+    if (!singletons && clause.kind === 'field' && ['repository', 'type'].includes(clause.field)) return null;
+    if (clause.kind === 'field' && (state.refreshSettings.indexes?.fieldSearch === false ||
+        clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) return null;
+    const column = largeSearchMasks.fields.get(clause.kind === 'text' ? '*' : clause.field);
+    if (!column) return null;
+    const mask = clause.value.length === 1 ? largeCharacterMask(clause.value) : 0;
+    let codes, accepted, all = false;
+    if (column instanceof Uint32Array) {
+      if (!mask) return null;
+    } else {
+      codes = column.codes; accepted = new Uint8Array(column.values.length);
+      let count = 0;
+      for (let i = 0; i < accepted.length; i++) {
+        if (column.values[i].includes(clause.value)) { accepted[i] = 1; count++; }
+        if ((i & 2047) === 2047) yield;
+      }
+      if (!count) { return { rows: [], grouped: true, prioritized: true, candidateCount: 0, matchCount: 0, membership: 'direct-compact' }; }
+      all = count === accepted.length;
+    }
+    catalogMemoryBudget.touch('index:large-search');
+    const first = clause.kind === 'text' ? largeSearchMasks.first : null;
+    if (clause.kind === 'text' && !first) return null;
+    const leading = first ? [] : null, prefixCode = 32 - Math.clz32(mask), rows = [];
+    const members = lookup.members;
+    if (all && !first) {
+      querySharedRowsMemory.set(base, { token: catalogViewMemoryToken(base), bytes: 256 });
+      return { rows: base, grouped: true, prioritized: true, candidateCount: lookup.members.length, matchCount: lookup.members.length, membership: 'direct-compact' };
+    }
+    let physicalMatches = 0, work = 0;
+    if (!singletons) {
+      for (let i = 0; i < base.length; i++) {
+        const start = lookup.offsets[i], end = lookup.offsets[i + 1];
+        let matched = false;
+        for (let j = start; j < end; j++) {
+          const p = members[j];
+          if (codes ? accepted[codes[p]] : ((column[p] & mask) >>> 0) === mask) { matched = true; physicalMatches++; }
+          if ((++work & 8191) === 0) yield;
+        }
+        if (matched) {
+          const starts = first && (end === start + 1 && base[i] === books[members[start]]
+            ? first[members[start]] === prefixCode : normalizeText(bookDisplayTitle(base[i])).startsWith(clause.value));
+          (starts ? leading : rows).push(base[i]);
+        }
+      }
+    } else for (let start = 0; start < base.length; start += 8192) {
+      const end = Math.min(start + 8192, base.length);
+      if (codes) {
+        for (let i = start; i < end; i++) if (accepted[codes[members[i]]]) rows.push(base[i]);
+      } else if (first) {
+        for (let i = start; i < end; i++) {
+          const p = members[i];
+          if (((column[p] & mask) >>> 0) === mask) (first[p] === prefixCode ? leading : rows).push(base[i]);
+        }
+      } else for (let i = start; i < end; i++) if (((column[members[i]] & mask) >>> 0) === mask) rows.push(base[i]);
+      if (end < base.length) yield;
+    }
+    const result = leading?.length ? (rows.length ? leading.concat(rows) : leading) : rows;
+    const finalRows = !leading?.length && result.length === base.length ? base : result;
+    querySharedRowsMemory.set(finalRows, { token: catalogViewMemoryToken(base), bytes: 256 + (finalRows === base ? 0 : finalRows.length * 8) });
+    return { rows: finalRows, grouped: true, prioritized: true, candidateCount: singletons ? finalRows.length : physicalMatches, matchCount: singletons ? finalRows.length : physicalMatches, membership: 'direct-compact' };
+  }
+
   function* collectNumericSearchRows(books, query, viewKey, scratch, useIndexes) {
     const selectedTypes = getSelectedBookTypesSet(), hiddenRepositories = ensureHiddenRepositoriesSet();
     const eligible = book => (!hiddenRepositories.size || repositoryIsVisible(book, hiddenRepositories)) && (!selectedTypes.size || selectedTypes.has(book.type));
     const strictGroups = query.clauses.some(clause => clause.kind === 'field' && ['repository', 'type'].includes(clause.field));
+    const direct = yield* directCompactSearchRows(books, query, viewKey, useIndexes);
+    if (direct) return direct;
     const history = choosePhysicalMatchHistory(books, query, viewKey);
     // A previous result is an exact, snapshot-bound constraint. Don't rebuild
     // postings for clauses already proved by it; intersect only new constraints.
@@ -3473,11 +3558,14 @@
       const rowIds = yield* BookCatalogQuery.mapUnique(matches, lookup.positionToRow, baseRows.length, scratch);
       const membership = strictGroups ? yield* BookCatalogQuery.membership(matches, books.length, scratch) : null;
       const rows = []; let work = 0, newRowBytes = 0;
-      const prefixBit = query.clauses.length === 1 && query.clauses[0].kind === 'text' && query.clauses[0].value.length === 1
-        ? largeLetterBit(query.clauses[0].value.charCodeAt(0)) : 0;
+      const prefix = query.clauses.length === 1 && query.clauses[0].kind === 'text' ? normalizeText(query.clauses[0].value) : '';
+      const prefixBit = prefix ? largeLetterBit(prefix.charCodeAt(0)) : 0;
       const first = useIndexes && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false && largeSearchMasks.source === books && prefixBit
         ? largeSearchMasks.first : null;
       const leading = first ? [] : null, prefixCode = 32 - Math.clz32(prefixBit);
+      const raw = prefix.length > 1 && leading ? compileRawWordMatcher(prefix) : null;
+      const rawPrefix = raw ? new RegExp('^' + raw.source, 'i') : null;
+      const rawFirst = raw ? new RegExp('^' + compileRawWordMatcher(prefix[0]).source, 'i') : null;
       for (const rowId of rowIds) {
         const row = baseRows[rowId];
         if (leading) {
@@ -3485,8 +3573,8 @@
           // Singletons share the physical title; grouped display titles may
           // differ from their representative, so evaluate those exactly.
           const starts = end === start + 1 && row === books[lookup.members[start]]
-            ? first[lookup.members[start]] === prefixCode
-            : normalizeText(bookDisplayTitle(row)).startsWith(query.clauses[0].value);
+            ? first[lookup.members[start]] === prefixCode && (prefix.length === 1 || fastTitlePrefix(bookDisplayTitle(row), prefix, rawPrefix, rawFirst))
+            : fastTitlePrefix(bookDisplayTitle(row), prefix, rawPrefix, rawFirst);
           (starts ? leading : rows).push(row);
         } else if (!strictGroups || lookup.offsets[rowId + 1] - lookup.offsets[rowId] === 1) rows.push(row);
         else {
