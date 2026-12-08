@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 272;
+  const BUILD_TRACKING_ID = 273;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -350,7 +350,7 @@
       titleIndexRepair: { guardActive: legacyTitleRepairNeeded, sourceTitleLayout: SOURCE_TITLE_LAYOUT, mainLayout: persistedSearchIndexRecord?.sourceTitleLayout ?? null, shortLayout: persistedShortSearchIndexRecord?.sourceTitleLayout ?? null, memorySearchLayout: searchIndexCache.index?.sourceTitleLayout ?? null, titleLayout: fieldSearchIndexCaches.get('title')?.index?.sourceTitleLayout ?? null },
       currentCatalogue: { bookCount: (() => { try { return combinedBooks().length; } catch (_) { return null; } })(), hostBookCount: state.hostBooks?.length ?? null, manualBookCount: state.manualBooks?.length ?? null, showEditions: state.refreshSettings.showEditions !== false, renderedRows: renderedBooks?.length ?? null, selectedTypes: getSelectedBookTypes(), indexesEnabled: Boolean(state.refreshSettings.indexesEnabled), indexSettings: state.refreshSettings.indexes || null, refreshInProgress: Boolean(catalogRefreshInProgress) },
       liveSearchDiagnostics: { ...searchDiagnostics, activeSearch: activeSearchLog ? { ...activeSearchLog, perfStart: undefined } : null },
-      indexState: { search: { inMemoryReady: Boolean(searchIndexCache.index), partial: searchIndexCache.index?.partial === true, bookCount: searchIndexCache.index?.bookCount ?? null, recordVersion: persistedSearchIndexRecord?.version ?? null, shortRecordVersion: persistedShortSearchIndexRecord?.version ?? null, shortRecordReady: Boolean(persistedShortSearchIndexRecord), restoreInProgress: Boolean(searchIndexRestoreInProgress) }, fieldSearch: [...fieldSearchIndexCaches.entries()].map(([field, owner]) => ({ field, inMemoryReady: Boolean(owner?.index), bookCount: owner?.bookCount ?? null, gramCount: owner?.index?.postings?.size ?? null, shortPostingsComplete: owner?.index?.shortPostingsComplete === true, cachedShortQueries: owner?.index?.shortQueries?.size ?? 0 })), preparedView: { version: persistedUnfilteredView?.version ?? null, sourceCount: persistedUnfilteredView?.sourceCount ?? null, physicalOrderLength: persistedUnfilteredView?.sortedPositions?.length ?? null, groupedRows: persistedUnfilteredView?.grouped?.representatives?.length ?? null, inMemoryRows: unfilteredViewCache.books?.length ?? null }, topicsReady: Boolean(catalogDerivedCache.topicIndex), authorsReady: Boolean(catalogDerivedCache.authorIndex), savedSizeMetadata: (() => { try { return JSON.parse(localStorage.getItem(INDEX_SIZE_META_KEY) || '{}'); } catch (_) { return null; } })() },
+      indexState: { compactSearch: { ready: Boolean(largeSearchMasks.fields.size), bookCount: largeSearchMasks.source?.length ?? 0, fields: [...largeSearchMasks.fields.keys()], retainedBytes: largeSearchMasks.bytes, persisted: largeSearchMasks.persisted, building: Boolean(largeSearchMasks.promise) }, search: { inMemoryReady: Boolean(searchIndexCache.index || largeSearchMasks.fields.size), partial: searchIndexCache.index?.partial === true, bookCount: searchIndexCache.index?.bookCount ?? null, recordVersion: persistedSearchIndexRecord?.version ?? null, shortRecordVersion: persistedShortSearchIndexRecord?.version ?? null, shortRecordReady: Boolean(persistedShortSearchIndexRecord), restoreInProgress: Boolean(searchIndexRestoreInProgress) }, fieldSearch: [...fieldSearchIndexCaches.entries()].map(([field, owner]) => ({ field, inMemoryReady: Boolean(owner?.index), bookCount: owner?.bookCount ?? null, gramCount: owner?.index?.postings?.size ?? null, shortPostingsComplete: owner?.index?.shortPostingsComplete === true, cachedShortQueries: owner?.index?.shortQueries?.size ?? 0 })), preparedView: { version: persistedUnfilteredView?.version ?? null, sourceCount: persistedUnfilteredView?.sourceCount ?? null, physicalOrderLength: persistedUnfilteredView?.sortedPositions?.length ?? null, groupedRows: persistedUnfilteredView?.grouped?.representatives?.length ?? null, inMemoryRows: unfilteredViewCache.books?.length ?? null }, topicsReady: Boolean(catalogDerivedCache.topicIndex), authorsReady: Boolean(catalogDerivedCache.authorIndex), savedSizeMetadata: (() => { try { return JSON.parse(localStorage.getItem(INDEX_SIZE_META_KEY) || '{}'); } catch (_) { return null; } })() },
       eventTypeCounts: typeCounts, aggregates: diagAggregates, events: rows
     };
     const json = JSON.stringify(payload);
@@ -533,6 +533,7 @@
       const stats = memo.stats();
       trackCatalogMemory(key, memo, stats.estimatedBytes, stats.entries ? 1 : 0, () => memo.clear());
     }
+    trackCatalogMemory('index:large-search', largeSearchMasks.fields.size ? largeSearchMasks : null, largeSearchMasks.bytes, largeSearchMasks.fields.size, clearLargeSearchMasks);
     const owner = searchIndexCache, index = owner.index;
     trackCatalogMemory('index:search', index, index?.estimateMemoryBytes || 0, index ? 1 : 0,
       () => { if (searchIndexCache === owner && owner.index === index) owner.index = null; },
@@ -1664,6 +1665,7 @@
       const audit = await readIndexReleaseAudit(books);
       if (!current()) { retryNeeded = true; return; }
       const tasks = indexReleaseTaskDefinitions().filter(indexReleaseTaskEnabled).filter(task =>
+        (books.length < LARGE_SEARCH_THRESHOLD || (task.id !== 'search' && !task.field))).filter(task =>
         task.keys.some(key => audit.existingKeys.includes(key)) && !indexReleaseTaskIsCurrent(task, audit, books));
       Object.assign(indexReleaseMaintenanceState, { checkedRecords: audit.existingKeys.length,
         currentRecords: audit.existingKeys.filter(key => indexReleaseReceiptIsCurrent(key, audit.receipts[key], books)).length,
@@ -1950,17 +1952,18 @@
         if (state.refreshSettings.indexesEnabled &&
             state.refreshSettings.indexes?.search !== false && books === combinedBooks()) {
           const indexStartedAt = searchDiagNow();
-          const index = await ensureSearchIndex(books, { shortOnly: true });
+          const index = books.length >= LARGE_SEARCH_THRESHOLD ? await ensureLargeSearchMasks(books) : await ensureSearchIndex(books, { shortOnly: true });
           if (index && searchIndexCache.books === combinedBooks()) {
             diagLog('short_index_background_warm_complete', { catalogueBooks: books.length,
               elapsedMs: +(searchDiagNow() - indexStartedAt).toFixed(3),
-              postingKeys: index.shortAnyBooks?.size ?? 0 });
+              postingKeys: index.shortAnyBooks?.size ?? 0, compactBytes: index === largeSearchMasks ? index.bytes : null });
           }
         }
         if (state.refreshSettings.indexesEnabled &&
             state.refreshSettings.indexes?.search !== false && books === combinedBooks()) {
           const baseStartedAt = searchDiagNow();
           const ready = await ensureShortQueryBaseView(books);
+          if (ready && books.length >= LARGE_SEARCH_THRESHOLD) await prepareLargeNumericView(books);
           diagLog('catalogue_warmup_stage', { stage: 'base-view', ready,
             elapsedMs: +(searchDiagNow() - baseStartedAt).toFixed(3),
             catalogueBooks: books.length });
@@ -1974,7 +1977,7 @@
         // Warm only the per-column indexes needed for field-qualified search.
         // Full-text and related indexes remain lazy so they cannot compete with
         // the first field searches or catalogue scrolling.
-        scheduleAllCatalogIndexesWarmup(books);
+        if (books.length < LARGE_SEARCH_THRESHOLD) scheduleAllCatalogIndexesWarmup(books);
       } catch (error) {
         warmedSearchCatalogueSources.delete(books);
         diagLog('catalogue_warmup_failed', { message: String(error?.message || error), elapsedMs: +(searchDiagNow() - warmStartedAt).toFixed(3) });
@@ -3042,6 +3045,342 @@
     return result;
   }
 
+  // At million-book scale, dense Uint32 postings for every Hebrew bigram
+  // can exceed the entire shared 128 MiB cache. A compact per-document
+  // signature has fixed cost, independent of the number of distinct words.
+  const LARGE_SEARCH_THRESHOLD = 200000;
+  const largeSearchMasks = { source: null, fields: new Map(), grams: null, first: null, persisted: false, bytes: 0, promise: null };
+  function clearLargeSearchMasks() {
+    largeSearchMasks.source = null; largeSearchMasks.fields = new Map();
+    largeSearchMasks.grams = null; largeSearchMasks.first = null; largeSearchMasks.persisted = false; largeSearchMasks.bytes = 0; largeSearchMasks.promise = null;
+  }
+  function largeLetterBit(code) {
+    // 22 Hebrew letters (final letters normalized), then ten digits.
+    if (code >= 0x5d0 && code <= 0x5ea) {
+      const n = code - 0x5d0;
+      return 1 << (n - (n >= 11) - (n >= 14) - (n >= 16) - (n >= 20) - (n >= 22));
+    }
+    if (code >= 48 && code <= 57) return 1 << (22 + code - 48);
+    return 0;
+  }
+  function largeCharacterMask(value) {
+    let mask = 0;
+    for (let i = 0; i < value.length; i++) mask |= largeLetterBit(value.charCodeAt(i));
+    return mask >>> 0;
+  }
+  function largeGramSignature(value, out) {
+    out.fill(0);
+    let prev = 0;
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      // ASCII letters/digits and normalized Hebrew only. Other Unicode stays
+      // on the exact matcher; no unsupported gram may reject a result.
+      const supported = largeLetterBit(code) || (code >= 97 && code <= 122);
+      if (supported && prev) {
+        const hash = Math.imul(prev, 0x9e3779b1) ^ Math.imul(code, 0x85ebca6b);
+        const bit = (hash ^ (hash >>> 16)) & 127;
+        out[bit >>> 5] |= 1 << (bit & 31);
+      }
+      prev = supported ? code : 0;
+    }
+    return out;
+  }
+  const LARGE_SEARCH_RECORD_KEY = 'searchCompactSignatures';
+  // Stored signatures are positional: all snapshot revisions (including order)
+  // and the format version must match. Check typed payloads before publishing.
+  function largeColumnParts(value) {
+    return value instanceof Uint32Array ? [value] : [value.codes, ...value.values];
+  }
+  function largeColumnBytes(value) {
+    return value instanceof Uint32Array ? value.byteLength :
+      value.codes.byteLength + value.values.reduce((total, text) => total + 40 + text.length * 2, 0);
+  }
+  function validLargeColumn(value, count) {
+    if (value instanceof Uint32Array) return value.length === count;
+    return Boolean(value && (value.codes instanceof Uint8Array || value.codes instanceof Uint16Array) &&
+      value.codes.length === count && Array.isArray(value.values) && value.values.length > 0 &&
+      value.values.length <= (value.codes instanceof Uint8Array ? 256 : 65536) &&
+      value.values.every(text => typeof text === 'string'));
+  }
+  async function largeSignatureChecksum(arrays, task) {
+    let sum = 2166136261, work = 0;
+    for (const array of arrays) {
+      sum = Math.imul(sum ^ array.length, 16777619);
+      for (let start = 0; start < array.length; start += 65536) {
+        const end = Math.min(start + 65536, array.length);
+        if (typeof array === 'string') for (let i = start; i < end; i++) sum = Math.imul(sum ^ array.charCodeAt(i), 16777619);
+        else for (let i = start; i < end; i++) sum = Math.imul(sum ^ array[i], 16777619);
+        work += end - start;
+        if (work >= 65536) { await catalogTaskCheckpoint(task, false); work = 0; }
+      }
+    }
+    return sum >>> 0;
+  }
+  // Repeated catalogue fields are exact string dictionaries. A high-cardinality
+  // column automatically switches to a fixed-width signature when that is
+  // smaller; no catalogue size or arbitrary number of books is excluded.
+  function createLargeColumn(count) {
+    return { codes: new Uint16Array(count), values: [], ids: new Map(), bytes: 0, masks: null };
+  }
+  async function appendLargeColumn(column, value, i, count, task) {
+    if (column.masks) { column.masks[i] = largeCharacterMask(value); return; }
+    let id = column.ids.get(value);
+    if (id === undefined) {
+      const cost = 48 + value.length * 2;
+      if (column.values.length >= 65536 || column.bytes + cost > count * 2) {
+        // Backfill exactly once, then release the temporary dictionary.
+        const masks = new Uint32Array(count), lookup = Uint32Array.from(column.values, largeCharacterMask);
+        for (let start = 0; start < i; start += 8192) {
+          const end = Math.min(start + 8192, i);
+          for (let j = start; j < end; j++) masks[j] = lookup[column.codes[j]];
+          await catalogTaskCheckpoint(task, false);
+        }
+        masks[i] = largeCharacterMask(value);
+        column.masks = masks; column.codes = null; column.values = null; column.ids = null; column.bytes = 0;
+        return;
+      }
+      id = column.values.length; column.values.push(value); column.ids.set(value, id); column.bytes += cost;
+    }
+    column.codes[i] = id;
+  }
+  async function finishLargeColumn(column, task) {
+    if (column.masks) return column.masks;
+    let codes = column.codes;
+    if (column.values.length <= 256) {
+      codes = new Uint8Array(codes.length);
+      for (let start = 0; start < codes.length; start += 8192) {
+        const end = Math.min(start + 8192, codes.length);
+        codes.set(column.codes.subarray(start, end), start);
+        await catalogTaskCheckpoint(task, false);
+      }
+    }
+    return { codes, values: column.values };
+  }
+  async function readLargeSignatureRecord(books, selected, hasGrams, task) {
+    if (!window.indexedDB || !hostCatalogSnapshotCommitted()) return null;
+    let db;
+    try {
+      db = await task.wait(openCatalogCache());
+      const record = await task.wait(new Promise((resolve, reject) => {
+        const request = db.transaction('catalogs', 'readonly').objectStore('catalogs').get(LARGE_SEARCH_RECORD_KEY);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      }));
+      if (!record || record.version !== 2 || record.bookCount !== books.length || !recordMatchesCatalogSnapshot(record, books) ||
+          !Array.isArray(record.fields) || record.fields.length !== selected.length ||
+          !(record.first instanceof Uint8Array) || record.first.length !== books.length ||
+          (hasGrams ? !(record.grams instanceof Uint32Array) || record.grams.length !== books.length * 4 : record.grams !== null)) return null;
+      if (!record.fields.every((pair, i) => Array.isArray(pair) && pair[0] === selected[i] &&
+          validLargeColumn(pair[1], books.length)) || !(record.fields[0][1] instanceof Uint32Array)) return null;
+      const arrays = [...record.fields.flatMap(pair => largeColumnParts(pair[1])), record.first, ...(record.grams ? [record.grams] : [])];
+      const bytes = record.fields.reduce((total, pair) => total + largeColumnBytes(pair[1]), record.first.byteLength + (record.grams?.byteLength || 0));
+      task.accountMemory?.(bytes + 4096);
+      if (await largeSignatureChecksum(arrays, task) !== record.checksum) return null;
+      for (const [, column] of record.fields) {
+        if (column instanceof Uint32Array) continue;
+        for (let start = 0; start < column.codes.length; start += 65536) {
+          const end = Math.min(start + 65536, column.codes.length);
+          for (let i = start; i < end; i++) if (column.codes[i] >= column.values.length) return null;
+          await catalogTaskCheckpoint(task, false);
+        }
+      }
+      return { map: new Map(record.fields), grams: record.grams, first: record.first, bytes };
+    } catch (error) { if (error?.name === 'AbortError') throw error; return null; }
+    finally { try { db?.close(); } catch (_) {} }
+  }
+  async function writeLargeSignatureRecord(books, map, grams, first, task) {
+    if (!window.indexedDB || !hostCatalogSnapshotCommitted()) return false;
+    const fields = [...map], arrays = [...fields.flatMap(pair => largeColumnParts(pair[1])), first, ...(grams ? [grams] : [])];
+    const record = { key: LARGE_SEARCH_RECORD_KEY, version: 2, ...indexSnapshotMetadata(books),
+      bookCount: books.length, fields, grams, first, checksum: await largeSignatureChecksum(arrays, task) };
+    let db;
+    try {
+      db = await task.wait(openCatalogCache());
+      if (books !== combinedBooks() || !hostCatalogSnapshotCommitted() ||
+          !state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.search === false ||
+          !recordMatchesCatalogSnapshot(record, books)) return false;
+      await task.wait(new Promise((resolve, reject) => {
+        const tx = db.transaction('catalogs', 'readwrite'); tx.objectStore('catalogs').put(record);
+        tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
+      }));
+      return true;
+    } catch (error) { if (error?.name === 'AbortError') throw error; return false; }
+    finally { try { db?.close(); } catch (_) {} }
+  }
+  let largeSearchAttempted = new WeakSet();
+  async function ensureLargeSearchMasks(books, minimumBooks = LARGE_SEARCH_THRESHOLD, force = false) {
+    if (books.length < minimumBooks || !state.refreshSettings.indexesEnabled ||
+        state.refreshSettings.indexes?.search === false) return null;
+    if (largeSearchMasks.source === books && largeSearchMasks.promise) return largeSearchMasks.promise;
+    if (!force && largeSearchMasks.source === books && largeSearchMasks.fields.size) return largeSearchMasks;
+    if (!force && largeSearchAttempted.has(books)) return null;
+    clearLargeSearchMasks(); largeSearchMasks.source = books;
+    const selected = ['*', ...FIELD_INDEX_FIELDS];
+    const hasGrams = true;
+    const key = catalogSnapshotTaskKey('build:large-search-masks', books);
+    const promise = runCatalogHeavyTask(key, async task => {
+      const started = searchDiagNow();
+      const saved = force ? null : await readLargeSignatureRecord(books, selected, hasGrams, task);
+      const map = saved?.map || new Map([['*', new Uint32Array(books.length)]]);
+      const grams = saved ? saved.grams : new Uint32Array(books.length * 4);
+      const first = saved?.first || new Uint8Array(books.length);
+      const columns = saved ? [] : selected.slice(1).map(field => [field, createLargeColumn(books.length)]);
+      let bytes = saved?.bytes || books.length * (4 + 2 * columns.length + 16 + 1);
+      task.accountMemory?.(bytes + 4096);
+      const localGram = new Uint32Array(4);
+      let deadline = searchDiagNow() + 8;
+      if (!saved) for (let i = 0; i < books.length; i++) {
+        const book = books[i], haystack = bookSearchHaystack(book);
+        map.get('*')[i] = largeCharacterMask(haystack);
+        if (grams) { largeGramSignature(haystack, localGram); grams.set(localGram, i * 4); }
+        for (let j = 0; j < columns.length; j++) {
+          const [field, column] = columns[j], value = advancedFieldValue(book, field);
+          if (column.masks) column.masks[i] = largeCharacterMask(value);
+          else {
+            // Hot repeated-field path is synchronous, and only dictionary
+            // expansion can need a checkpoint.
+            const id = column.ids.get(value);
+            if (id !== undefined) column.codes[i] = id;
+            else await appendLargeColumn(column, value, i, books.length, task);
+          }
+          if (field === 'title' && value) { const bit = largeLetterBit(value.charCodeAt(0)); if (bit) first[i] = 32 - Math.clz32(bit); }
+        }
+        if ((i & 255) === 255 && searchDiagNow() >= deadline) {
+          task.accountMemory?.(books.length * 21 + columns.reduce((total, pair) => total +
+            (pair[1].masks?.byteLength || pair[1].codes.byteLength + pair[1].bytes * 2), 0));
+          await catalogTaskCheckpoint(task); deadline = searchDiagNow() + 8;
+        }
+      }
+      if (!saved) {
+        for (const [field, column] of columns) map.set(field, await finishLargeColumn(column, task));
+        bytes = first.byteLength + grams.byteLength;
+        for (const column of map.values()) bytes += largeColumnBytes(column);
+      }
+      if (largeSearchMasks.source !== books || books !== combinedBooks()) return null;
+      // Persist only a complete, committed snapshot. A failed disk write never
+      // prevents the in-memory accelerator from being used.
+      const persisted = Boolean(saved) || await writeLargeSignatureRecord(books, map, grams, first, task);
+      if (largeSearchMasks.source !== books || books !== combinedBooks()) return null;
+      largeSearchAttempted.add(books);
+      largeSearchMasks.fields = map; largeSearchMasks.grams = grams; largeSearchMasks.first = selected.includes('title') ? first : null; largeSearchMasks.bytes = bytes + 4096; largeSearchMasks.persisted = persisted;
+      if (persisted) saveIndexSize('search', bytes, false);
+      diagLog('large_search_masks_ready', { catalogueBooks: books.length, bytes, fields: selected, grams: hasGrams, restored: Boolean(saved),
+        elapsedMs: +(searchDiagNow() - started).toFixed(3) });
+      return largeSearchMasks;
+    }, { optional: !force, priority: force ? 0 : 100, isCurrent: () => largeSearchMasks.source === books && books === combinedBooks() && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false });
+    largeSearchMasks.promise = promise;
+    try {
+      const result = await promise;
+      if (result && !searchInProgress) await prepareLargeNumericView(books);
+      return result;
+    }
+    catch (error) { if (error?.name === 'AbortError') return null; throw error; }
+    finally { if (largeSearchMasks.promise === promise) largeSearchMasks.promise = null; }
+  }
+  async function prepareLargeNumericView(books) {
+    const viewKey = unfilteredViewKey(), rows = unfilteredViewCache.source === books && unfilteredViewCache.key === viewKey ? unfilteredViewCache.books : null;
+    if (!rows || numericQueryViewCache?.source === books && numericQueryViewCache.rows === rows || searchInProgress) return;
+    const current = () => books === combinedBooks() && unfilteredViewCache.books === rows && unfilteredViewKey() === viewKey;
+    try {
+      await runCatalogHeavyTask(catalogSnapshotTaskKey('prepare:large-query-view', books), task =>
+        BookCatalogQuery.run(numericQueryViewLookup(books, viewKey, rows), { pause: () => catalogTaskCheckpoint(task, false), isCurrent: current }),
+        { optional: true, priority: 100, memoryPins: ['view:base','index:large-search'], isCurrent: current });
+    } catch (error) { if (error?.name !== 'AbortError') throw error; }
+  }
+  function* largeMaskCandidates(books, query, scratch) {
+    if (largeSearchMasks.source !== books || !largeSearchMasks.fields.size) return null;
+    catalogMemoryBudget.touch('index:large-search');
+    const conditions = [], proved = new Set();
+    const grams = new Uint32Array(4), tmp = new Uint32Array(4);
+    let hasGrams = false;
+    for (const clause of query.clauses) {
+      if (clause.kind !== 'text' && clause.kind !== 'field') continue;
+      if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '')) continue;
+      if (clause.kind === 'field' && state.refreshSettings.indexes?.fieldSearch === false) continue;
+      const field = clause.kind === 'text' ? '*' : clause.field;
+      const values = largeSearchMasks.fields.get(field);
+      if (!values) continue;
+      const mask = largeCharacterMask(clause.value);
+      if (!(values instanceof Uint32Array)) {
+        const accepted = new Uint8Array(values.values.length);
+        let hits = 0;
+        for (let i = 0; i < accepted.length; i++) {
+          if (values.values[i].includes(clause.value)) { accepted[i] = 1; hits++; }
+          if ((i & 2047) === 2047) yield;
+        }
+        proved.add(clause);
+        if (!hits) return { positions: EMPTY_SEARCH_POSITIONS, proved };
+        conditions.push([values.codes, accepted]);
+      } else {
+        if (mask) conditions.push([values, mask]);
+        if (clause.value.length === 1 && mask) proved.add(clause);
+      }
+      if (field === '*' && largeSearchMasks.grams) {
+        largeGramSignature(clause.value, tmp);
+        for (let j = 0; j < 4; j++) { grams[j] |= tmp[j]; if (tmp[j]) hasGrams = true; }
+      }
+    }
+    if (!conditions.length && !hasGrams) return null;
+    const out = scratch.take(books.length), data = largeSearchMasks.grams;
+    let count = 0;
+    for (let start = 0; start < books.length; start += 8192) {
+      const end = Math.min(start + 8192, books.length);
+      if (conditions.length === 1 && !hasGrams) {
+        const [values, mask] = conditions[0];
+        if (typeof mask === 'number') {
+          for (let i = start; i < end; i++) if (((values[i] & mask) >>> 0) === mask) out[count++] = i;
+        } else for (let i = start; i < end; i++) if (mask[values[i]]) out[count++] = i;
+      } else next: for (let i = start; i < end; i++) {
+        for (let j = 0; j < conditions.length; j++) {
+          const condition = conditions[j];
+          const value = condition[0][i], mask = condition[1];
+          if (typeof mask === 'number' ? ((value & mask) >>> 0) !== mask : !mask[value]) continue next;
+        }
+        if (hasGrams) {
+          const p = i * 4;
+          for (let j = 0; j < 4; j++) if (((data[p + j] & grams[j]) >>> 0) !== grams[j]) continue next;
+        }
+        out[count++] = i;
+      }
+      if (end < books.length) yield;
+    }
+    return { positions: out.subarray(0, count), proved };
+  }
+
+  function* largeDictionaryTextProof(books, words) {
+    if (!words?.length || largeSearchMasks.source !== books ||
+        !words.every(word => /^[a-z0-9\u05d0-\u05ea]+$/.test(word))) return null;
+    const plans = [];
+    for (const word of words) {
+      const lists = [];
+      let always = false;
+      for (const [field, column] of largeSearchMasks.fields) {
+        if (field === '*' || column instanceof Uint32Array) continue;
+        const accepted = new Uint8Array(column.values.length);
+        let count = 0;
+        for (let i = 0; i < accepted.length; i++) {
+          if (column.values[i].includes(word)) { accepted[i] = 1; count++; }
+          if ((i & 2047) === 2047) yield;
+        }
+        if (count === accepted.length) { always = true; break; }
+        if (count) lists.push([column.codes, accepted]);
+      }
+      if (always) continue;
+      if (!lists.length) return null;
+      plans.push(lists);
+    }
+    // A positive match inside a normalized field is also a positive match in
+    // the global haystack. Unproven matches still use the exact text matcher.
+    return position => {
+      for (const lists of plans) {
+        let match = false;
+        for (let i = 0; i < lists.length; i++) if (lists[i][1][lists[i][0][position]]) { match = true; break; }
+        if (!match) return false;
+      }
+      return true;
+    };
+  }
+
   function* collectNumericSearchRows(books, query, viewKey, scratch, useIndexes) {
     const selectedTypes = getSelectedBookTypesSet(), hiddenRepositories = ensureHiddenRepositoriesSet();
     const eligible = book => (!hiddenRepositories.size || repositoryIsVisible(book, hiddenRepositories)) && (!selectedTypes.size || selectedTypes.has(book.type));
@@ -3052,8 +3391,10 @@
     const narrowed = Boolean(!history.exact && history.record);
     const pending = narrowed ? { clauses: query.clauses.filter(clause =>
       !history.record.clauses.some(previous => clauseImplies(previous, clause))) } : query;
-    let candidates = history.exact ? history.record.positions : yield* numericSearchCandidatePositions(books, pending, scratch, useIndexes);
-    const indexedCandidates = !history.exact && candidates !== null;
+    const compact = !history.exact && useIndexes && state.refreshSettings.indexesEnabled &&
+      state.refreshSettings.indexes?.search !== false ? yield* largeMaskCandidates(books, pending, scratch) : null;
+    let candidates = history.exact ? history.record.positions : compact ? compact.positions : yield* numericSearchCandidatePositions(books, pending, scratch, useIndexes);
+    const indexedCandidates = !history.exact && !compact && candidates !== null;
     if (narrowed) {
       if (candidates) {
         const prior = candidates;
@@ -3071,6 +3412,7 @@
       searchIndexCache.books === books && recordMatchesCatalogSnapshot(searchIndexCache.index, books) &&
       !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
     const residual = { clauses: query.clauses.filter(clause => {
+      if (compact?.proved.has(clause)) return false;
       if (narrowed && history.record.clauses.some(previous => clauseImplies(previous, clause))) return false;
       if (indexedCandidates && useIndexes && state.refreshSettings.indexesEnabled &&
           state.refreshSettings.indexes?.fieldSearch !== false && clause.kind === 'field' &&
@@ -3100,7 +3442,9 @@
       (count >= 20000 && single?.kind === 'field' ? createSingleFieldWordVerifier(single) : null) ||
       (book => matchesAdvancedQuery(book, remaining));
     const verifyRepo = repoClauses.length ? createRepositoryVerifier(repoClauses) : null;
-    const verify = verifyRepo ? book => verifyRepo(book) && verifyRest(book) : verifyRest;
+    const dictionaryProof = compact && count >= 10000 && remainingWords?.length ? yield* largeDictionaryTextProof(books, remainingWords) : null;
+    const verify = (book, position) => (!verifyRepo || verifyRepo(book)) &&
+      (dictionaryProof?.(position) || verifyRest(book));
     let matches, matched = 0, deadline = searchDiagNow() + 8;
     if (history.exact) { matches = candidates; matched = matches.length; }
     else if (candidates && !residual.clauses.length && !selectedTypes.size && !hiddenRepositories.size) {
@@ -3110,7 +3454,7 @@
       const found = scratch.take(count);
       for (let i = 0; i < count; i++) {
         const position = candidates ? candidates[i] : i, book = books[position];
-        if (eligible(book) && verify(book)) found[matched++] = position;
+        if (eligible(book) && verify(book, position)) found[matched++] = position;
         if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
       }
       matches = found.subarray(0, matched);
@@ -3123,9 +3467,22 @@
       const rowIds = yield* BookCatalogQuery.mapUnique(matches, lookup.positionToRow, baseRows.length, scratch);
       const membership = strictGroups ? yield* BookCatalogQuery.membership(matches, books.length, scratch) : null;
       const rows = []; let work = 0, newRowBytes = 0;
+      const prefixBit = query.clauses.length === 1 && query.clauses[0].kind === 'text' && query.clauses[0].value.length === 1
+        ? largeLetterBit(query.clauses[0].value.charCodeAt(0)) : 0;
+      const first = useIndexes && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false && largeSearchMasks.source === books && prefixBit
+        ? largeSearchMasks.first : null;
+      const leading = first ? [] : null, prefixCode = 32 - Math.clz32(prefixBit);
       for (const rowId of rowIds) {
         const row = baseRows[rowId];
-        if (!strictGroups || lookup.offsets[rowId + 1] - lookup.offsets[rowId] === 1) rows.push(row);
+        if (leading) {
+          const start = lookup.offsets[rowId], end = lookup.offsets[rowId + 1];
+          // Singletons share the physical title; grouped display titles may
+          // differ from their representative, so evaluate those exactly.
+          const starts = end === start + 1 && row === books[lookup.members[start]]
+            ? first[lookup.members[start]] === prefixCode
+            : normalizeText(bookDisplayTitle(row)).startsWith(query.clauses[0].value);
+          (starts ? leading : rows).push(row);
+        } else if (!strictGroups || lookup.offsets[rowId + 1] - lookup.offsets[rowId] === 1) rows.push(row);
         else {
           const start = lookup.offsets[rowId], end = lookup.offsets[rowId + 1];
           let all = true;
@@ -3149,8 +3506,9 @@
         }
         if (++work % 768 === 0 || (work % 32 === 0 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
       }
-      querySharedRowsMemory.set(rows, { token: catalogViewMemoryToken(baseRows), bytes: 256 + rows.length * 8 + newRowBytes });
-      return { rows, grouped: true, candidateCount: count, matchCount: matched, membership: membership?.kind || 'row-ids' };
+      const resultRows = leading?.length ? leading.concat(rows) : rows;
+      querySharedRowsMemory.set(resultRows, { token: catalogViewMemoryToken(baseRows), bytes: 256 + resultRows.length * 8 + newRowBytes });
+      return { rows: resultRows, prioritized: Boolean(leading), grouped: true, candidateCount: count, matchCount: matched, membership: membership?.kind || 'row-ids' };
     }
     const physical = [];
     if (!strictGroups && state.refreshSettings.showEditions !== false && matched) {
@@ -3228,7 +3586,7 @@
     catch (error) { if (!(error instanceof BookCatalogQuery.ScratchLimitError)) throw error; scratch.close(); collected = BookCatalogQuery.runSync(collectStreamingSearchRows(books, query, viewKey)); }
     finally { scratch.close(); scheduleCatalogMemorySync(); }
     let rows = collected.grouped ? collected.rows : sortBookList(collected.rows, state.sortKey, state.sortDirection);
-    rows = BookCatalogQuery.runSync(prioritizeNumericSearchRows(rows, query));
+    if (!collected.prioritized) rows = BookCatalogQuery.runSync(prioritizeNumericSearchRows(rows, query));
     return collected.grouped ? rows : groupCatalogEditions(rows);
   }
 
@@ -3253,7 +3611,7 @@
       const usedFields = useIndexes ? [...new Set(parseAdvancedQuery(queryText).clauses
         .filter(clause => clause.kind === 'field').map(clause => clause.field))] : [];
       return runCatalogHeavyTask(`query:${generation}`, owned => prepareExactSearchResults(books, queryText, generation, { useIndexes, task: owned }),
-        { optional: false, priority: 10, memoryPins: ['index:search', 'view:base', 'view:numeric', 'query:scratch', ...usedFields.map(field => `index:field:${field}`)], isCurrent: () => generation === searchRunGeneration && books === combinedBooks() && queryText === appliedSearchQuery })
+        { optional: false, priority: 10, memoryPins: ['index:search', 'index:large-search', 'view:base', 'view:numeric', 'query:scratch', ...usedFields.map(field => `index:field:${field}`)], isCurrent: () => generation === searchRunGeneration && books === combinedBooks() && queryText === appliedSearchQuery })
         .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
     }
     const viewKey = unfilteredViewKey(), cached = exactSearchRows(books, queryText, viewKey);
@@ -3275,7 +3633,7 @@
     let rows = collected.rows;
     if (!collected.grouped) rows = await sortCatalogAsync(rows, state.sortKey, state.sortDirection, null, stillCurrent, task);
     if (!rows || !stillCurrent()) return null;
-    try { rows = await BookCatalogQuery.run(prioritizeNumericSearchRows(rows, query), options); }
+    try { if (!collected.prioritized) rows = await BookCatalogQuery.run(prioritizeNumericSearchRows(rows, query), options); }
     catch (error) { if (error?.name === 'AbortError') return null; throw error; }
     if (!collected.grouped) rows = await groupCatalogEditionsAsync(rows, null, stillCurrent, task);
     if (!rows || !stillCurrent()) return null;
@@ -3366,6 +3724,12 @@
     // restore/build. The existing exact, cooperative path can show correct
     // results while startup's low-priority index warmup proceeds separately.
     // Subsequent searches use the numeric index as soon as it is ready.
+    if (cachedBooks.length >= LARGE_SEARCH_THRESHOLD) {
+      const completed = await runExactSearch(generation, { useIndexes: true });
+      if (cachedBooks === combinedBooks() && !pluginSuspended) void ensureLargeSearchMasks(cachedBooks).catch(error =>
+        diagLog('large_search_masks_failed', { message: String(error?.message || error) }));
+      return completed;
+    }
     const parsed = parseAdvancedQuery(appliedSearchQuery);
     if (!parsed.clauses.some(clause => clause.kind !== 'not' && clause.kind !== 'missing' &&
         !(clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '')))) {
@@ -6193,7 +6557,7 @@
     searchFieldCache.clear();
     sortCache.clear();
     queryResultCache = null;
-    exactSearchResultCache = null; clearRecentExactResults(); clearPhysicalMatchHistory();
+    exactSearchResultCache = null; clearRecentExactResults(); clearPhysicalMatchHistory(); clearLargeSearchMasks(); largeSearchAttempted = new WeakSet();
     shortQueryResultCache = null;
     fieldQueryResultCache = null;
     shortQueryRowLookupCache = null;
@@ -7994,7 +8358,15 @@
 
   async function buildAndPersistDerivedIndex(key, options = {}) {
     if (!state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.[key] === false) return;
-    if (key === 'search') { await ensureSearchIndex(combinedBooks(), { forceRebuild: true }); return; }
+    if (key === 'search') {
+      const books = combinedBooks();
+      if (books.length >= LARGE_SEARCH_THRESHOLD) {
+        const result = await ensureLargeSearchMasks(books, LARGE_SEARCH_THRESHOLD, Boolean(options.force));
+        if (options.force && !result?.persisted) throw new Error('האינדקס הקומפקטי לא נשמר עבור רשימת הספרים הנוכחית');
+        return result;
+      }
+      await ensureSearchIndex(books, { forceRebuild: true }); return;
+    }
     const cacheKey = key === 'topics' ? 'topicIndex' : 'authorIndex';
     if (derivedIndexBuilds.has(key)) return derivedIndexBuilds.get(key);
     if (!options.force && indexRecordMatchesRelease(catalogDerivedCache[cacheKey], `${key}Index`, { log: false })) return catalogDerivedCache[cacheKey];
@@ -8531,6 +8903,13 @@
     definitions.forEach(([dbKey, short], i) => {
       const target = targets[i];
       if (!target) return;
+      if ((short === 'search' || short === 'fieldSearch') && combinedBooks().length >= LARGE_SEARCH_THRESHOLD && state.refreshSettings.indexes?.search !== false) {
+        if (largeSearchMasks.source === combinedBooks() && largeSearchMasks.fields.size) {
+          target.textContent = short === 'fieldSearch' ? `${FIELD_INDEX_FIELDS.length} עמודות באינדקס הקומפקטי` :
+            `אינדקס קומפקטי: ${formatIndexSize(largeSearchMasks.bytes)}${largeSearchMasks.persisted ? ' (נשמר)' : ' (בזיכרון)'}`;
+        } else target.textContent = largeSearchMasks.promise ? 'מכין אינדקס קומפקטי…' : 'אינדקס קומפקטי לפי דרישה';
+        return;
+      }
       const cached = readIndexSize(short);
       if (cached) target.textContent = `גודל: ${formatIndexSize(cached.bytes)} ${cached.exact ? '(בתים בפועל)' : '(הערכה)'}`;
       else { target.textContent = 'גודל: מחשב…'; missing.push({ dbKey, short, target }); }
@@ -8763,6 +9142,14 @@
     if (button) { button.disabled = true; button.textContent = '…'; }
     while (allIndexesWarmupRunning || shortSearchWarmupRunning) await delay(80);
     try {
+      // The large-catalogue mode must not accidentally rebuild the oversized
+      // legacy inverted index when the manual refresh button is pressed.
+      if (books.length >= LARGE_SEARCH_THRESHOLD) {
+        const compact = await ensureLargeSearchMasks(books, LARGE_SEARCH_THRESHOLD, true);
+        if (!compact?.persisted) throw new Error('האינדקס הקומפקטי לא נשמר עבור רשימת הספרים הנוכחית');
+        showNotice(`אינדקס החיפוש הקומפקטי נבנה ונשמר עבור ${books.length.toLocaleString('he-IL')} ספרים.`);
+        return;
+      }
       // Force a fresh index even if a previous in-memory index exists.
       searchIndexPersistenceGeneration += 1;
       searchIndexCache = { books: null, index: null, promise: null };
@@ -8826,6 +9213,14 @@
     let completed = 0;
     diagLog('field_index_manual_refresh_start', { catalogueBooks: books.length, fields: FIELD_INDEX_FIELDS.slice(), validation: 'snapshot-schema-normalization', pluginReleaseVersion: PLUGIN_RELEASE_VERSION });
     try {
+      if (books.length >= LARGE_SEARCH_THRESHOLD && state.refreshSettings.indexes?.search !== false) {
+        const compact = await ensureLargeSearchMasks(books, LARGE_SEARCH_THRESHOLD, true);
+        if (!compact?.persisted) throw new Error('אינדקס העמודות הקומפקטי לא נשמר');
+        completed = FIELD_INDEX_FIELDS.length;
+        if (status) status.textContent = 'הושלם — כל העמודות באינדקס הקומפקטי';
+        showNotice(`אינדקס העמודות נשמר עבור ${books.length.toLocaleString('he-IL')} ספרים.`);
+        return;
+      }
       // Keep the last-good on-disk field indexes until each replacement is committed.
       // Clearing every persisted index up front makes a single failed write destructive.
       fieldSearchIndexCaches.clear();
@@ -8880,7 +9275,7 @@
   }
 
   async function deletePersistedDerivedIndex(key) {
-    let db; try { db = await openCatalogCache(); await new Promise((resolve, reject) => { const tx = db.transaction('catalogs', 'readwrite'); const store = tx.objectStore('catalogs'); store.delete(`${key}Index`); store.delete(`indexRelease:${key}Index`); if (key === 'search') { store.delete('searchIndexShort'); store.delete('indexRelease:searchIndexShort'); } tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); }); }
+    let db; try { db = await openCatalogCache(); await new Promise((resolve, reject) => { const tx = db.transaction('catalogs', 'readwrite'); const store = tx.objectStore('catalogs'); store.delete(`${key}Index`); store.delete(`indexRelease:${key}Index`); if (key === 'search') { store.delete('searchIndexShort'); store.delete('indexRelease:searchIndexShort'); store.delete(LARGE_SEARCH_RECORD_KEY); clearLargeSearchMasks(); largeSearchAttempted = new WeakSet(); } tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); }); }
     finally { try { db?.close(); } catch (_) {} }
   }
 

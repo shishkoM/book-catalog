@@ -193,3 +193,77 @@ test('equivalent queries reuse exactly the same rendered result without rescanni
   assert.equal(c.exactSearchRows(books,'מחבר:דוד,מאגר:בדיקה'),rows2);
   assert.equal(c.exactSearchRows(books,'מאגר:בדיקה,'),rows);
 });
+
+test('large compact signatures preserve exact Unicode, field, mixed and prefix ordering', async () => {
+  const c = loadSearchRuntime({extraExports:'ensureLargeSearchMasks, largeSearchMasks, prepareExactSearchResults, catalogHeavyScheduler,'});
+  c.state.refreshSettings.showEditions = false;
+  c.state.refreshSettings.indexesEnabled = true;
+  const fixture = [
+    {id:'a',title:'אור התורה',author:'רבי דוד',topics:'הלכה',repository:'אוצר החכמה',source:'manual',note:'אב גד'},
+    {id:'b',title:'  שַׁעֲרֵי הלכה',author:'רבי יעקב',topics:'תפילה',repository:'ספרייה מקומית',source:'manual'},
+    {id:'c',title:'שָׁלוֹם',author:'מֶלֶךְ',additionalAuthors:'דוד',topics:'משנה',repository:'אוצר החכמה',source:'manual',note:'１２３'},
+    {id:'d',title:'ABC נון',author:'משה',topics:'הלכה',repository:'מקורות',source:'manual',printingYear:'1900'},
+    {id:'e',title:'גַּן',author:'דוד',topics:'פסח',repository:'מאגר',source:'manual',path:'a/b-c',note:'אבג'},
+    {id:'f',title:'(שבת)',author:'נח',topics:'שבת',repository:'מאגר',source:'manual',printingYear:'2020'},
+  ];
+  const queries = ['א','ש','כ','מ','נ','פ','צ','3','9','אב','אבג','abc','הלכה','שם:ש','מחבר:כ','מחבר:דוד','מאגר:אוצר','מאגר:אוצר,ד','נושא:ה','שנה:1800-1950','חסר:הערה','-אבג','שם:ש,מחבר:דוד','שם:ש,א'];
+  const expected = {};
+  let books = c.setBooks(fixture);
+  c.setBase(books,c.filteredBooks(books,''));
+  for(const q of queries) expected[q] = Array.from(await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:false}),r=>r.id);
+  books = c.setBooks(fixture.map(b=>({...b})));
+  c.setBase(books,c.filteredBooks(books,''));
+  await c.ensureLargeSearchMasks(books,0);
+  assert.ok(c.largeSearchMasks.bytes < 16384);
+  for(const q of queries) assert.deepEqual(Array.from(await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:true}),r=>r.id),expected[q],q);
+  c.setBooks([{id:'changed',title:'ג'}]);
+  assert.equal(c.largeSearchMasks.fields.size,0);
+  c.catalogHeavyScheduler.dispose();
+});
+
+test('large compact signatures are restored only for the complete matching snapshot and checksum', async () => {
+  const c = loadSearchRuntime({
+    extraExports:`ensureLargeSearchMasks, largeSearchMasks, catalogHeavyScheduler,
+      resetCompact() { clearLargeSearchMasks(); largeSearchAttempted=new WeakSet(); },
+      forbidDocs() { const old=bookSearchHaystack; bookSearchHaystack=()=>{throw Error('unexpected rebuild')}; return ()=>{bookSearchHaystack=old}; },
+      corruptCompact() { disk.fields[0][1][0]^=1; },`,
+    setup:`let disk=null;
+      window.indexedDB={};
+      openCatalogCache=async()=>({close(){},transaction(_,mode){
+        const tx={objectStore(){return {get(){const req={result:disk};queueMicrotask(()=>req.onsuccess?.());return req;},
+          put(record){disk=record;queueMicrotask(()=>tx.oncomplete?.());}}}};return tx;
+      }});
+      function queueMicrotask(fn){Promise.resolve().then(fn);}`
+  });
+  c.state.refreshSettings.indexesEnabled=true;
+  const books=c.setBooks([{id:'a',title:'אור'}, {id:'b',title:'שבת'}]);
+  await c.ensureLargeSearchMasks(books,0);
+  assert.equal(c.largeSearchMasks.persisted,true);
+  const expected=Array.from(c.largeSearchMasks.fields.get('*'));
+  c.resetCompact();
+  const restore=c.forbidDocs();
+  await c.ensureLargeSearchMasks(books,0);
+  assert.deepEqual(Array.from(c.largeSearchMasks.fields.get('*')),expected);
+  restore();
+  c.corruptCompact(); c.resetCompact();
+  await c.ensureLargeSearchMasks(books,0);
+  assert.deepEqual(Array.from(c.largeSearchMasks.fields.get('*')),expected);
+  c.catalogHeavyScheduler.dispose();
+});
+
+test('dictionary columns prove complete multi-character and Unicode matches without reading book documents', async () => {
+  const c=loadSearchRuntime({extraExports:'ensureLargeSearchMasks, largeSearchMasks, prepareExactSearchResults, catalogHeavyScheduler, forbidFields() { advancedFieldValue=()=>{throw Error("field scan")}; },'});
+  c.state.refreshSettings.showEditions=false;
+  c.state.refreshSettings.indexesEnabled=true;
+  const books=c.setBooks(Array.from({length:2048},(_,i)=>({id:i,title:'ספר '+i,author:i%2?'רבי דּוֹד':'רבי משה',publisher:i%3?'דפוס ABC':'דפוס אחר',repository:'מאגר',source:'manual',printingYear:i%2?'1900':'2000'})));
+  c.setBase(books,c.filteredBooks(books,''));
+  await c.ensureLargeSearchMasks(books,0);
+  assert.equal(c.largeSearchMasks.fields.size,13);
+  assert.ok(c.largeSearchMasks.fields.get('author').codes instanceof Uint8Array);
+  c.forbidFields();
+  for(const [q,predicate] of [['מחבר:דוד',b=>b.id%2===1],['הוצאה:abc',b=>b.id%3!==0],['שנה:1900',b=>b.id%2===1],['מאגר:מאגר,מחבר:משה',b=>b.id%2===0]]) {
+    const rows=await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:true});
+    assert.deepEqual(output(rows),Array.from(books).filter(predicate).map(b=>b.id).sort(),q);
+  }
+  c.catalogHeavyScheduler.dispose();
+});
