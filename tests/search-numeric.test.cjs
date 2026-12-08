@@ -487,3 +487,37 @@ test('merged compact letter masks and seeded single-mask scans preserve all cand
     }
   } finally { session.close(); c.catalogHeavyScheduler.dispose(); }
 });
+
+test('precomputed compact gram factors preserve original signatures for all character classes', () => {
+  const c = loadSearchRuntime({extraExports:'largeGramSignatureAndMask, largeCharacterMask, largeLetterBit,'});
+  function reference(value) {
+    const out = new Uint32Array(6);
+    let prev = 0, prev2 = 0, mask = 0;
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i), letter = c.largeLetterBit(code);
+      mask |= letter;
+      const supported = letter || (code >= 97 && code <= 122);
+      if (supported && prev) {
+        const h = Math.imul(prev,0x9e3779b1)^Math.imul(code,0x85ebca6b);
+        const bit = (h^(h>>>16))&127;
+        out[bit>>>5] |= 1<<(bit&31);
+      }
+      if (supported && prev && prev2) {
+        const h = Math.imul(prev2,0x85ebca6b)^Math.imul(prev,0xc2b2ae35)^Math.imul(code,0x9e3779b1);
+        const bit = (h^(h>>>16))&63;
+        out[4+(bit>>>5)] |= 1<<(bit&31);
+      }
+      prev2=prev; prev=supported?code:0;
+    }
+    return [mask>>>0, Array.from(out)];
+  }
+  let seed=1729;
+  const alphabet='אבגדהוזחטיךכלםמןנסעףפץצקרשת0123456789abcdefghijklmnopqrstuvwxyz ABC é שָׁ 𐀀\u0000\uffff';
+  for(let i=0;i<1500;i++){
+    let value='';
+    for(let j=0;j<i%83;j++){seed=(Math.imul(seed,1664525)+1013904223)>>>0;value+=alphabet[seed%alphabet.length];}
+    const expected=reference(value), out=new Uint32Array(6);
+    assert.deepEqual([c.largeGramSignatureAndMask(value,out),Array.from(out)],expected);
+    assert.equal(c.largeCharacterMask(value),expected[0]);
+  }
+});

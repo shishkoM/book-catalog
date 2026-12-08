@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 293;
+  const BUILD_TRACKING_ID = 294;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -3204,31 +3204,44 @@
     if (code >= 48 && code <= 57) return 1 << (22 + code - 48);
     return 0;
   }
+  // Hash factors and supported letters are invariant. Precompute once, instead
+  // of multiplying each character twice or three times in every document.
+  const LARGE_CODE_LIMIT = 0x5eb;
+  const largeCodeBits = new Uint32Array(LARGE_CODE_LIMIT);
+  const largeCodeHashA = new Int32Array(LARGE_CODE_LIMIT);
+  const largeCodeHashB = new Int32Array(LARGE_CODE_LIMIT);
+  const largeCodeHashC = new Int32Array(LARGE_CODE_LIMIT);
+  for (let code = 0; code < LARGE_CODE_LIMIT; code++) {
+    largeCodeBits[code] = largeLetterBit(code) >>> 0;
+    if (!largeCodeBits[code] && !(code >= 97 && code <= 122)) continue;
+    largeCodeHashA[code] = Math.imul(code, 0x9e3779b1);
+    largeCodeHashB[code] = Math.imul(code, 0x85ebca6b);
+    largeCodeHashC[code] = Math.imul(code, 0xc2b2ae35);
+  }
   function largeCharacterMask(value) {
     let mask = 0;
-    for (let i = 0; i < value.length; i++) mask |= largeLetterBit(value.charCodeAt(i));
+    for (let i = 0; i < value.length; i++) mask |= largeCodeBits[value.charCodeAt(i)] || 0;
     return mask >>> 0;
   }
   const LARGE_GRAM_WORDS = 6; // 128-bit bigrams + 64-bit independent trigrams.
   function largeGramSignatureAndMask(value, out) {
     out.fill(0);
     let prev = 0, prev2 = 0, mask = 0;
+    const bits = largeCodeBits, a = largeCodeHashA, b = largeCodeHashB, c = largeCodeHashC;
     for (let i = 0; i < value.length; i++) {
       const code = value.charCodeAt(i);
-      // ASCII letters/digits and normalized Hebrew only. Other Unicode stays
-      // on the exact matcher; no unsupported gram may reject a result.
-      const letter = largeLetterBit(code);
+      const letter = bits[code] || 0;
       mask |= letter;
       const supported = letter || (code >= 97 && code <= 122);
       if (supported && prev) {
-        const hash = Math.imul(prev, 0x9e3779b1) ^ Math.imul(code, 0x85ebca6b);
+        const hash = a[prev] ^ b[code];
         const bit = (hash ^ (hash >>> 16)) & 127;
         out[bit >>> 5] |= 1 << (bit & 31);
-      }
-      if (supported && prev && prev2) {
-        const hash = Math.imul(prev2, 0x85ebca6b) ^ Math.imul(prev, 0xc2b2ae35) ^ Math.imul(code, 0x9e3779b1);
-        const bit = (hash ^ (hash >>> 16)) & 63;
-        out[4 + (bit >>> 5)] |= 1 << (bit & 31);
+        if (prev2) {
+          const hash = b[prev2] ^ c[prev] ^ a[code];
+          const bit = (hash ^ (hash >>> 16)) & 63;
+          out[4 + (bit >>> 5)] |= 1 << (bit & 31);
+        }
       }
       prev2 = prev; prev = supported ? code : 0;
     }
@@ -7162,7 +7175,10 @@
         });
       }
     }
-    const books = [...hosts, ...personalFolderEntries, ...state.manualBooks.filter(record => !record.targetHostKey)];
+    // The host array is already the new snapshot; avoid a second large copy.
+    const books = hosts;
+    for (const entry of personalFolderEntries) books.push(entry);
+    for (const record of state.manualBooks) if (!record.targetHostKey) books.push(record);
     catalogDerivedCache.hostBooks = state.hostBooks;
     catalogDerivedCache.manualBooks = state.manualBooks;
     catalogDerivedCache.books = books;
@@ -7207,6 +7223,7 @@
     numericQueryViewCache = null;
     incrementalTextMatches = null;
     authorTitleSetCache.clear();
+    authorTitlePathMemo.clear();
     editionGroupKeyCache.clear();
     scheduleCatalogMemorySync();
   }
@@ -13792,7 +13809,7 @@
   function unwrap(response) { if (response?.success === false) throw new Error(response?.error?.message || response?.error?.code || 'Otzaria API error'); if (response && Object.hasOwn(response, 'data')) return response.data; if (response && Object.hasOwn(response, 'value')) return response.value; return response; }
   function normalizeArray(value) { if (Array.isArray(value)) return value; for (const key of ['books', 'items', 'results', 'matches']) if (Array.isArray(value?.[key])) return value[key]; return []; }
   function numericId(value) { const result = Number(value); return Number.isInteger(result) && result >= 0 ? result : null; }
-  function clean(value) { return value === null || value === undefined ? '' : String(value).trim(); }
+  function clean(value) { return typeof value === 'string' ? value.trim() : value === null || value === undefined ? '' : String(value).trim(); }
   function normalizeText(value) {
     // ASCII and unpointed Hebrew are already NFKD-stable. Keep the full
     // Unicode fallback for compatibility characters, marks and other scripts.
@@ -13872,22 +13889,28 @@
     }
     return title;
   }
+  const authorTitlePathMemo = new Map();
   function authorTitleSetGroup(book) {
     if (!book || typeof book !== 'object') return null;
     if (authorTitleSetCache.has(book)) return authorTitleSetCache.get(book);
     const rawPath = clean(book.path || book.categoryPath || '');
     // For NFKD-stable ASCII/unpointed Hebrew, a required word cannot be
-    // introduced by normalization. Do not allocate a negative memo entry
-    // for ordinary catalogue books. Unusual Unicode follows the exact path.
-    if (!/גאוני[מם]/u.test(rawPath) && !/[^\x00-\x7f\u05d0-\u05ea]/u.test(rawPath)) return null;
-    const result = computeAuthorTitleSetGroup(book);
+    // introduced by normalization. Memoize the path predicate once for shared
+    // folders, never per ordinary book. Unusual Unicode follows the exact path.
+    let matchesPath = authorTitlePathMemo.get(rawPath);
+    if (matchesPath === undefined) {
+      matchesPath = (/גאוני[מם]/u.test(rawPath) || /[^\x00-\x7f\u05d0-\u05ea]/u.test(rawPath)) &&
+        normalizeText(rawPath).includes(UNOFFICIAL_LETTER_PATH);
+      if (authorTitlePathMemo.size < 4096 && rawPath.length <= 512) authorTitlePathMemo.set(rawPath, matchesPath);
+    }
+    if (!matchesPath) return null;
+    const result = computeAuthorTitleSetGroup(book, true);
     if (result) authorTitleSetCache.set(book, result);
     return result;
   }
   const UNOFFICIAL_LETTER_PATH = normalizeText('שו״ת גאונים איגרות');
-  function computeAuthorTitleSetGroup(book) {
-    const path = normalizeText(book?.path || book?.categoryPath || '');
-    const kind = path.includes(UNOFFICIAL_LETTER_PATH) ? 'letters' : '';
+  function computeAuthorTitleSetGroup(book, pathMatched = false) {
+    const kind = pathMatched || normalizeText(book?.path || book?.categoryPath || '').includes(UNOFFICIAL_LETTER_PATH) ? 'letters' : '';
     if (!kind || !unofficialDatabaseBook(book)) return null;
     const author = clean(book?.author);
     const authorKey = normalizeAuthorKey(author);
@@ -13911,7 +13934,7 @@
     else if (special) key = special.key;
     else {
       const author = normalizeAuthorKey(book?.author);
-      const title = normalizedEditionKeyTitle(bookDisplayTitle(book));
+      const title = author ? normalizedEditionKeyTitle(bookDisplayTitle(book)) : '';
       key = title && author ? `title:${title}\u0000${author}` : '';
     }
     editionGroupKeyCache.set(book, key);
@@ -13935,7 +13958,9 @@
     return repositoryRankCache;
   }
   function uniqueRepositoryLabels(books) {
-    const values = [...new Set((books || []).map(repositoryKey).map(clean).filter(Boolean))];
+    const unique = new Set();
+    for (const book of books || []) { const value = repositoryKey(book); if (value) unique.add(value); }
+    const values = [...unique];
     if (values.length < 2) return values;
     const rank = repositoryRanks();
     return values.sort((a, b) => { const ar = rank.get(a), br = rank.get(b); if (ar !== undefined || br !== undefined) { if (ar === undefined) return 1; if (br === undefined) return -1; if (ar !== br) return ar - br; } return catalogCompare(a, b); });
