@@ -31,6 +31,12 @@ function args() {
     assert.equal(await page.locator('#bookList').evaluate(node => getComputedStyle(node).direction), 'rtl');
     assert.ok((await page.evaluate(() => __catalogTest.snapshot())).mounted < 150);
     report.checks.push('real DOM bounded at startup; RTL');
+    const hoverLinks = await page.evaluate(() => [...document.querySelectorAll('#bookList .author-link, #bookList .topic-link')].map(link => ({
+      themed: link.hasAttribute('data-hover-tooltip'), native: link.getAttribute('title'), parent: link.parentElement.getAttribute('title')
+    })));
+    assert.ok(hoverLinks.length > 0, 'fixture should expose author/topic links');
+    assert.ok(hoverLinks.every(link => link.themed && link.native === '' && link.parent === null), 'only the themed tooltip may appear');
+    report.checks.push('author and topic links suppress native hover titles');
 
     // Reproduce the exact overlap from the reported narrow-window bug.
     // Force the same fixed header geometry as the layout scheduler during an

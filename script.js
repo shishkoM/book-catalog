@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 282;
+  const BUILD_TRACKING_ID = 283;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -215,6 +215,39 @@
   // Cache the fully sorted/grouped unfiltered catalogue so clearing search never
   // re-sorts and regroups the entire catalogue.
   let unfilteredViewCache = { source: null, key: '', books: null };
+  const recentSortViews = new Map();
+  let recentSortViewBytes = 0;
+  const RECENT_SORT_VIEW_BYTES = 24 * 1024 * 1024;
+  // A single compact vector of physical positions: stable secondary order
+  // (repository, title, identity, original position). It is derived only from
+  // an exact ascending title order, never from grouped display rows.
+  let secondarySortOrder = null;
+  function clearSecondarySortOrder() { secondarySortOrder = null; }
+
+  function clearRecentSortViews() {
+    recentSortViews.clear(); recentSortViewBytes = 0;
+  }
+  function rememberSortView(view, source) {
+    if (!view.books || view.source !== source) return;
+    const bytes = catalogRowsMemoryBytes(view.books);
+    if (bytes > RECENT_SORT_VIEW_BYTES) return;
+    const previous = recentSortViews.get(view.key);
+    if (previous) { recentSortViewBytes -= previous.bytes; recentSortViews.delete(view.key); }
+    while (recentSortViews.size && (recentSortViews.size >= 2 || recentSortViewBytes + bytes > RECENT_SORT_VIEW_BYTES)) {
+      const key = recentSortViews.keys().next().value;
+      recentSortViewBytes -= recentSortViews.get(key).bytes; recentSortViews.delete(key);
+    }
+    recentSortViews.set(view.key, { view, bytes }); recentSortViewBytes += bytes;
+    scheduleCatalogMemorySync();
+  }
+  function takeRecentSortView(source, key) {
+    const entry = recentSortViews.get(key);
+    if (!entry || entry.view.source !== source) return null;
+    recentSortViews.delete(key); recentSortViewBytes -= entry.bytes;
+    scheduleCatalogMemorySync();
+    return entry.view;
+  }
+
   let lastCatalogueRenderRequest = null;
   let persistedUnfilteredView = null;
   let catalogViewRestoreSequence = 0;
@@ -629,6 +662,14 @@
         () => { if (catalogDerivedCache[`${kind}Index`] === map) catalogDerivedCache[`${kind}Index`] = null; },
         () => derivedIndexBuilds.has(kind === 'repository' ? kind : `${kind}s`));
     }
+    for (const [key, entry] of recentSortViews) if (entry.view.source !== catalogDerivedCache.books) {
+      recentSortViews.delete(key); recentSortViewBytes -= entry.bytes;
+    }
+    trackCatalogMemory('view:recent-sort', recentSortViews, recentSortViewBytes, recentSortViews.size, clearRecentSortViews);
+    if (secondarySortOrder?.source !== catalogDerivedCache.books) clearSecondarySortOrder();
+    const sortOwner = secondarySortOrder;
+    trackCatalogMemory('sort:secondary', sortOwner, sortOwner?.positions.byteLength || 0, sortOwner ? 1 : 0,
+      () => { if (secondarySortOrder === sortOwner) clearSecondarySortOrder(); });
     const base = unfilteredViewCache;
     trackCatalogMemory('view:base', base.books && base, base.books ? catalogRowsMemoryBytes(base.books, base.source?.length, base.key) : 0, base.books ? 1 : 0,
       () => { if (unfilteredViewCache === base) unfilteredViewCache = { source: null, key: '', books: null }; if (numericQueryViewCache?.rows === base.books) { numericQueryViewCache = null; catalogMemoryOwners.delete('view:numeric'); catalogMemoryBudget.remove('view:numeric'); } scheduleCatalogMemorySync(); },
@@ -2090,26 +2131,29 @@
       }
       // If no prepared view exists yet, build it cooperatively once, independently
       // of renderGeneration so a submitted search can join rather than cancel it.
-      const visible = [];
-      const selected = getSelectedBookTypesSet();
-      for (let start = 0; start < books.length; start += CATALOG_PREPARE_CHUNK) {
+      const selected = getSelectedBookTypesSet(), hidden = ensureHiddenRepositoriesSet();
+      const visible = !selected.size && !hidden.size ? books : [];
+      if (visible !== books) for (let start = 0; start < books.length; start += CATALOG_PREPARE_CHUNK) {
         const end = Math.min(start + CATALOG_PREPARE_CHUNK, books.length);
         for (let i = start; i < end; i += 1) {
           const book = books[i];
-          if (repositoryIsVisible(book) && (!selected.size || selected.has(book.type))) visible.push(book);
+          if ((!hidden.size || repositoryIsVisible(book, hidden)) && (!selected.size || selected.has(book.type))) visible.push(book);
         }
         if (end < books.length) await yieldCatalogThread();
         if (!stillCurrent()) return false;
       }
+      const reusable = reusableGroupedView(books);
       const sorted = await sortCatalogAsync(visible, state.sortKey, state.sortDirection, null, stillCurrent);
       if (!sorted || !stillCurrent()) return false;
       // The base view must use the active display mode. In flat mode every
       // physical catalogue book is its own row; grouping here made field and
       // mixed searches silently return grouped rows (or map matches to the
       // wrong row) even though the search index itself contains all books.
+      const regrouped = reusable ? await regroupCatalogueFromView(sorted, reusable, null, stillCurrent) : null;
+      if (!stillCurrent()) return false;
       const displayRows = state.refreshSettings.showEditions === false
         ? sorted.map(flatCatalogRow)
-        : await groupCatalogEditionsAsync(sorted, null, stillCurrent);
+        : regrouped || await groupCatalogEditionsAsync(sorted, null, stillCurrent);
       if (!displayRows || !stillCurrent()) return false;
       unfilteredViewCache = { source: books, key: viewKey, books: displayRows }; scheduleCatalogMemorySync();
       persistUnfilteredView(books, viewKey, displayRows, sorted);
@@ -2954,16 +2998,20 @@
     return current.kind === 'field' && current.field !== 'printingYear' &&
       current.value.includes(previous.value);
   }
+  function physicalMatchScope() {
+    return JSON.stringify([getSelectedBookTypes(), [...ensureHiddenRepositoriesSet()].sort()]);
+  }
   function choosePhysicalMatchHistory(books, query, viewKey) {
+    const scope = physicalMatchScope();
     const signature = physicalQuerySignature(query);
     const exact = physicalMatchHistory.get(signature);
-    if (exact?.books === books && exact.viewKey === viewKey) {
+    if (exact?.books === books && exact.scope === scope) {
       physicalMatchHistory.delete(signature); physicalMatchHistory.set(signature, exact);
       catalogMemoryBudget.touch('query:physical'); return { record: exact, exact: true, signature };
     }
     let best = null;
     for (const record of physicalMatchHistory.values()) {
-      if (record.books !== books || record.viewKey !== viewKey) continue;
+      if (record.books !== books || record.scope !== scope) continue;
       if (best && best.positions.length <= record.positions.length) continue;
       if (record.clauses.every(previous => query.clauses.some(current => clauseImplies(current, previous)))) best = record;
     }
@@ -2979,7 +3027,7 @@
       physicalMatchHistoryBytes -= physicalMatchHistory.get(key).bytes; physicalMatchHistory.delete(key);
     }
     const positions = new Uint32Array(matches);
-    physicalMatchHistory.set(signature, { books, viewKey, clauses: query.clauses, positions, bytes });
+    physicalMatchHistory.set(signature, { books, viewKey, scope: physicalMatchScope(), clauses: query.clauses, positions, bytes });
     physicalMatchHistoryBytes += bytes;
     const text = query.clauses.length === 1 && query.clauses[0].kind === 'text' ? query.clauses[0].value : '';
     incrementalTextMatches = text ? { books, viewKey, text, positions } : null;
@@ -6821,6 +6869,7 @@
     clearColdQueryDocuments();
     searchFieldCache.clear();
     sortCache.clear();
+    clearRecentSortViews(); clearSecondarySortOrder();
     queryResultCache = null;
     exactSearchResultCache = null; clearRecentExactResults(); clearPhysicalMatchHistory(); clearLargeSearchMasks(); largeSearchAttempted = new WeakSet();
     shortQueryResultCache = null;
@@ -10185,15 +10234,15 @@
     return hostIdentityKey(book);
   }
 
-  function unfilteredViewBaseKey() {
+  function unfilteredViewBaseKey(sortKey = state.sortKey, direction = state.sortDirection) {
     // The base ordered view is independent of the selected type filter. Keeping
     // it reusable lets short searches apply type changes without sorting or
     // rebuilding the full catalogue again.
-    return `${state.sortKey}|${state.sortDirection}|${[...state.hiddenRepositories].sort().join('\\u0001')}|${state.repositoryOrder.join('\\u0001')}|${state.refreshSettings.showEditions !== false ? 'grouped' : 'flat'}`;
+    return `${sortKey}|${direction}|${[...state.hiddenRepositories].sort().join('\\u0001')}|${state.repositoryOrder.join('\\u0001')}|${state.refreshSettings.showEditions !== false ? 'grouped' : 'flat'}`;
   }
 
-  function unfilteredViewKey() {
-    return `${getSelectedBookTypes().join('\\u001e')}|${unfilteredViewBaseKey()}`;
+  function unfilteredViewKey(sortKey = state.sortKey, direction = state.sortDirection) {
+    return `${getSelectedBookTypes().join('\\u001e')}|${unfilteredViewBaseKey(sortKey, direction)}`;
   }
 
   async function unfilteredViewSignature(books, viewKey) {
@@ -10740,32 +10789,211 @@
     } else setTimeout(resolve, 0);
   });
 
+  function matchingTitlePositions(books) {
+    if (books !== catalogDerivedCache.books) return null;
+    const owner = secondarySortOrder;
+    if (owner?.source === books && owner.repositoryOrder === state.repositoryOrder) return owner;
+    const record = persistedUnfilteredView;
+    if (getSelectedBookTypes().length || ensureHiddenRepositoriesSet().size ||
+        !record || record.version !== 6 || record.sortedPositions?.length !== books.length ||
+        record.viewKey !== unfilteredViewStorageKey(unfilteredViewKey('title', 'asc')) ||
+        !recordMatchesCatalogSnapshot(record, books)) return null;
+    return { source: books, repositoryOrder: state.repositoryOrder, positions: record.sortedPositions, secondary: false };
+  }
+
+  async function ensureSecondarySortPositions(books, owner, current, task) {
+    if (owner.secondary) return owner.positions;
+    const ids = new Uint32Array(books.length), seen = new Uint8Array(books.length), groups = [], byLabel = new Map(), memo = new Map();
+    // An ascending title sort has exactly the desired secondary order
+    // inside each equal-repository class. Stable counting by repository
+    // therefore creates the full secondary order without sorting books again.
+    for (let start = 0; start < books.length; start += 3072) {
+      const end = Math.min(start + 3072, books.length);
+      for (let i = start; i < end; i++) {
+        const position = owner.positions[i], book = books[position];
+        if (!book || seen[position]) return null;
+        seen[position] = 1;
+        const info = book._editionGroup?.length ? repositorySortInfo(book) : physicalRepositorySortInfo(book, memo);
+        const id = info.rank + '\u0000' + info.label;
+        let group = byLabel.get(id);
+        if (!group) {
+          if (groups.length >= 8192) return null;
+          group = { ...info, index: groups.length, count: 0 }; groups.push(group); byLabel.set(id, group);
+        }
+        group.count++; ids[i] = group.index;
+      }
+      if (end < books.length) await catalogTaskCheckpoint(task, false);
+      if (!current()) return null;
+    }
+    const orderedGroups = groups.slice().sort(compareRepositorySortInfo);
+    let offset = 0, last = null, shared = null;
+    for (const group of orderedGroups) {
+      if (!last || compareRepositorySortInfo(last, group) !== 0) shared = { offset };
+      group.cursor = shared; offset += group.count; last = group;
+    }
+    const positions = new Uint32Array(books.length);
+    for (let start = 0; start < books.length; start += 8192) {
+      const end = Math.min(start + 8192, books.length);
+      for (let i = start; i < end; i++) positions[groups[ids[i]].cursor.offset++] = owner.positions[i];
+      if (end < books.length) await catalogTaskCheckpoint(task, false);
+      if (!current()) return null;
+    }
+    if (books === catalogDerivedCache.books && owner.repositoryOrder === state.repositoryOrder) {
+      secondarySortOrder = { source: books, repositoryOrder: owner.repositoryOrder, positions, secondary: true };
+      scheduleCatalogMemorySync();
+    }
+    return positions;
+  }
+
+  async function sortDistinctPrimaryEntries(entries, compare, current, task) {
+    // Keep a large author/publisher dictionary responsive as well. Native sort
+    // only sorts bounded runs; comparisons during merging are cooperative.
+    const run = 2048;
+    if (entries.length <= run) return entries.slice().sort(compare);
+    let source = entries.slice(), target = new Array(source.length);
+    for (let start = 0; start < source.length; start += run) {
+      const part = source.slice(start, start + run).sort(compare);
+      for (let i = 0; i < part.length; i++) source[start + i] = part[i];
+      await catalogTaskCheckpoint(task, false);
+      if (!current()) return null;
+    }
+    for (let width = run; width < source.length; width *= 2) {
+      let work = 0;
+      for (let left = 0; left < source.length; left += width * 2) {
+        const mid = Math.min(left + width, source.length), end = Math.min(left + width * 2, source.length);
+        let a = left, b = mid;
+        for (let out = left; out < end; out++) {
+          target[out] = a < mid && (b >= end || compare(source[a], source[b]) <= 0) ? source[a++] : source[b++];
+          if (++work >= 8192) { work = 0; await catalogTaskCheckpoint(task, false); if (!current()) return null; }
+        }
+      }
+      [source, target] = [target, source];
+      await catalogTaskCheckpoint(task, false);
+      if (!current()) return null;
+    }
+    return source;
+  }
+
+  async function sortBySecondaryPositions(books, key, direction, owner, current, task) {
+    // Rank distinct primary strings by the original locale comparator, then
+    // stable-count from the secondary order. Equal collation values (not only
+    // equal strings) get the same rank, preserving every legacy tie breaker.
+    const ids = new Uint32Array(books.length), distinct = [], dictionary = new Map(), topics = new Map(), repoMemo = new Map();
+    const topicKey = key === 'subject' || key === 'additionalSubjects';
+    let dictionaryBytes = 0;
+    task.accountMemory?.(books.length * 24 + 2 * 1024 * 1024);
+    for (let start = 0; start < books.length; start += 3072) {
+      const end = Math.min(start + 3072, books.length);
+      for (let i = start; i < end; i++) {
+        const book = books[i];
+        let primary;
+        if (key === 'repository') {
+          const info = book._editionGroup?.length ? repositorySortInfo(book) : physicalRepositorySortInfo(book, repoMemo);
+          primary = info.rank !== Number.MAX_SAFE_INTEGER ? `\u0000${String(info.rank).padStart(6, '0')}` : `\u0001${info.firstLabel}`;
+        } else if (topicKey && !book._editionGroup?.length && !book._personalFolderPlaceholder) {
+          const raw = book.topics;
+          primary = topics.get(raw);
+          if (primary === undefined) { primary = columnValue(book, key); if (topics.size < 8192) topics.set(raw, primary); }
+        } else primary = columnValue(book, key);
+        let entry = dictionary.get(primary);
+        if (!entry) {
+          entry = { primary, primaryBucket: languageSortBucket(primary), index: distinct.length, count: 0 };
+          dictionary.set(primary, entry); distinct.push(entry);
+          dictionaryBytes += 200 + primary.length * 2;
+          // Bound transient accelerator memory, not the size of the catalogue
+          // or search index. The exact merge path handles arbitrary cardinality.
+          if (dictionaryBytes > 16 * 1024 * 1024) return null;
+        }
+        entry.count++; ids[i] = entry.index;
+      }
+      task.accountMemory?.(books.length * 24 + 2 * 1024 * 1024 + dictionaryBytes);
+      if (end < books.length) await catalogTaskCheckpoint(task, false);
+      if (!current()) return null;
+    }
+    const secondary = await ensureSecondarySortPositions(books, owner, current, task);
+    if (!secondary || !current()) return null;
+    const factor = direction === 'desc' ? -1 : 1;
+    const ordered = await sortDistinctPrimaryEntries(distinct, (a, b) => factor * compareSortPrimary(a, b), current, task);
+    if (!ordered || !current()) return null;
+    let offset = 0, last = null, shared = null;
+    for (const entry of ordered) {
+      if (!last || compareSortPrimary(last, entry) !== 0) shared = { offset };
+      entry.cursor = shared; offset += entry.count; last = entry;
+    }
+    const result = new Array(books.length);
+    for (let start = 0; start < books.length; start += 8192) {
+      const end = Math.min(start + 8192, books.length);
+      for (let i = start; i < end; i++) {
+        const position = secondary[i];
+        result[distinct[ids[position]].cursor.offset++] = books[position];
+      }
+      if (end < books.length) await catalogTaskCheckpoint(task, false);
+      if (!current()) return null;
+    }
+    return result;
+  }
+
   async function sortCatalogAsync(books, key, direction, generation, isCurrent = () => true, task = null) {
     if (!task) return runCatalogHeavyTask(`view:sort:${++catalogHeavySequence}`,
       owned => sortCatalogAsync(books, key, direction, generation, isCurrent, owned), { optional: false, priority: 10, isCurrent })
       .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
+    const sortStartedAt = searchDiagNow();
+    const current = () => (generation == null || generation === renderGeneration) && isCurrent();
+    const titlePositions = key !== 'title' && books.length >= 4096 ? matchingTitlePositions(books) : null;
+    if (titlePositions) {
+      const fast = await sortBySecondaryPositions(books, key, direction, titlePositions, current, task);
+      if (fast) {
+        diagLog('catalogue_sort_complete', { key, direction, books: books.length, path: 'stable-position-counting', elapsedMs: +(searchDiagNow() - sortStartedAt).toFixed(3) });
+        return fast;
+      }
+      if (!current()) return null;
+    }
     task.accountMemory?.(books.length * 320);
     const factor = direction === 'desc' ? -1 : 1;
     const decorated = new Array(books.length), repositoryMemo = new Map();
+    // Dictionary ranks avoid repeated locale comparisons for low-cardinality
+    // columns (types, repositories, subjects, years). High-cardinality columns
+    // stay on the exact comparator, with no additional retained index.
+    let primaryDictionary = key !== 'title' && books.length >= 4096 ? new Map() : null;
     for (let start = 0; start < books.length; start += CATALOG_PREPARE_CHUNK) {
       const end = Math.min(start + CATALOG_PREPARE_CHUNK, books.length);
       for (let i = start; i < end; i += 1) {
         const book = books[i];
         const title = catalogSortTitle(book);
-        decorated[i] = decorateCatalogSortRow(book, i, key, title, repositoryMemo);
+        const row = decorated[i] = decorateCatalogSortRow(book, i, key, title, repositoryMemo, true);
+        if (primaryDictionary && !primaryDictionary.has(row.primary)) {
+          primaryDictionary.set(row.primary, { primary: row.primary, primaryBucket: row.primaryBucket, rank: 0 });
+          if (primaryDictionary.size > 8192) primaryDictionary = null;
+        }
       }
       if (end < books.length) await catalogTaskCheckpoint(task, false);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
     }
-    const compare = (a, b) => compareDecoratedCatalogRows(a, b, factor);
+    let compare = (a, b) => compareDecoratedCatalogRows(a, b, factor);
+    if (primaryDictionary && primaryDictionary.size < books.length / 2) {
+      const distinct = [...primaryDictionary.values()].sort(compareSortPrimary);
+      let rank = 0;
+      for (let i = 0; i < distinct.length; i++) {
+        if (i && compareSortPrimary(distinct[i - 1], distinct[i]) !== 0) rank++;
+        distinct[i].rank = rank;
+      }
+      for (let start = 0; start < decorated.length; start += CATALOG_PREPARE_CHUNK * 4) {
+        const end = Math.min(start + CATALOG_PREPARE_CHUNK * 4, decorated.length);
+        for (let i = start; i < end; i++) decorated[i].primaryRank = primaryDictionary.get(decorated[i].primary).rank;
+        if (end < decorated.length) await catalogTaskCheckpoint(task, false);
+        if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
+      }
+      compare = (a, b) => factor * (a.primaryRank - b.primaryRank) || compareSortSecondary(a, b);
+      primaryDictionary = null;
+    }
     // Bottom-up stable merge sort, yielding after a bounded number of comparisons
     // rather than after an entire O(n) merge pass. This is the key to avoiding
     // multi-second UI stalls on large catalogues.
-    const initialRun = 256;
+    const initialRun = 1536;
     for (let start = 0; start < decorated.length; start += initialRun) {
       const run = decorated.slice(start, start + initialRun).sort(compare);
       for (let i = 0; i < run.length; i++) decorated[start + i] = run[i];
-      if ((start + initialRun) % CATALOG_PREPARE_CHUNK === 0) {
+      if (start + initialRun < decorated.length) {
         await catalogTaskCheckpoint(task, false);
         if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
       }
@@ -10799,18 +11027,29 @@
       await catalogTaskCheckpoint(task, false);
     }
     const ordered = new Array(source.length);
+    const titleOrder = key === 'title' && direction === 'asc' && books === catalogDerivedCache.books && books.length >= 4096
+      ? new Uint32Array(source.length) : null;
     for (let start = 0; start < source.length; start += CATALOG_PREPARE_CHUNK) {
       const end = Math.min(start + CATALOG_PREPARE_CHUNK, source.length);
-      for (let i = start; i < end; i += 1) ordered[i] = source[i].book;
+      for (let i = start; i < end; i += 1) {
+        ordered[i] = source[i].book;
+        if (titleOrder) titleOrder[i] = source[i].index;
+      }
       if (end < source.length) await catalogTaskCheckpoint(task, false);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
     }
+    if (titleOrder && current()) {
+      secondarySortOrder = { source: books, repositoryOrder: state.repositoryOrder, positions: titleOrder, secondary: false };
+      scheduleCatalogMemorySync();
+    }
+    diagLog('catalogue_sort_complete', { key, direction, books: books.length, path: 'cooperative-merge', elapsedMs: +(searchDiagNow() - sortStartedAt).toFixed(3) });
     return ordered;
   }
 
-  function appendCatalogGroup(book, groupedMode, result, groups, owned) {
+  function appendCatalogGroup(book, groupedMode, result, groups, owned, knownGroup = null) {
     const special = groupedMode ? authorTitleSetGroup(book) : null;
-    const key = book?._personalFolderGroupKey || (groupedMode ? editionGroupKey(book, special) : '');
+    const key = knownGroup || book?._personalFolderGroupKey || (groupedMode ? editionGroupKey(book, special) : '');
+
     if (!key) { result.push(groupedMode ? book : flatCatalogRow(book)); return; }
     const existing = groups.get(key);
     if (existing) {
@@ -10846,6 +11085,63 @@
     const row = owned.has(book) ? book : { ...book, _editionGroup: [...book._editionGroup] };
     row._repositoryLabels = uniqueRepositoryLabels(row._editionGroup);
     return row;
+  }
+
+  function reusableGroupedView(books) {
+    const previous = unfilteredViewCache;
+    if (state.refreshSettings.showEditions === false || previous.source !== books || !previous.books ||
+        previous.key === unfilteredViewKey()) return null;
+    // All other elements of the key (types, repositories, repository order,
+    // grouping mode) must be identical. Only the sort key/direction may differ.
+    for (const column of columnDefinitions()) for (const direction of ['asc', 'desc']) {
+      if (previous.key === unfilteredViewKey(column.key, direction)) return previous.books;
+    }
+    return null;
+  }
+
+  async function regroupCatalogueFromView(sorted, previous, generation, current, task = null) {
+    if (!previous) return null;
+    if (!task) return runCatalogHeavyTask(`view:regroup:${++catalogHeavySequence}`,
+      owned => regroupCatalogueFromView(sorted, previous, generation, current, owned),
+      { optional: false, priority: 10, isCurrent: current }).catch(error => { if (error?.name === 'AbortError') return null; throw error; });
+    // Only nontrivial groups need a reverse map. Untouched physical singleton
+    // rows already represent themselves and never need normalization again.
+    const groupedMembers = new Map();
+    let physicalCount = 0, groupMemberCount = 0;
+    for (let i = 0; i < previous.length; i++) {
+      const row = previous[i], members = row?._editionGroup;
+      if (members?.length) {
+        physicalCount += members.length;
+        for (const member of members) {
+          if (groupedMembers.has(member)) return null;
+          groupedMembers.set(member, row);
+          if (++groupMemberCount % 3072 === 0) { await catalogTaskCheckpoint(task, false); if (!current()) return null; }
+        }
+      } else physicalCount++;
+      if ((i + 1) % 8192 === 0) { await catalogTaskCheckpoint(task, false); if (!current()) return null; }
+    }
+    if (physicalCount !== sorted.length) return null;
+    task.accountMemory?.(groupMemberCount * 100 + sorted.length * 8);
+    const result = [], groups = new Map(), owned = new WeakSet();
+    let found = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      const book = sorted[i], group = groupedMembers.get(book);
+      if (!group) result.push(book);
+      else {
+        found++;
+        if (group._editionGroup.length === 1) result.push(group);
+        else appendCatalogGroup(book, true, result, groups, owned, group);
+      }
+      if ((i + 1) % 3072 === 0) { await catalogTaskCheckpoint(task, false); if (!current()) return null; }
+    }
+    if (found !== groupMemberCount || !current()) return null;
+    // Only newly constructed groups need their repository labels finalized.
+    let finalized = 0;
+    for (const entry of groups.values()) {
+      result[entry.index] = finalizeCatalogGroup(result[entry.index], owned);
+      if (++finalized % 768 === 0) { await catalogTaskCheckpoint(task, false); if (!current()) return null; }
+    }
+    return result;
   }
 
   async function groupCatalogEditionsAsync(sorted, generation, isCurrent = () => true, task = null) {
@@ -10944,22 +11240,27 @@
         console.info('[book-catalog perf] restored complete persisted catalogue view', { books: allBooks.length, rows: restored.length });
         return;
       }
-      const visible = [];
-      const selectedTypes = getSelectedBookTypesSet();
-      for (let start = 0; start < allBooks.length; start += CATALOG_PREPARE_CHUNK) {
+      const selectedTypes = getSelectedBookTypesSet(), hidden = ensureHiddenRepositoriesSet();
+      const visible = !selectedTypes.size && !hidden.size ? allBooks : [];
+      if (visible !== allBooks) for (let start = 0; start < allBooks.length; start += CATALOG_PREPARE_CHUNK) {
         const end = Math.min(start + CATALOG_PREPARE_CHUNK, allBooks.length);
         for (let i = start; i < end; i += 1) {
           const book = allBooks[i];
-          if (repositoryIsVisible(book) && (!selectedTypes.size || selectedTypes.has(book.type))) visible.push(book);
+          if ((!hidden.size || repositoryIsVisible(book, hidden)) && (!selectedTypes.size || selectedTypes.has(book.type))) visible.push(book);
         }
         if (end < allBooks.length) await yieldCatalogThread();
         if (!stillCurrent()) return;
       }
+      const reusable = reusableGroupedView(allBooks);
       const sorted = await sortCatalogAsync(visible, state.sortKey, state.sortDirection, generation, stillCurrent);
       if (!sorted || !stillCurrent()) return;
-      const grouped = await groupCatalogEditionsAsync(sorted, generation, stillCurrent);
+      const regrouped = reusable ? await regroupCatalogueFromView(sorted, reusable, generation, stillCurrent) : null;
+      if (!stillCurrent()) return;
+      const grouped = regrouped || await groupCatalogEditionsAsync(sorted, generation, stillCurrent);
       if (!grouped || !stillCurrent()) return;
-      const availableKeys = await columnDataKeysAsync(allBooks, stillCurrent);
+      const visibleKey = [...state.hiddenRepositories].sort().join('\u001f');
+      const availableKeys = activeColumnsCache.source === allBooks && activeColumnsCache.visibleKey === visibleKey && activeColumnsCache.availableKeys
+        ? activeColumnsCache.availableKeys : await columnDataKeysAsync(allBooks, stillCurrent);
       if (!availableKeys || !stillCurrent()) return;
       unfilteredViewCache = { source: allBooks, key: viewKey, books: grouped }; scheduleCatalogMemorySync();
       const columns = columnsWithData(availableKeys);
@@ -11470,7 +11771,7 @@
       const value = visibleColumnValue(book, column.key);
       const className = column.key === 'title' ? 'book-title' : (column.key === 'repository' ? 'source-label' : 'catalog-value');
       const cell = node('div', className);
-      if (value) cell.title = String(value);
+      if (value && !['author', 'subject', 'additionalSubjects'].includes(column.key)) cell.title = String(value);
       if (column.key === 'repository' && value) {
         const repositoryNames = String(value).split(/\n/).map(name => name.trim()).filter(Boolean);
         cell.title = repositoryNames.join('\\n');
@@ -13767,8 +14068,12 @@
     return extension === 'txt' || extension === 'html' || extension === 'htm' ? 'text' : extension;
   }
   function changeSort(key) {
+    const source = combinedBooks(), previous = unfilteredViewCache;
     if (state.sortKey === key) state.sortDirection = state.sortDirection === 'asc' ? 'desc' : 'asc';
     else { state.sortKey = key; state.sortDirection = 'asc'; }
+    const next = takeRecentSortView(source, unfilteredViewKey());
+    if (previous.source === source && previous.key !== unfilteredViewKey()) rememberSortView(previous, source);
+    if (next) { unfilteredViewCache = next; scheduleCatalogMemorySync(); }
     document.querySelectorAll('[data-sort-key]').forEach(button => {
       const active = button.dataset.sortKey === state.sortKey;
       button.classList.toggle('active', active);
@@ -13776,7 +14081,8 @@
       else delete button.dataset.direction;
       button.setAttribute('aria-sort', active ? (state.sortDirection === 'asc' ? 'ascending' : 'descending') : 'none');
     });
-    render();
+    if (searchInProgress && appliedSearchQuery.trim()) runPendingSearch(appliedSearchQuery);
+    else render();
     persistSortPreference();
   }
   function beginColumnDrag(event, key) {
@@ -13862,14 +14168,17 @@
     return a.rank - b.rank || (a.label === b.label ? 0 : naturalCollator.compare(a.label, b.label));
   }
 
-  function decorateCatalogSortRow(book, index, key, title = catalogSortTitle(book), repositoryMemo = null) {
-    const primary = key === 'title' ? title : sortValue(book, key);
+  function decorateCatalogSortRow(book, index, key, title = catalogSortTitle(book), repositoryMemo = null, direct = false) {
+    const repositorySort = repositoryMemo && !book?._editionGroup?.length
+      ? physicalRepositorySortInfo(book, repositoryMemo) : repositorySortInfo(book);
+    const primary = key === 'title' ? title : !direct ? sortValue(book, key) : key === 'repository'
+      ? (repositorySort.rank !== Number.MAX_SAFE_INTEGER ? `\u0000${String(repositorySort.rank).padStart(6, '0')}` : `\u0001${repositorySort.firstLabel}`)
+      : columnValue(book, key);
     const identity = clean(book.bookUid || book.uid || book.id);
     const titleBucket = languageSortBucket(title);
     return { book, index, primary, title, identity, titleBucket,
       primaryBucket: key === 'title' ? titleBucket : languageSortBucket(primary),
-      identityBucket: languageSortBucket(identity), repositorySort: repositoryMemo && !book?._editionGroup?.length
-        ? physicalRepositorySortInfo(book, repositoryMemo) : repositorySortInfo(book) };
+      identityBucket: languageSortBucket(identity), repositorySort };
   }
 
   function physicalRepositorySortInfo(book, memo) {
@@ -13882,9 +14191,15 @@
     return info;
   }
 
+  function compareSortPrimary(a, b) {
+    return a.primaryBucket - b.primaryBucket || (a.primary === b.primary ? 0 : naturalCollator.compare(a.primary, b.primary));
+  }
   function compareDecoratedCatalogRows(a, b, factor) {
-    const primary = a.primaryBucket - b.primaryBucket || (a.primary === b.primary ? 0 : naturalCollator.compare(a.primary, b.primary));
+    const primary = compareSortPrimary(a, b);
     if (primary) return factor * primary;
+    return compareSortSecondary(a, b);
+  }
+  function compareSortSecondary(a, b) {
     const repository = compareRepositorySortInfo(a.repositorySort, b.repositorySort);
     if (repository) return repository;
     return a.titleBucket - b.titleBucket || (a.title === b.title ? 0 : naturalCollator.compare(a.title, b.title)) ||
@@ -13923,6 +14238,7 @@
     return specific.length ? specific : topics;
   }
   function setBookHoverDetails(target, book, kind, fallback) {
+    target.title = ''; // suppress inherited native browser tooltip; only the themed tooltip is wanted
     target.dataset.hoverTooltip = fallback || '';
     bookHoverDetails.set(target, { book, kind });
   }

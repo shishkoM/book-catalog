@@ -583,3 +583,94 @@ test('all shipped modals are labelled by a real title and have reachable content
   assert.match(rule('.personal-folder-selected-actions'), /flex-wrap:wrap/);
   assert.match(rule('\n.search-tools'), /flex-wrap: wrap/);
 });
+
+test('themed authors and topics suppress inherited native tooltips in every row', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'script.js'), 'utf8');
+  assert.match(source, /if \(value && !\['author', 'subject', 'additionalSubjects'\]\.includes\(column\.key\)\) cell\.title/);
+  assert.match(source, /function setBookHoverDetails\(target, book, kind, fallback\) \{\s*target\.title = ''/);
+});
+
+test('compact secondary sort exactly preserves all tie breakers, directions and snapshot invalidation', async () => {
+  const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+  const c = loadSearchRuntime({ extraExports: 'sortCatalogAsync,matchingTitlePositions,catalogHeavyScheduler,rememberSortView,takeRecentSortView,choosePhysicalMatchHistory,rememberPhysicalMatches,regroupCatalogueFromView,reusableGroupedView,clearSecondarySortOrder,unfilteredViewStorageKey,setPersistedTitle(record) { persistedUnfilteredView = record; },' });
+  try {
+    const titles = ['ספר 2','ספר 10','אָב','אב','ABC','abc','','123','ספר-2'];
+    const authors = ['אבי','אָבי','English','english','','123','מחבר 2','מחבר 10'];
+    const repos = ['מאגר 2','מאגר 10','מאגר-2','HebrewBooks','אוצריא'];
+    const input = Array.from({length: 5500}, (_, i) => ({
+      id: String(i), uid: 'id'+(i%31), title: titles[i%titles.length], author: authors[i%authors.length],
+      repository: repos[i%repos.length], catalogSource: 'manual', topics: ['הלכה, מוסר','מוסר','', 'הלכה'][i%4],
+      type: i%2?'text':'pdf', printingYear: String(1800+i%244)
+    }));
+    const books = c.setBooks(input);
+    c.state.repositoryOrder = ['אוצריא','מאגר 10'];
+    await c.sortCatalogAsync(books, 'title', 'asc', null);
+    assert.ok(c.matchingTitlePositions(books));
+    for (const key of ['author','repository','subject','additionalSubjects','type','printingYear']) {
+      for (const direction of ['asc','desc']) {
+        const actual = await c.sortCatalogAsync(books, key, direction, null);
+        const expected = c.sortBookList(books, key, direction);
+        assert.equal(actual.length, books.length);
+        for (let i=0;i<actual.length;i++) assert.equal(actual[i], expected[i], key+' '+direction+' '+i);
+      }
+    }
+    // A cold restart can derive the same vector from the persisted ascending
+    // title order instead of building the title sort again.
+    const ord = c.sortBookList(books, 'title', 'asc'), pos = new Map(books.map((item,i) => [item,i]));
+    c.clearSecondarySortOrder();
+    c.setPersistedTitle({ ...c.indexSnapshotMetadata(books), version: 6,
+      viewKey: c.unfilteredViewStorageKey(c.unfilteredViewKey('title','asc')),
+      sortedPositions: Uint32Array.from(ord, item => pos.get(item)) });
+    c.state.sortKey = 'author';
+    assert.ok(c.matchingTitlePositions(books));
+    const restoredSort = await c.sortCatalogAsync(books, 'author', 'desc', null);
+    assert.deepEqual(plain(restoredSort), plain(c.sortBookList(books, 'author','desc')));
+    c.setPersistedTitle(null);
+    const previous = c.groupCatalogEditions(ord);
+    c.state.refreshSettings.showEditions = true;
+    c.state.sortKey = 'title'; c.state.sortDirection = 'asc';
+    c.setBase(books, previous);
+    c.state.sortKey = 'author';
+    const reusable = c.reusableGroupedView(books);
+    assert.equal(reusable, previous);
+    const sorted = await c.sortCatalogAsync(books, 'author', 'asc', null);
+    const regrouped = await c.regroupCatalogueFromView(sorted, reusable, null, () => true);
+    assert.deepEqual(plain(regrouped), plain(c.groupCatalogEditions(sorted)));
+    c.setTypes(['pdf']);
+    assert.equal(c.reusableGroupedView(books), null);
+    c.setTypes([]);
+    const view = { source: books, key: 'cached-column', books };
+    c.rememberSortView(view, books);
+    assert.equal(c.takeRecentSortView(books, 'cached-column'), view);
+    c.rememberSortView(view, books);
+    c.state.sortKey = 'title';
+    const query = c.parseAdvancedQuery('מחבר');
+    const history = c.choosePhysicalMatchHistory(books, query, c.unfilteredViewKey());
+    c.rememberPhysicalMatches(books, c.unfilteredViewKey(), query, history.signature, new Uint32Array([1,3]));
+    c.state.sortKey = 'author';
+    assert.ok(c.choosePhysicalMatchHistory(books, query, c.unfilteredViewKey()).exact);
+    c.setTypes(['pdf']);
+    assert.equal(c.choosePhysicalMatchHistory(books, query, c.unfilteredViewKey()).exact, false);
+    c.state.repositoryOrder = ['מאגר 2'];
+    assert.equal(c.matchingTitlePositions(books), null);
+    c.invalidateCatalogDerivedData();
+    assert.equal(c.takeRecentSortView(books, 'cached-column'), null);
+  } finally { c.catalogHeavyScheduler.dispose(); }
+});
+
+test('large distinct-author dictionary uses cooperative exact order beyond 8192 values', async () => {
+  const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+  const c = loadSearchRuntime({ extraExports: 'sortCatalogAsync,catalogHeavyScheduler,' });
+  try {
+    const n = 12000, books = c.setBooks(Array.from({length:n}, (_,i) => ({
+      id:String(i), title:'ספר '+(n-i), author:'מחבר '+(i*17%n), catalogSource:'manual', repository:'אוצריא'
+    })));
+    await c.sortCatalogAsync(books, 'title', 'asc', null);
+    for (const direction of ['asc','desc']) {
+      const result = await c.sortCatalogAsync(books,'author',direction,null);
+      const expected = c.sortBookList(books,'author',direction);
+      assert.equal(result.length,n);
+      assert.ok(result.every((item,i)=>item===expected[i]));
+    }
+  } finally { c.catalogHeavyScheduler.dispose(); }
+});
