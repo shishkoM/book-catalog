@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 277;
+  const BUILD_TRACKING_ID = 278;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -3355,7 +3355,7 @@
         { optional: true, priority: 100, memoryPins: ['view:base','index:large-search'], isCurrent: current });
     } catch (error) { if (error?.name !== 'AbortError') throw error; }
   }
-  function* largeMaskCandidates(books, query, scratch) {
+  function* largeMaskCandidates(books, query, scratch, seed = null) {
     if (largeSearchMasks.source !== books || !largeSearchMasks.fields.size) return null;
     catalogMemoryBudget.touch('index:large-search');
     const conditions = [], proved = new Set();
@@ -3389,8 +3389,29 @@
       }
     }
     if (!conditions.length && !hasGrams) return null;
-    const out = scratch.take(books.length), data = largeSearchMasks.grams;
+    const out = scratch.take(seed?.length ?? books.length), data = largeSearchMasks.grams;
     let count = 0;
+    if (seed) {
+      // Test only exact previous matches, already ordered by physical position.
+      // Avoid scanning the entire catalogue and allocating/intersecting another posting.
+      for (let start = 0; start < seed.length; start += 8192) {
+        const end = Math.min(start + 8192, seed.length);
+        nextSeed: for (let k = start; k < end; k++) {
+          const i = seed[k];
+          for (let j = 0; j < conditions.length; j++) {
+            const [values, mask] = conditions[j], value = values[i];
+            if (typeof mask === 'number' ? ((value & mask) >>> 0) !== mask : !mask[value]) continue nextSeed;
+          }
+          if (hasGrams) {
+            const p = i * LARGE_GRAM_WORDS;
+            for (let j = 0; j < LARGE_GRAM_WORDS; j++) if (((data[p+j] & grams[j]) >>> 0) !== grams[j]) continue nextSeed;
+          }
+          out[count++] = i;
+        }
+        if (end < seed.length) yield;
+      }
+      return { positions: out.subarray(0, count), proved, seeded: true };
+    }
     for (let start = 0; start < books.length; start += 8192) {
       const end = Math.min(start + 8192, books.length);
       if (conditions.length === 1 && !hasGrams) {
@@ -3470,7 +3491,7 @@
     const singletons = state.refreshSettings.showEditions === false && lookup.members.length === base.length;
     const clause = query.clauses[0];
     if (clause.kind !== 'text' && clause.kind !== 'field') return null;
-    if (!singletons && clause.kind === 'field' && ['repository', 'type'].includes(clause.field)) return null;
+    const strict = clause.kind === 'field' && ['repository', 'type'].includes(clause.field);
     if (clause.kind === 'field' && (state.refreshSettings.indexes?.fieldSearch === false ||
         clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) return null;
     const column = largeSearchMasks.fields.get(clause.kind === 'text' ? '*' : clause.field);
@@ -3498,17 +3519,31 @@
       querySharedRowsMemory.set(base, { token: catalogViewMemoryToken(base), bytes: 256 });
       return { rows: base, grouped: true, prioritized: true, candidateCount: lookup.members.length, matchCount: lookup.members.length, membership: 'direct-compact' };
     }
-    let physicalMatches = 0, work = 0;
+    let physicalMatches = 0, work = 0, newRowBytes = 0;
     if (!singletons) {
       for (let i = 0; i < base.length; i++) {
         const start = lookup.offsets[i], end = lookup.offsets[i + 1];
-        let matched = false;
+        let matched = 0;
         for (let j = start; j < end; j++) {
           const p = members[j];
-          if (codes ? accepted[codes[p]] : ((column[p] & mask) >>> 0) === mask) { matched = true; physicalMatches++; }
+          if (codes ? accepted[codes[p]] : ((column[p] & mask) >>> 0) === mask) { matched++; physicalMatches++; }
           if ((++work & 8191) === 0) yield;
         }
         if (matched) {
+          if (strict && matched !== end - start) {
+            const selected = [], labels = new Set();
+            for (let j = start; j < end; j++) {
+              const p = members[j];
+              if (codes ? accepted[codes[p]] : ((column[p] & mask) >>> 0) === mask) {
+                const book = books[p]; selected.push(book);
+                const label = repositoryKey(book); if (label) labels.add(label);
+              }
+              if ((++work & 1023) === 0) yield;
+            }
+            rows.push({ ...base[i], ...selected[0], _editionGroup: selected, _repositoryLabels: [...labels] });
+            newRowBytes += 768 + selected.length * 8 + labels.size * 8;
+            continue;
+          }
           const starts = first && (end === start + 1 && base[i] === books[members[start]]
             ? first[members[start]] === prefixCode : normalizeText(bookDisplayTitle(base[i])).startsWith(clause.value));
           (starts ? leading : rows).push(base[i]);
@@ -3527,8 +3562,8 @@
       if (end < base.length) yield;
     }
     const result = leading?.length ? (rows.length ? leading.concat(rows) : leading) : rows;
-    const finalRows = !leading?.length && result.length === base.length ? base : result;
-    querySharedRowsMemory.set(finalRows, { token: catalogViewMemoryToken(base), bytes: 256 + (finalRows === base ? 0 : finalRows.length * 8) });
+    const finalRows = !newRowBytes && !leading?.length && result.length === base.length ? base : result;
+    querySharedRowsMemory.set(finalRows, { token: catalogViewMemoryToken(base), bytes: 256 + (finalRows === base ? 0 : finalRows.length * 8 + newRowBytes) });
     return { rows: finalRows, grouped: true, prioritized: true, candidateCount: singletons ? finalRows.length : physicalMatches, matchCount: singletons ? finalRows.length : physicalMatches, membership: 'direct-compact' };
   }
 
@@ -3545,10 +3580,10 @@
     const pending = narrowed ? { clauses: query.clauses.filter(clause =>
       !history.record.clauses.some(previous => clauseImplies(previous, clause))) } : query;
     const compact = !history.exact && useIndexes && state.refreshSettings.indexesEnabled &&
-      state.refreshSettings.indexes?.search !== false ? yield* largeMaskCandidates(books, pending, scratch) : null;
+      state.refreshSettings.indexes?.search !== false ? yield* largeMaskCandidates(books, pending, scratch, narrowed ? history.record.positions : null) : null;
     let candidates = history.exact ? history.record.positions : compact ? compact.positions : yield* numericSearchCandidatePositions(books, pending, scratch, useIndexes);
     const indexedCandidates = !history.exact && !compact && candidates !== null;
-    if (narrowed) {
+    if (narrowed && !compact?.seeded) {
       if (candidates) {
         const prior = candidates;
         candidates = yield* BookCatalogQuery.intersect([history.record.positions, prior], scratch);
@@ -3589,13 +3624,14 @@
     const remaining = repoClauses.length ? { clauses: residual.clauses.filter(clause => !repoClauses.includes(clause)) } : residual;
     const single = remaining.clauses.length === 1 ? remaining.clauses[0] : null;
     const remainingWords = single?.kind === 'text' ? searchClauseWords(single) : null;
-    const remainingMatcher = count >= 20000 && remainingWords?.length === 1 ? compileRawWordMatcher(remainingWords[0]) : null;
+    const fastVerify = count >= (compact ? 1000 : 20000);
+    const remainingMatcher = fastVerify && remainingWords?.length === 1 ? compileRawWordMatcher(remainingWords[0]) : null;
     const verifyRest = !remaining.clauses.length ? () => true :
       remainingMatcher ? createBroadWordVerifier(remainingMatcher, remainingWords[0]) :
-      (count >= 20000 && single?.kind === 'field' ? createSingleFieldWordVerifier(single) : null) ||
+      (fastVerify && single?.kind === 'field' ? createSingleFieldWordVerifier(single) : null) ||
       (book => matchesAdvancedQuery(book, remaining));
     const verifyRepo = repoClauses.length ? createRepositoryVerifier(repoClauses) : null;
-    const dictionaryProof = compact && count >= 10000 && remainingWords?.length ? yield* largeDictionaryTextProof(books, remainingWords) : null;
+    const dictionaryProof = compact && count >= 1000 && remainingWords?.length ? yield* largeDictionaryTextProof(books, remainingWords) : null;
     const verify = (book, position) => (!verifyRepo || verifyRepo(book)) &&
       (dictionaryProof?.(position) || verifyRest(book));
     let matches, matched = 0, deadline = searchDiagNow() + 8;

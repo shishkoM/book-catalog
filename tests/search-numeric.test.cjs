@@ -324,7 +324,7 @@ test('direct compact results preserve sorted rows, edition groups, visibility an
   const c=loadSearchRuntime({extraExports:'ensureLargeSearchMasks, directCompactSearchRows, prepareExactSearchResults, catalogHeavyScheduler, liveSearchDelay,'});
   c.state.refreshSettings.indexesEnabled=true;
   const fixture=generateFixture({count:1500,seed:1122});
-  const queries=['א','ש','3','מחבר:רבי','נושא:ת','שם:ש','מאגר:אוצר','סוג:pdf','הלכה','שערי הלכה'];
+  const queries=['א','ש','3','מחבר:רבי','נושא:ת','שם:ש','מאגר:אוצר','מאגר:בדיקה א','מאגר:בדיקה א,בא','סוג:pdf','הלכה','שערי הלכה'];
   for(const grouped of [false,true]) {
     c.state.refreshSettings.showEditions=grouped;
     let books=c.setBooks(fixture.map(b=>({...b})));
@@ -343,7 +343,29 @@ test('direct compact results preserve sorted rows, edition groups, visibility an
     const direct=Q.runSync(c.directCompactSearchRows(books,c.parseAdvancedQuery('א'),c.unfilteredViewKey(),true));
     assert.equal(direct.membership,'direct-compact');
     assert.equal(JSON.stringify(direct.rows),expected.get('א'));
+    const provider=Q.runSync(c.directCompactSearchRows(books,c.parseAdvancedQuery('מאגר:בדיקה א'),c.unfilteredViewKey(),true));
+    assert.equal(provider.membership,'direct-compact');
+    assert.equal(JSON.stringify(provider.rows),expected.get('מאגר:בדיקה א'));
     for(const q of queries) assert.equal(JSON.stringify(await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:true})),expected.get(q),q);
   }
   c.catalogHeavyScheduler.dispose();
+});
+
+test('seeded compact candidate scan matches full posting intersection and never mutates prior matches', async () => {
+  const c=loadSearchRuntime({extraExports:'ensureLargeSearchMasks, largeMaskCandidates, catalogHeavyScheduler,'});
+  c.state.refreshSettings.indexesEnabled=true;
+  const books=c.setBooks(generateFixture({count:3000,seed:42}));
+  await c.ensureLargeSearchMasks(books,0);
+  const scratch=Q.createScratchPool().session();
+  try {
+    const seed=Uint32Array.from({length:1000},(_,i)=>i*3), copy=seed.slice();
+    for(const q of ['א','אב','מחבר:יעקב','מאגר:בדיקה א','נושא:ת,א','שם:שערי']) {
+      const full=Q.runSync(c.largeMaskCandidates(books,c.parseAdvancedQuery(q),scratch));
+      const narrowed=Q.runSync(c.largeMaskCandidates(books,c.parseAdvancedQuery(q),scratch,seed));
+      const accepted=new Set(full.positions);
+      assert.deepEqual(Array.from(narrowed.positions),Array.from(seed).filter(p=>accepted.has(p)),q);
+      assert.deepEqual(seed,copy);
+      scratch.release(full.positions);scratch.release(narrowed.positions);
+    }
+  } finally {scratch.close();c.catalogHeavyScheduler.dispose();}
 });
