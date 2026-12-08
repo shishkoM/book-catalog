@@ -53,7 +53,9 @@ html, body { min-height: 100%; overflow-x: hidden; overflow-x: clip; }
 body { margin: 0; background: var(--surface-panel); color: var(--color-on-surface); font-family: var(--font-ui); font-size: var(--text-body-sm); line-height: var(--line-height); }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
-.topbar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; gap: 1rem; height: var(--top-bar-height); min-height: var(--top-bar-height); max-height: var(--top-bar-height); box-sizing: border-box; padding: 0 1rem; background: var(--surface-top-bar); border-bottom: 0.0625rem solid var(--surface-region-border); overflow: hidden; }
+/* Root stacking order: rows < column header (including fixed) < filters < top bar.
+   A dropdown cannot escape its sticky parent stacking context. */
+.topbar { position: sticky; top: 0; z-index: 30; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; gap: 1rem; height: var(--top-bar-height); min-height: var(--top-bar-height); max-height: var(--top-bar-height); box-sizing: border-box; padding: 0 1rem; background: var(--surface-top-bar); border-bottom: 0.0625rem solid var(--surface-region-border); overflow: hidden; }
 h1, h2, p { margin: 0; }
 .topbar h1 { color: var(--color-on-surface); font-size: var(--text-section); font-weight: 600; white-space: nowrap; }
 .topbar .summary { color: var(--color-on-surface-variant); font-size: var(--text-meta); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: min(42rem, 48vw); }
@@ -65,7 +67,7 @@ h1, h2, p { margin: 0; }
 .zoom-controls .zoom-value:focus { border-color: transparent; }
 .zoom-reset { min-height: 2rem; padding: 0 0.55rem; color: var(--color-primary); background: transparent; border: 0; border-inline-start: 0.0625rem solid var(--color-outline-variant); }
 main { width: min(90rem, 100%); margin: auto; padding: 1rem; }
-.filters { position: sticky; top: var(--topbar-height, 56px); z-index: 6; display: grid; grid-template-columns: minmax(15rem, 2fr) minmax(8rem, 1fr) auto; align-items: end; gap: 0.75rem; margin-bottom: 1rem; padding: 0.55rem 0; background: var(--surface-panel); border-bottom: 1px solid var(--color-outline-variant); }
+.filters { position: sticky; top: var(--topbar-height, 56px); z-index: 25; display: grid; grid-template-columns: minmax(15rem, 2fr) minmax(8rem, 1fr) auto; align-items: end; gap: 0.75rem; margin-bottom: 1rem; padding: 0.55rem 0; background: var(--surface-panel); border-bottom: 1px solid var(--color-outline-variant); }
 .type-filter { display: grid; gap: .3rem; min-width: 0; }
 .type-filter > span { color: var(--color-on-surface-variant); font-size: .78em; }
 .type-filter-dropdown { position: relative; min-width: 0; }

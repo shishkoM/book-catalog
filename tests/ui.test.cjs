@@ -540,3 +540,19 @@ test('startup phase summaries survive disabled detailed diagnostics without coll
   assert.equal(phases[0].readMs,30);
   assert.equal('query' in phases[0],false);
 });
+
+test('type filter popup stays above the pinned catalog header and top bar stays highest', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'style.css'), 'utf8');
+  const layer = selector => {
+    const rule = css.split(selector + ' {')[1]?.split('}')[0];
+    assert.ok(rule, 'missing style for ' + selector);
+    const match = rule.match(/z-index:\s*(\d+)/);
+    assert.ok(match, 'missing z-index for ' + selector);
+    return Number(match[1]);
+  };
+  // The options have their own z-index but are confined to the sticky
+  // filters stacking context, so the parent's layer must win.
+  assert.ok(layer('.filters') > layer('.catalog-header-viewport.pinned'));
+  assert.ok(layer('.filters') > layer('.catalog-header-viewport'));
+  assert.ok(layer('.topbar') > layer('.filters'));
+});

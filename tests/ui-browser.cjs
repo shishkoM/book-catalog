@@ -32,6 +32,43 @@ function args() {
     assert.ok((await page.evaluate(() => __catalogTest.snapshot())).mounted < 150);
     report.checks.push('real DOM bounded at startup; RTL');
 
+    // Reproduce the exact overlap from the reported narrow-window bug.
+    // Force the same fixed header geometry as the layout scheduler during an
+    // overlap, then verify the first checkbox actually receives pointer hits.
+    for (const width of [1280, 440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await frame(page);
+      await page.locator('#typeFilterButton').click();
+      const overlap = await page.evaluate(() => {
+        const popup = document.getElementById('typeFilterOptions');
+        const header = document.getElementById('catalogHeaderViewport');
+        const checkbox = popup.querySelector('input[type="checkbox"]');
+        const bounds = checkbox.getBoundingClientRect();
+        const previousStyle = header.getAttribute('style');
+        const wasPinned = header.classList.contains('pinned');
+        try {
+          header.classList.add('pinned');
+          header.style.top = bounds.top + 'px';
+          header.style.left = '0px';
+          header.style.width = innerWidth + 'px';
+          const x = bounds.left + bounds.width / 2, y = bounds.top + bounds.height / 2;
+          const headerBounds = header.getBoundingClientRect();
+          return { overlapping: x >= headerBounds.left && x <= headerBounds.right && y >= headerBounds.top && y <= headerBounds.bottom,
+            checkboxReceivesHit: document.elementFromPoint(x, y) === checkbox };
+        } finally {
+          header.classList.toggle('pinned', wasPinned);
+          if (previousStyle === null) header.removeAttribute('style');
+          else header.setAttribute('style', previousStyle);
+        }
+      });
+      assert.deepEqual(overlap, { overlapping: true, checkboxReceivesHit: true });
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('#typeFilterOptions').isVisible(), false);
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await frame(page);
+    report.checks.push('type filter receives pointer hits above fixed catalog header at desktop and narrow widths');
+
     // The index-size status can be longer than the dialog width (especially
     // with incomplete column indexes). Its refresh button must remain visible
     // at narrow widths and with long Hebrew status text.
