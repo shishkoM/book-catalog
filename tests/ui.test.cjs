@@ -14,7 +14,8 @@ function loadUi(overrides = {}) {
   source = source.replace(/\}\)\(\);\s*$/, `
     globalThis.ui = {
       state, el, splitTopics, groupCatalogEditions, groupCatalogEditionsAsync,
-      toggleSearchDiagnostics, updateSearchDiagnosticsPanel, diagLog,
+      toggleSearchDiagnostics, updateSearchDiagnosticsPanel, diagLog, applyTheme,
+      startupPhases() { return catalogueStartupMetrics.phases.slice(); },
       setDiagnosticMetrics(values) { Object.assign(searchDiagnostics, values); updateSearchDiagnosticsPanel(); },
       diagnosticStats() { return { ...diagBuffer.stats(), enabled: detailedDiagnosticsEnabled }; },
       sortBookList, sortCatalogAsync, sortBookListAsyncForIndex, sortValue,
@@ -509,4 +510,33 @@ test('styled diagnostic panel preserves opt-in collection, live measurements, co
   assert.equal(counters.get('searches').textContent,'3');
   assert.equal(appended.length,1);
   assert.equal(ui.diagnosticStats().enabled,true);
+});
+
+test('host theme applies surface, density and UI font, resets missing roles independently of reading font size', () => {
+  const props=new Map(), style={setProperty(k,v){props.set(k,v)},removeProperty(k){props.delete(k)}};
+  const ui=loadUi({document:{addEventListener(){},querySelector(){return null;},documentElement:{style},body:{classList:{toggle(){}}}}});
+  ui.applyTheme({mode:'dark',colorScheme:{primary:'#abc',surface:'#111'},surfaces:{panel:'#222',card:'#333',regionBorder:null},radius:8,density:{topBarHeight:44,fieldHeight:36},typography:{uiFont:'Segoe UI, sans-serif',fontSize:32,lineHeight:2}});
+  assert.equal(props.get('--font-ui'),'Segoe UI, sans-serif');
+  assert.equal(props.get('--surface-panel'),'#222');
+  assert.equal(props.get('--surface-region-border'),'transparent');
+  assert.equal(props.get('--top-bar-height'),'44px');
+  assert.equal(props.get('--font-size-reading'),'32px');
+  assert.equal(props.has('--font-size-base'),false);
+  assert.equal(style.colorScheme,'dark');
+  ui.applyTheme({mode:'light',colorScheme:{primary:'#123'},typography:{uiFontFamily:'Rubik',fontSize:18}});
+  assert.equal(props.has('--surface-panel'),false);
+  assert.equal(props.has('--top-bar-height'),false);
+  assert.equal(props.has('--surface-region-border'),false);
+  assert.equal(style.colorScheme,'light');
+});
+test('startup phase summaries survive disabled detailed diagnostics without collecting query content', () => {
+  const ui=loadUi();
+  ui.diagLog('catalogue_cache_read_complete',{elapsedMs:42,readMs:30,ingestMs:12,query:'private'});
+  ui.diagLog('search_start',{query:'private'});
+  assert.equal(ui.diagnosticStats().entries,0);
+  const phases=plain(ui.startupPhases());
+  assert.equal(phases.length,1);
+  assert.equal(phases[0].elapsedMs,42);
+  assert.equal(phases[0].readMs,30);
+  assert.equal('query' in phases[0],false);
 });

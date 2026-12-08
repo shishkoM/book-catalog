@@ -324,7 +324,7 @@ test('direct compact results preserve sorted rows, edition groups, visibility an
   const c=loadSearchRuntime({extraExports:'ensureLargeSearchMasks, directCompactSearchRows, prepareExactSearchResults, catalogHeavyScheduler, liveSearchDelay,'});
   c.state.refreshSettings.indexesEnabled=true;
   const fixture=generateFixture({count:1500,seed:1122});
-  const queries=['א','ש','3','מחבר:רבי','נושא:ת','שם:ש','מאגר:אוצר','מאגר:בדיקה א','מאגר:בדיקה א,בא','סוג:pdf','הלכה','שערי הלכה'];
+  const queries=['א','ש','3','מחבר:רבי','נושא:ת','שם:ש','מאגר:אוצר','מאגר:בדיקה א','מאגר:בדיקה א,בא','מאגר:בדיקה א,בד','מאגר:בדיקה א,בדיקה','מאגר:בדיקה א,בדיקה א','סוג:pdf,pdf','סוג:pdf','הלכה','שערי הלכה'];
   for(const grouped of [false,true]) {
     c.state.refreshSettings.showEditions=grouped;
     let books=c.setBooks(fixture.map(b=>({...b})));

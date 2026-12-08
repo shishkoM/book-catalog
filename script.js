@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 279;
+  const BUILD_TRACKING_ID = 280;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -266,11 +266,12 @@
   };
   let searchDiagnosticsPanel = null;
   let diagSummaryNodes = null;
+  const diagSummaryValues = Object.create(null);
   let activeSearchLog = null;
   let lastCompletedSearchLogId = null;
   let pendingSearchPaint = null;
   const searchDiagNow = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
-  const catalogueStartupMetrics = { startedAt: searchDiagNow(), firstRowsCommittedMs: null, firstRows: null };
+  const catalogueStartupMetrics = { startedAt: searchDiagNow(), firstRowsCommittedMs: null, firstRows: null, phases: [], initiallyHidden: document.visibilityState === 'hidden' };
   function diagReadLog() {
     return diagBuffer.rows();
   }
@@ -297,6 +298,18 @@
         return;
       }
       diagTypeCounts[type] = (diagTypeCounts[type] || 0) + 1;
+      if ((/^(catalogue_startup_|catalogue_cache_read_complete$|catalogue_view_record_load_complete$|base_view_restore_|catalogue_view_prepare_complete$)/.test(type) &&
+          catalogueStartupMetrics.firstRowsCommittedMs === null) || type === 'catalogue_first_rows_committed') {
+        const phases = catalogueStartupMetrics.phases;
+        if (phases.length < 32) {
+          const data = typeof details === 'function' ? details() : details;
+          const phase = { type, atMs: +(searchDiagNow() - catalogueStartupMetrics.startedAt).toFixed(1), hidden: document.visibilityState === 'hidden' };
+          for (const key of ['elapsedMs','yieldWaitMs','yieldCount','groupingMs','processedRows','status','loaded','reason','mode','source','hostBookCount','catalogueBooks','resultRows','completeSnapshot','preparedViewLoaded','readMs','ingestMs']) {
+            if (typeof data[key] === 'number' || typeof data[key] === 'boolean' || typeof data[key] === 'string') phase[key] = data[key];
+          }
+          phases.push(phase);
+        }
+      }
       if (detailedDiagnosticsEnabled) diagBuffer.push(type, typeof details === 'function' ? details() : details);
       else if (/error|failed|timeout/.test(type)) {
         const value = typeof details === 'function' ? details() : details;
@@ -339,6 +352,8 @@
     // The open panel must not copy the entire diagnostic buffer per event.
     for (const [key, value] of Object.entries(values)) {
       const node = diagSummaryNodes?.[key];
+      if (diagSummaryValues[key] === value) continue;
+      diagSummaryValues[key] = value;
       const text = value.toLocaleString('he-IL');
       if (node && node.textContent !== text) node.textContent = text;
     }
@@ -354,7 +369,7 @@
       work: { scheduler: catalogHeavyScheduler.stats(), caches: catalogMemoryBudget.stats(), largestCacheOwners: catalogMemoryBudget.describe(), sources: catalogProviderStore?.stats() || null },
       requests: { metadata: metadataRequestGate.stats(), database: databaseRequestGate.stats(), responsa: responsaRequestGate.stats() },
       build: { trackingId: BUILD_TRACKING_ID, manifestVersion: PLUGIN_RELEASE_VERSION },
-      startup: { firstRowsCommittedMs: catalogueStartupMetrics.firstRowsCommittedMs, firstRows: catalogueStartupMetrics.firstRows, elapsedSinceStartMs: +(searchDiagNow() - catalogueStartupMetrics.startedAt).toFixed(3) },
+      startup: { firstRowsCommittedMs: catalogueStartupMetrics.firstRowsCommittedMs, firstRows: catalogueStartupMetrics.firstRows, initiallyHidden: catalogueStartupMetrics.initiallyHidden, phases: catalogueStartupMetrics.phases.slice(), elapsedSinceStartMs: +(searchDiagNow() - catalogueStartupMetrics.startedAt).toFixed(3) },
       indexCompatibility: { ...indexReleaseMaintenanceState, pendingKeys: indexReleaseMaintenanceState.pendingKeys.slice(), failures: indexReleaseMaintenanceState.failures.map(item => ({ ...item })) },
       titleIndexRepair: { guardActive: legacyTitleRepairNeeded, sourceTitleLayout: SOURCE_TITLE_LAYOUT, mainLayout: persistedSearchIndexRecord?.sourceTitleLayout ?? null, shortLayout: persistedShortSearchIndexRecord?.sourceTitleLayout ?? null, memorySearchLayout: searchIndexCache.index?.sourceTitleLayout ?? null, titleLayout: fieldSearchIndexCaches.get('title')?.index?.sourceTitleLayout ?? null },
       currentCatalogue: { bookCount: (() => { try { return combinedBooks().length; } catch (_) { return null; } })(), hostBookCount: state.hostBooks?.length ?? null, manualBookCount: state.manualBooks?.length ?? null, showEditions: state.refreshSettings.showEditions !== false, renderedRows: renderedBooks?.length ?? null, selectedTypes: getSelectedBookTypes(), indexesEnabled: Boolean(state.refreshSettings.indexesEnabled), indexSettings: state.refreshSettings.indexes || null, refreshInProgress: Boolean(catalogRefreshInProgress) },
@@ -797,6 +812,7 @@
   let resolvePluginBoot;
   const pluginBootEvent = new Promise(resolve => { resolvePluginBoot = resolve; });
   let lifecycleListenersRegistered = false;
+  const appliedThemeProperties = new Set();
 
   // Register lifecycle listeners as soon as the script is evaluated, not from
   // DOMContentLoaded. Otzaria may emit plugin.boot/plugin.ready before that
@@ -808,6 +824,7 @@
     lifecycleListenersRegistered = true;
     window.Otzaria.on('plugin.boot', (payload) => {
       appBootSeen = true;
+      diagLog('catalogue_startup_boot_received');
       appRunMode = clean(payload?.app?.runMode || payload?.runMode || 'foreground').toLowerCase();
       appBootToken = clean(payload?.sessionId || payload?.session_id || payload?.appSessionId || payload?.bootId || payload?.launchId);
       captureCatalogRestoreBoot(payload);
@@ -818,6 +835,7 @@
     });
     window.Otzaria.on('plugin.ready', (payload) => {
       sdkReady = true;
+      diagLog('catalogue_startup_ready_received');
       applyTheme(payload?.theme);
       if (payload?.connectivity?.isOnline != null) isOnline = payload.connectivity.isOnline === true;
       console.info('[book-catalog perf] plugin.ready received');
@@ -929,6 +947,8 @@
         setCatalogLoadingStatus(false);
         rebuildTypeFilter();
         render();
+        const cachedPreparation = initialCatalogPreparation?.promise;
+        if (cachedPreparation) await cachedPreparation;
       } else {
         setCatalogLoadingStatus(true);
       }
@@ -3609,7 +3629,14 @@
     const selectedTypes = getSelectedBookTypesSet(), hiddenRepositories = ensureHiddenRepositoriesSet();
     const eligible = book => (!hiddenRepositories.size || repositoryIsVisible(book, hiddenRepositories)) && (!selectedTypes.size || selectedTypes.has(book.type));
     const strictGroups = query.clauses.some(clause => clause.kind === 'field' && ['repository', 'type'].includes(clause.field));
-    const direct = yield* directCompactSearchRows(books, query, viewKey, useIndexes);
+    // A global word already contained in a required repository/type value is
+    // logically guaranteed: those same normalized fields are in the haystack.
+    // Keep strict edition filtering but avoid a second catalogue scan.
+    const strictClauses = query.clauses.filter(clause => clause.kind === 'field' && ['repository', 'type'].includes(clause.field));
+    const reduced = strictClauses.length ? query.clauses.filter(clause => clause.kind !== 'text' ||
+      !searchClauseWords(clause).every(word => /^[a-z0-9\u05d0-\u05ea]+$/.test(word) &&
+        strictClauses.some(field => field.value.includes(word)))) : query.clauses;
+    const direct = yield* directCompactSearchRows(books, reduced.length === query.clauses.length ? query : { clauses: reduced }, viewKey, useIndexes);
     if (direct) return direct;
     const history = choosePhysicalMatchHistory(books, query, viewKey);
     // A previous result is an exact, snapshot-bound constraint. Don't rebuild
@@ -4213,9 +4240,11 @@
 
   async function loadCachedHostBooks() {
     const startedAt = searchDiagNow();
-    let status = 'missing';
+    let status = 'missing', readMs = null, ingestMs = null;
     try {
       const { store } = catalogStorageServices(), record = await store.read();
+      readMs = +(searchDiagNow() - startedAt).toFixed(1);
+      const ingestStartedAt = searchDiagNow();
       if (record && Array.isArray(record.books)) {
         hostBooksCacheIsComplete = record.complete === true;
         hostBooksCacheStamp = record.savedAt || null;
@@ -4230,12 +4259,13 @@
         catalogSummaryReady = !record.legacy && record.complete && record.summary?.savedAt === record.savedAt;
         if (!record.legacy) lastCatalogWrites[record.complete ? 'completeCatalog' : 'hostBooks'] = { books, revision: 0 };
         status = 'loaded';
+        ingestMs = +(searchDiagNow() - ingestStartedAt).toFixed(1);
       }
     } catch (error) {
       status = 'error'; console.warn('[book-catalog] catalogue cache read failed', error);
     } finally {
       diagLog('catalogue_cache_read_complete', { status, loaded: status === 'loaded', hostBookCount: state.hostBooks.length,
-        completeSnapshot: hostBooksCacheIsComplete, elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
+        completeSnapshot: hostBooksCacheIsComplete, readMs, ingestMs, elapsedMs: +(searchDiagNow() - startedAt).toFixed(3) });
     }
   }
 
@@ -10584,7 +10614,7 @@
       } else {
         const owner = { source: allBooks, key: initialViewKey, generation };
         initialCatalogPreparation = owner;
-        void renderInitialCatalogAsync(generation, allBooks, initialViewKey).finally(() => {
+        owner.promise = renderInitialCatalogAsync(generation, allBooks, initialViewKey).finally(() => {
           if (initialCatalogPreparation === owner) initialCatalogPreparation = null;
         });
         return;
@@ -12982,18 +13012,32 @@
     }
   }
 
+  // Apply the host's design contract; reading settings must never scale UI controls.
   function applyTheme(theme) {
-    if (!theme?.colorScheme) return;
-    const root = document.documentElement.style; const cs = theme.colorScheme;
-    const roles = { primary: 'primary', onPrimary: 'on-primary', primaryContainer: 'primary-container', onPrimaryContainer: 'on-primary-container', secondary: 'secondary', onSecondary: 'on-secondary', secondaryContainer: 'secondary-container', onSecondaryContainer: 'on-secondary-container', surface: 'surface', onSurface: 'on-surface', onSurfaceVariant: 'on-surface-variant', surfaceContainerLow: 'surface-container-low', surfaceContainerHigh: 'surface-container-high', surfaceContainerHighest: 'surface-container-highest', outline: 'outline', outlineVariant: 'outline-variant', error: 'error', onError: 'on-error' };
-    Object.entries(roles).forEach(([key, css]) => { if (cs[key]) root.setProperty(`--color-${css}`, cs[key]); });
+    if (!theme?.colorScheme?.primary) return;
+    const root = document.documentElement.style;
+    const next = new Map();
+    const set = (key, value) => { if (value != null && value !== '') next.set(key, String(value)); };
+    const px = (key, value) => { if (Number.isFinite(value) && value > 0) set(key, value + 'px'); };
+    const kebab = key => key.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase());
+    for (const [key, value] of Object.entries(theme.colorScheme)) set('--color-' + kebab(key), value);
+    for (const [key, value] of Object.entries(theme.surfaces || {})) set('--surface-' + kebab(key), value);
+    if (theme.surfaces && theme.surfaces.regionBorder == null) set('--surface-region-border', 'transparent');
+    px('--radius', theme.radius);
+    for (const [key, value] of Object.entries(theme.spacing || {})) px('--space-' + key, value);
+    px('--top-bar-height', theme.density?.topBarHeight);
+    px('--field-height', theme.density?.fieldHeight);
+    const t = theme.typography || {};
+    if (t.uiFont) set('--font-ui', t.uiFont);
+    else if (t.uiFontFamily) set('--font-ui', "'" + String(t.uiFontFamily).replaceAll("'", '') + "', system-ui, sans-serif");
+    if (t.fontFamily) set('--font-main', "'" + String(t.fontFamily).replaceAll("'", '') + "', serif");
+    px('--font-size-reading', t.fontSize);
+    set('--line-height-reading', t.lineHeight);
+    for (const key of appliedThemeProperties) if (!next.has(key)) root.removeProperty(key);
+    appliedThemeProperties.clear();
+    for (const [key, value] of next) { root.setProperty(key, value); appliedThemeProperties.add(key); }
+    root.colorScheme = theme.mode === 'dark' ? 'dark' : 'light';
     document.body.classList.toggle('dark-mode', theme.mode === 'dark');
-    if (theme.typography) {
-      if (theme.typography.uiFontFamily) root.setProperty('--font-ui', `'${String(theme.typography.uiFontFamily).replaceAll("'", '')}', system-ui, sans-serif`);
-      if (theme.typography.fontFamily) root.setProperty('--font-main', `'${String(theme.typography.fontFamily).replaceAll("'", '')}', 'David', serif`);
-      if (theme.typography.fontSize) root.setProperty('--font-size-base', `${theme.typography.fontSize}px`);
-      if (theme.typography.lineHeight) root.setProperty('--line-height', String(theme.typography.lineHeight));
-    }
   }
 
   function bookIdentity(book) {
