@@ -14,7 +14,7 @@ function loadUi(overrides = {}) {
   source = source.replace(/\}\)\(\);\s*$/, `
     globalThis.ui = {
       state, el, splitTopics, groupCatalogEditions, groupCatalogEditionsAsync,
-      toggleSearchDiagnostics, updateSearchDiagnosticsPanel, diagLog, applyTheme,
+      toggleSearchDiagnostics, updateSearchDiagnosticsPanel, diagLog, applyTheme, typeFilterPopupPlacement,
       startupPhases() { return catalogueStartupMetrics.phases.slice(); },
       setDiagnosticMetrics(values) { Object.assign(searchDiagnostics, values); updateSearchDiagnosticsPanel(); },
       diagnosticStats() { return { ...diagBuffer.stats(), enabled: detailedDiagnosticsEnabled }; },
@@ -555,4 +555,31 @@ test('type filter popup stays above the pinned catalog header and top bar stays 
   assert.ok(layer('.filters') > layer('.catalog-header-viewport.pinned'));
   assert.ok(layer('.filters') > layer('.catalog-header-viewport'));
   assert.ok(layer('.topbar') > layer('.filters'));
+});
+
+test('type menu fits the available viewport and never opens underneath the toolbar', () => {
+  const ui = loadUi();
+  const placement = (rect, height, bar) => JSON.parse(JSON.stringify(ui.typeFilterPopupPlacement(rect, height, bar)));
+  assert.deepEqual(placement({ top: 100, bottom: 148 }, 900, 56), { opensUp: false, space: 740 });
+  assert.deepEqual(placement({ top: 250, bottom: 298 }, 400, 56), { opensUp: true, space: 182 });
+  assert.deepEqual(placement({ top: 100, bottom: 148 }, 200, 56), { opensUp: false, space: 40 });
+  assert.deepEqual(placement({ top: 10, bottom: 300 }, 200, 56), { opensUp: false, space: 0 });
+});
+
+test('all shipped modals are labelled by a real title and have reachable contents', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'style.css'), 'utf8');
+  const dialogs = [...html.matchAll(/<dialog\b([^>]+)>/g)];
+  assert.equal(dialogs.length, 8);
+  for (const [, attrs] of dialogs) {
+    const title = attrs.match(/aria-labelledby="([^"]+)"/)?.[1];
+    assert.ok(title, attrs);
+    assert.ok(html.includes('<h2 id="' + title + '"'), title);
+  }
+  const rule = selector => css.split(selector + ' {')[1].split('}')[0];
+  assert.match(rule('.export-dialog-content'), /overflow: auto/);
+  assert.doesNotMatch(rule('.details-grid'), /max-height|overflow: hidden/);
+  assert.doesNotMatch(rule('.details-description'), /line-clamp/);
+  assert.match(rule('.personal-folder-selected-actions'), /flex-wrap:wrap/);
+  assert.match(rule('\n.search-tools'), /flex-wrap: wrap/);
 });

@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 281;
+  const BUILD_TRACKING_ID = 282;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -12911,15 +12911,37 @@
   function getSelectedBookTypes() {
     return [...(el.typeFilter?.selectedOptions || [])].map(option => option.value).filter(Boolean).sort(catalogCompare);
   }
+  function typeFilterPopupPlacement(rect, viewportHeight, topbarBottom = 0) {
+    // Reserve the gap and viewport edge; don't place a popup beneath the
+    // higher stacking context of the host-styled toolbar.
+    const below = Math.max(0, viewportHeight - rect.bottom - 12);
+    const above = Math.max(0, rect.top - Math.max(0, topbarBottom) - 12);
+    const opensUp = below < 180 && above > below;
+    return { opensUp, space: Math.max(0, opensUp ? above : below) };
+  }
+  function positionTypeFilterPopup() {
+    if (el.typeFilterOptions.hidden) return;
+    const rect = el.typeFilterButton.getBoundingClientRect();
+    const topbarBottom = document.querySelector('.topbar')?.getBoundingClientRect().bottom || 0;
+    const placement = typeFilterPopupPlacement(rect, window.innerHeight, topbarBottom);
+    el.typeFilterOptions.classList.toggle('opens-up', placement.opensUp);
+    el.typeFilterOptions.style.setProperty('--type-popup-space', placement.space + 'px');
+  }
   function setTypeFilterOpen(open, restoreFocus = false) {
     el.typeFilterOptions.hidden = !open;
     el.typeFilterButton.setAttribute('aria-expanded', String(open));
+    if (open) {
+      hideActionTooltip();
+      hideHoverInfoTooltip();
+      positionTypeFilterPopup();
+    }
     if (!open && restoreFocus) el.typeFilterButton.focus();
   }
   function bindTypeFilterEvents() {
     // Keep the dropdown outside a wrapping label: a click on that label's
     // empty space can otherwise activate its first checkbox.
     listenCatalogUi(el.typeFilterButton, 'click', () => setTypeFilterOpen(el.typeFilterOptions.hidden));
+    listenCatalogUi(window, 'resize', positionTypeFilterPopup, { passive: true });
     listenCatalogUi(el.typeFilterButton, 'keydown', event => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
       event.preventDefault();

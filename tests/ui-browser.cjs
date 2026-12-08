@@ -69,6 +69,35 @@ function args() {
     await frame(page);
     report.checks.push('type filter receives pointer hits above fixed catalog header at desktop and narrow widths');
 
+    // Every actual dialog must fit narrow/short embedded windows. Check
+    // visible title controls and horizontal clipping without calling SDK I/O.
+    for (const viewport of [{ width: 320, height: 480 }, { width: 640, height: 360 }, { width: 1280, height: 900 }]) {
+      await page.setViewportSize(viewport); await frame(page);
+      const issues = await page.evaluate(() => {
+        const failures = [];
+        for (const dialog of document.querySelectorAll('dialog')) {
+          dialog.showModal();
+          try {
+            const rect = dialog.getBoundingClientRect();
+            if (rect.left < -1 || rect.top < -1 || rect.right > innerWidth + 1 || rect.bottom > innerHeight + 1) failures.push(dialog.id + ': outside viewport');
+            const close = dialog.querySelector('.dialog-title-row button');
+            if (close) {
+              const b = close.getBoundingClientRect();
+              if (b.left < rect.left - 1 || b.right > rect.right + 1 || b.bottom > rect.bottom + 1) failures.push(dialog.id + ': close control clipped');
+            }
+            const title = document.getElementById(dialog.getAttribute('aria-labelledby'));
+            if (!title || !title.textContent.trim()) failures.push(dialog.id + ': missing title');
+          } finally { dialog.close(); }
+        }
+        const controls = ['query', 'typeFilterButton', 'clearFilters'].map(id => document.getElementById(id).getBoundingClientRect());
+        if (controls.some(b => b.left < -1 || b.right > innerWidth + 1 || b.width <= 0)) failures.push('filter control clipped');
+        return failures;
+      });
+      assert.deepEqual(issues, [], JSON.stringify(viewport));
+    }
+    await page.setViewportSize({ width: 1280, height: 900 }); await frame(page);
+    report.checks.push('all eight modal shells and filter controls fit narrow, short and desktop viewports');
+
     // The index-size status can be longer than the dialog width (especially
     // with incomplete column indexes). Its refresh button must remain visible
     // at narrow widths and with long Hebrew status text.
