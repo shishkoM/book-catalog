@@ -14,6 +14,9 @@ function loadUi(overrides = {}) {
   source = source.replace(/\}\)\(\);\s*$/, `
     globalThis.ui = {
       state, el, splitTopics, groupCatalogEditions, groupCatalogEditionsAsync,
+      toggleSearchDiagnostics, updateSearchDiagnosticsPanel, diagLog,
+      setDiagnosticMetrics(values) { Object.assign(searchDiagnostics, values); updateSearchDiagnosticsPanel(); },
+      diagnosticStats() { return { ...diagBuffer.stats(), enabled: detailedDiagnosticsEnabled }; },
       sortBookList, sortCatalogAsync, sortBookListAsyncForIndex, sortValue,
       commonEditionValue, commonOrPartialEditionValue, reconcileVirtualRows,
       mountRelatedVirtualList, disposeRelatedBooks,
@@ -456,4 +459,54 @@ test('decorated sort preserves original comparator across languages, equal keys 
     assert.deepEqual(plain(actual), plain(ui.sortBookList(books, key, direction)));
     assert.equal(actual.length, books.length);
   }
+});
+
+test('styled diagnostic panel preserves opt-in collection, live measurements, counters and reopening', () => {
+  const appended = [], controls = new Map(), counters = new Map();
+  const node = key => ({ textContent: '', dataset: { diagStat: key }, listeners: {},
+    addEventListener(type, callback) { this.listeners[type] = callback; } });
+  const panel = {
+    hidden: true, attributes: {},
+    setAttribute(key, value) { this.attributes[key] = value; },
+    querySelector(selector) {
+      if (!controls.has(selector)) controls.set(selector, node(selector));
+      return controls.get(selector);
+    },
+    querySelectorAll(selector) {
+      assert.equal(selector, '[data-diag-stat]');
+      for (const key of ['saved','dropped','scroll','searches','builds','restores','errors']) counters.set(key, node(key));
+      return [...counters.values()];
+    }
+  };
+  const ui = loadUi({document: { addEventListener(){}, querySelector(){return null;},
+    createElement(tag){assert.equal(tag,'section');return panel;},
+    body: {appendChild(value){appended.push(value);}}
+  }});
+  assert.equal(ui.diagnosticStats().enabled, false);
+  ui.toggleSearchDiagnostics();
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.className, 'diagnostics-panel');
+  assert.equal(panel.attributes['aria-labelledby'], 'diagnostics-heading');
+  assert.equal(appended.length, 1);
+  for (const key of ['query','index','filter','render','paint','total','count','enabled','close','export','copy','clear','export-result']) assert.match(panel.innerHTML, new RegExp('data-diag-'+key+'(?:[ >])'));
+  ui.diagLog('search_complete');
+  assert.equal(counters.get('searches').textContent,'1');
+  assert.equal(counters.get('saved').textContent,'0');
+  controls.get('[data-diag-enabled]').listeners.change({target:{checked:true}});
+  ui.diagLog('search_complete');
+  assert.equal(ui.diagnosticStats().entries,1);
+  assert.equal(counters.get('searches').textContent,'2');
+  assert.equal(counters.get('saved').textContent,'1');
+  ui.setDiagnosticMetrics({query:'תורה',indexMs:2,filterMs:10.5,renderMs:1,paintMs:3,totalMs:16.5,resultCount:1234});
+  assert.equal(controls.get('[data-diag-query]').textContent,'תורה');
+  assert.equal(controls.get('[data-diag-total]').textContent,'16.5 ms');
+  assert.equal(controls.get('[data-diag-count]').textContent,'1,234');
+  controls.get('[data-diag-close]').listeners.click();
+  assert.equal(panel.hidden,true);
+  ui.diagLog('search_complete');
+  assert.equal(counters.get('searches').textContent,'2','hidden panel does not update');
+  ui.toggleSearchDiagnostics();
+  assert.equal(counters.get('searches').textContent,'3');
+  assert.equal(appended.length,1);
+  assert.equal(ui.diagnosticStats().enabled,true);
 });

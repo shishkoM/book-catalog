@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 276;
+  const BUILD_TRACKING_ID = 277;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -265,6 +265,7 @@
     renderMs: null, paintMs: null, totalMs: null, resultCount: null, lastUpdatedAt: 0
   };
   let searchDiagnosticsPanel = null;
+  let diagSummaryNodes = null;
   let activeSearchLog = null;
   let lastCompletedSearchLogId = null;
   let pendingSearchPaint = null;
@@ -329,10 +330,18 @@
   }
   function updateDiagLogSummary() {
     if (!searchDiagnosticsPanel || searchDiagnosticsPanel.hidden) return;
-    const rows = diagReadLog();
-    const counts = diagTypeCounts;
-    const target = searchDiagnosticsPanel.querySelector('[data-diag-log-summary]');
-    if (target) target.textContent = `אירועים שמורים: ${rows.length} | הושמטו: ${diagBuffer.stats().dropped} | חלונות גלילה שסוכמו: ${diagAggregates.virtualWindow.count} | חיפושים: ${counts.search_complete || 0} | בניות אינדקס: ${counts.index_build_complete || 0} | שחזורים: ${counts.index_restore_complete || 0} | שגיאות: ${counts.error || 0}`;
+    const stats = diagBuffer.stats(), counts = diagTypeCounts;
+    const values = {
+      saved: stats.entries, dropped: stats.dropped, scroll: diagAggregates.virtualWindow.count,
+      searches: counts.search_complete || 0, builds: counts.index_build_complete || 0,
+      restores: counts.index_restore_complete || 0, errors: counts.error || 0
+    };
+    // The open panel must not copy the entire diagnostic buffer per event.
+    for (const [key, value] of Object.entries(values)) {
+      const node = diagSummaryNodes?.[key];
+      const text = value.toLocaleString('he-IL');
+      if (node && node.textContent !== text) node.textContent = text;
+    }
   }
   async function exportDiagLog() {
     flushDiagLog();
@@ -383,8 +392,61 @@
       searchDiagnosticsPanel.id = 'book-catalog-search-diagnostics';
       searchDiagnosticsPanel.dir = 'rtl';
       searchDiagnosticsPanel.hidden = true;
-      searchDiagnosticsPanel.style.cssText = 'position:fixed;z-index:2147483000;top:16px;left:16px;width:min(520px,calc(100vw - 32px));max-height:85vh;overflow:auto;padding:16px;background:var(--color-surface);color:var(--color-on-surface);border:2px solid var(--color-primary);border-radius:var(--radius-md);box-shadow:0 8px 32px var(--color-shadow);font:13px/1.6 sans-serif;';
-      searchDiagnosticsPanel.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px"><strong>יומן אבחון מלא — חיפוש ואינדקסים</strong><button type="button" data-diag-close style="padding:4px 10px;cursor:pointer">סגירה</button></div><div style="font-size:12px;word-break:break-word;margin-bottom:8px">חיפוש אחרון: <b data-diag-query>—</b></div><div>טעינת/הכנת אינדקס בחיפוש האחרון: <b data-diag-index>טרם נמדד</b></div><div>איתור וסינון: <b data-diag-filter>טרם נמדד</b></div><div>בניית התצוגה: <b data-diag-render>טרם נמדד</b></div><div>המתנה לציור: <b data-diag-paint>טרם נמדד</b></div><div>זמן כולל: <b data-diag-total>טרם נמדד</b></div><div>מספר תוצאות: <b data-diag-count>—</b></div><hr><div data-diag-log-summary style="font-weight:600;margin:8px 0"></div><div style="display:flex;flex-wrap:wrap;gap:6px"><label><input type="checkbox" data-diag-enabled> איסוף אבחון מפורט</label><button type="button" data-diag-export>ייצוא אבחון מלא דחוס</button><button type="button" data-diag-copy>העתקת תקציר</button><button type="button" data-diag-clear>מחיקת הלוגים</button></div><div data-diag-export-result style="font-size:11px;margin-top:8px" aria-live="polite"></div><div style="font-size:11px;opacity:.75;margin-top:10px">בשגרה נשמרים מונים ותקצירי שגיאות. איסוף מפורט מתחיל רק לאחר סימון האפשרות, עד 1,500 אירועים וכ־2MiB. האירועים הישנים מפונים בעת הצורך. נתוני גלילה תכופים מסוכמים לטווחים ומונים כדי למנוע קובץ ענק בלי לאבד מדדי גלילה. הייצוא כולל את כל האירועים, סיכומי הגלילה, פרטי הסביבה והגדרות האינדקסים. קיצור: Ctrl+Shift+F12</div>';
+      searchDiagnosticsPanel.className = 'diagnostics-panel';
+      searchDiagnosticsPanel.setAttribute('role', 'region');
+      searchDiagnosticsPanel.setAttribute('aria-labelledby', 'diagnostics-heading');
+      searchDiagnosticsPanel.innerHTML = `
+        <header class="diagnostics-header">
+          <div class="diagnostics-title">
+            <span class="diagnostics-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></span>
+            <div><h2 id="diagnostics-heading">אבחון ביצועים</h2><p>חיפוש ואינדקסים · Build ${BUILD_TRACKING_ID}</p></div>
+          </div>
+          <button type="button" class="icon-button diagnostics-close" data-diag-close aria-label="סגירת חלונית האבחון" title="סגירה">×</button>
+        </header>
+        <div class="diagnostics-body">
+          <section class="diagnostics-section" aria-labelledby="diagnostics-search-heading">
+            <h3 id="diagnostics-search-heading">חיפוש אחרון</h3>
+            <p class="diagnostics-query" data-diag-query dir="auto">—</p>
+            <dl class="diagnostics-metrics">
+              <div class="diagnostics-metric diagnostics-highlight"><dt>זמן כולל</dt><dd data-diag-total>טרם נמדד</dd></div>
+              <div class="diagnostics-metric diagnostics-highlight"><dt>מספר תוצאות</dt><dd data-diag-count>—</dd></div>
+              <div class="diagnostics-metric"><dt>טעינת / הכנת אינדקס</dt><dd data-diag-index>טרם נמדד</dd></div>
+              <div class="diagnostics-metric"><dt>איתור וסינון</dt><dd data-diag-filter>טרם נמדד</dd></div>
+              <div class="diagnostics-metric"><dt>בניית התצוגה</dt><dd data-diag-render>טרם נמדד</dd></div>
+              <div class="diagnostics-metric"><dt>המתנה לציור</dt><dd data-diag-paint>טרם נמדד</dd></div>
+            </dl>
+          </section>
+          <section class="diagnostics-section" aria-labelledby="diagnostics-log-heading">
+            <h3 id="diagnostics-log-heading">יומן האבחון</h3>
+            <label class="diagnostics-collect">
+              <input type="checkbox" data-diag-enabled>
+              <span><strong>איסוף אבחון מפורט</strong><small>איסוף אירועים לצורך בדיקת תקלות וביצועים</small></span>
+            </label>
+            <dl class="diagnostics-counters" data-diag-log-summary>
+              <div><dt>אירועים שמורים</dt><dd data-diag-stat="saved">0</dd></div>
+              <div><dt>הושמטו</dt><dd data-diag-stat="dropped">0</dd></div>
+              <div><dt>חיפושים</dt><dd data-diag-stat="searches">0</dd></div>
+              <div><dt>חלונות גלילה שסוכמו</dt><dd data-diag-stat="scroll">0</dd></div>
+              <div><dt>בניות אינדקס</dt><dd data-diag-stat="builds">0</dd></div>
+              <div><dt>שחזורים</dt><dd data-diag-stat="restores">0</dd></div>
+              <div><dt>שגיאות</dt><dd data-diag-stat="errors">0</dd></div>
+            </dl>
+            <details class="diagnostics-help">
+              <summary>אודות איסוף הנתונים</summary>
+              <p>בשגרה נשמרים מונים ותקצירי שגיאות. איסוף מפורט מתחיל רק לאחר סימון האפשרות, עד 1,500 אירועים וכ־2MiB. האירועים הישנים מפונים בעת הצורך. נתוני גלילה תכופים מסוכמים לטווחים ומונים כדי למנוע קובץ ענק בלי לאבד מדדי גלילה. הייצוא כולל את כל האירועים, סיכומי הגלילה, פרטי הסביבה והגדרות האינדקסים.</p>
+            </details>
+          </section>
+        </div>
+        <footer class="diagnostics-footer">
+          <div class="diagnostics-actions">
+            <button class="primary-button diagnostics-export" type="button" data-diag-export>ייצוא אבחון מלא דחוס</button>
+            <button class="tonal-button" type="button" data-diag-copy>העתקת תקציר</button>
+            <button class="tonal-button delete-button" type="button" data-diag-clear>מחיקת הלוגים</button>
+          </div>
+          <p class="diagnostics-feedback" data-diag-export-result role="status" aria-live="polite"></p>
+          <p class="diagnostics-shortcut">קיצור פתיחה וסגירה: <kbd dir="ltr">Ctrl+Shift+F12</kbd></p>
+        </footer>`;
+      diagSummaryNodes = Object.fromEntries([...searchDiagnosticsPanel.querySelectorAll('[data-diag-stat]')].map(node => [node.dataset.diagStat, node]));
       searchDiagnosticsPanel.querySelector('[data-diag-enabled]').addEventListener('change', event => { detailedDiagnosticsEnabled = event.target.checked; updateDiagLogSummary(); });
       searchDiagnosticsPanel.querySelector('[data-diag-close]').addEventListener('click', () => { searchDiagnosticsPanel.hidden = true; });
       searchDiagnosticsPanel.querySelector('[data-diag-export]').addEventListener('click', exportDiagLog);
