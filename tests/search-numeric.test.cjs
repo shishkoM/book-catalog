@@ -284,10 +284,10 @@ test('trigram fingerprint rejects separated bigrams without excluding any exact 
 
 test('size audit counts shared compact search and all columns exactly once', async () => {
   const c=loadSearchRuntime({
-    extraExports:'ensureLargeSearchMasks, largeSearchMasks, compactIndexAuditInfo, verifyIndexSizes, catalogHeavyScheduler, storedCompact() { return disk; },',
-    setup:`let disk=null; window.indexedDB={};
+    extraExports:'ensureLargeSearchMasks, largeSearchMasks, compactIndexAuditInfo, verifyIndexSizes, catalogHeavyScheduler, storedCompact() { return disk; }, setExtra(key, bytes, format) { extra.set(key, {storageFormat:format, compressedData:new Uint8Array(bytes)}); },',
+    setup:`let disk=null; const extra=new Map(); window.indexedDB={};
       openCatalogCache=async()=>({close(){},transaction(_,mode){
-        const tx={objectStore(){return {get(key){const req={result:key==='searchCompactSignatures'?disk:null};Promise.resolve().then(()=>req.onsuccess?.());return req;},
+        const tx={objectStore(){return {get(key){const req={result:key==='searchCompactSignatures'?disk:extra.get(key)||null};Promise.resolve().then(()=>req.onsuccess?.());return req;},
           put(record){disk=record;Promise.resolve().then(()=>tx.oncomplete?.());}}}};return tx;
       }});`
   });
@@ -299,16 +299,30 @@ test('size audit counts shared compact search and all columns exactly once', asy
   const record=c.storedCompact();
   const expected=record.first.byteLength+record.grams.byteLength+record.fields.reduce((n,[,col])=>n+(col.byteLength??(col.codes.byteLength+col.values.reduce((sum,v)=>sum+Buffer.byteLength(v,'utf8'),0))),0);
   assert.equal(info.bytes,expected);
+  assert.equal(info.searchBytes,record.first.byteLength+record.grams.byteLength+record.fields[0][1].byteLength);
+  assert.equal(info.fieldBytes,expected-info.searchBytes);
+  assert.ok(info.fieldBytes>0);
   assert.equal(info.exact,true);
   assert.ok(info.bytes<c.largeSearchMasks.bytes);
-  const targets={search:{},fieldSearch:{}};
-  c.el.refreshIndexList={querySelector(selector){return selector.includes('"fieldSearch"')?targets.fieldSearch:selector.includes('"search"')?targets.search:null;}};
+  const targets={search:{},fieldSearch:{},topics:{},authors:{}};
+  c.el.refreshIndexList={querySelector(selector){return targets[selector.match(/"([^"]+)"/)[1]] || null;}};
   c.el.indexSizeAuditStatus={};
   await c.verifyIndexSizes();
   assert.match(c.el.indexSizeAuditStatus.textContent,/^סה״כ שמור: /);
-  assert.equal(c.el.indexSizeAuditStatus.textContent, 'סה״כ שמור: '+targets.search.textContent.replace('שמור: ',''));
-  assert.match(targets.fieldSearch.textContent,/כלול באינדקס החיפוש/);
+  assert.equal(c.el.indexSizeAuditStatus.textContent, 'סה״כ שמור: '+expected.toLocaleString('he-IL')+' B · חיפוש ועמודות באינדקס משותף');
+  assert.equal(targets.search.textContent,'שמור: '+info.searchBytes.toLocaleString('he-IL')+' B');
+  assert.equal(targets.fieldSearch.textContent,'שמור: '+info.fieldBytes.toLocaleString('he-IL')+' B');
   assert.doesNotMatch(targets.search.textContent,/≈|אומדן/);
+  c.setExtra('searchIndex', 10, 'gzip-json-v1');
+  c.setExtra('searchFieldIndex:title', 20, 'gzip-field-binary-v1');
+  c.setExtra('topicsIndex', 30, 'gzip-json-v1');
+  c.setExtra('authorsIndex', 40, 'gzip-json-v1');
+  await c.verifyIndexSizes({automatic:true});
+  assert.equal(targets.search.textContent,'שמור: '+(info.searchBytes+10)+' B');
+  assert.equal(targets.fieldSearch.textContent,'שמור: '+(info.fieldBytes+20)+' B');
+  assert.equal(targets.topics.textContent,'שמור: 30 B');
+  assert.equal(targets.authors.textContent,'שמור: 40 B');
+  assert.equal(c.el.indexSizeAuditStatus.textContent,'סה״כ שמור: '+(expected+100)+' B · חיפוש ועמודות באינדקס משותף');
   assert.equal(c.compactIndexAuditInfo({...c.storedCompact(),version:2},books),null);
   c.catalogHeavyScheduler.dispose();
 });
