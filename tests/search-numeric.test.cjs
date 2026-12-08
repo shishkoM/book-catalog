@@ -267,3 +267,17 @@ test('dictionary columns prove complete multi-character and Unicode matches with
   }
   c.catalogHeavyScheduler.dispose();
 });
+
+test('trigram fingerprint rejects separated bigrams without excluding any exact matches', async () => {
+  const c=loadSearchRuntime({extraExports:'ensureLargeSearchMasks, largeMaskCandidates, catalogHeavyScheduler,'});
+  c.state.refreshSettings.indexesEnabled=true;
+  const books=c.setBooks(Array.from({length:512},(_,i)=>({id:i,title:i%8===0?'אבג '+i:'אב בג '+i,source:'manual',repository:'מאגר'})));
+  await c.ensureLargeSearchMasks(books,0);
+  const session=Q.createScratchPool().session();
+  try {
+    const candidates=Q.runSync(c.largeMaskCandidates(books,c.parseAdvancedQuery('אבג'),session)).positions;
+    const membership=new Set(candidates);
+    for(let i=0;i<books.length;i+=8) assert.ok(membership.has(i));
+    assert.ok(candidates.length < books.length/2, 'separated bigram false positives must be reduced');
+  } finally { session.close(); c.catalogHeavyScheduler.dispose(); }
+});

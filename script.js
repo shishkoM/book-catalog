@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 273;
+  const BUILD_TRACKING_ID = 274;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -3068,9 +3068,10 @@
     for (let i = 0; i < value.length; i++) mask |= largeLetterBit(value.charCodeAt(i));
     return mask >>> 0;
   }
+  const LARGE_GRAM_WORDS = 6; // 128-bit bigrams + 64-bit independent trigrams.
   function largeGramSignature(value, out) {
     out.fill(0);
-    let prev = 0;
+    let prev = 0, prev2 = 0;
     for (let i = 0; i < value.length; i++) {
       const code = value.charCodeAt(i);
       // ASCII letters/digits and normalized Hebrew only. Other Unicode stays
@@ -3081,7 +3082,12 @@
         const bit = (hash ^ (hash >>> 16)) & 127;
         out[bit >>> 5] |= 1 << (bit & 31);
       }
-      prev = supported ? code : 0;
+      if (supported && prev && prev2) {
+        const hash = Math.imul(prev2, 0x85ebca6b) ^ Math.imul(prev, 0xc2b2ae35) ^ Math.imul(code, 0x9e3779b1);
+        const bit = (hash ^ (hash >>> 16)) & 63;
+        out[4 + (bit >>> 5)] |= 1 << (bit & 31);
+      }
+      prev2 = prev; prev = supported ? code : 0;
     }
     return out;
   }
@@ -3166,10 +3172,10 @@
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
       }));
-      if (!record || record.version !== 2 || record.bookCount !== books.length || !recordMatchesCatalogSnapshot(record, books) ||
+      if (!record || record.version !== 3 || record.bookCount !== books.length || !recordMatchesCatalogSnapshot(record, books) ||
           !Array.isArray(record.fields) || record.fields.length !== selected.length ||
           !(record.first instanceof Uint8Array) || record.first.length !== books.length ||
-          (hasGrams ? !(record.grams instanceof Uint32Array) || record.grams.length !== books.length * 4 : record.grams !== null)) return null;
+          (hasGrams ? !(record.grams instanceof Uint32Array) || record.grams.length !== books.length * LARGE_GRAM_WORDS : record.grams !== null)) return null;
       if (!record.fields.every((pair, i) => Array.isArray(pair) && pair[0] === selected[i] &&
           validLargeColumn(pair[1], books.length)) || !(record.fields[0][1] instanceof Uint32Array)) return null;
       const arrays = [...record.fields.flatMap(pair => largeColumnParts(pair[1])), record.first, ...(record.grams ? [record.grams] : [])];
@@ -3191,7 +3197,7 @@
   async function writeLargeSignatureRecord(books, map, grams, first, task) {
     if (!window.indexedDB || !hostCatalogSnapshotCommitted()) return false;
     const fields = [...map], arrays = [...fields.flatMap(pair => largeColumnParts(pair[1])), first, ...(grams ? [grams] : [])];
-    const record = { key: LARGE_SEARCH_RECORD_KEY, version: 2, ...indexSnapshotMetadata(books),
+    const record = { key: LARGE_SEARCH_RECORD_KEY, version: 3, ...indexSnapshotMetadata(books),
       bookCount: books.length, fields, grams, first, checksum: await largeSignatureChecksum(arrays, task) };
     let db;
     try {
@@ -3222,17 +3228,17 @@
       const started = searchDiagNow();
       const saved = force ? null : await readLargeSignatureRecord(books, selected, hasGrams, task);
       const map = saved?.map || new Map([['*', new Uint32Array(books.length)]]);
-      const grams = saved ? saved.grams : new Uint32Array(books.length * 4);
+      const grams = saved ? saved.grams : new Uint32Array(books.length * LARGE_GRAM_WORDS);
       const first = saved?.first || new Uint8Array(books.length);
       const columns = saved ? [] : selected.slice(1).map(field => [field, createLargeColumn(books.length)]);
-      let bytes = saved?.bytes || books.length * (4 + 2 * columns.length + 16 + 1);
+      let bytes = saved?.bytes || books.length * (4 + 2 * columns.length + 4 * LARGE_GRAM_WORDS + 1);
       task.accountMemory?.(bytes + 4096);
-      const localGram = new Uint32Array(4);
+      const localGram = new Uint32Array(LARGE_GRAM_WORDS);
       let deadline = searchDiagNow() + 8;
       if (!saved) for (let i = 0; i < books.length; i++) {
         const book = books[i], haystack = bookSearchHaystack(book);
         map.get('*')[i] = largeCharacterMask(haystack);
-        if (grams) { largeGramSignature(haystack, localGram); grams.set(localGram, i * 4); }
+        if (grams) { largeGramSignature(haystack, localGram); grams.set(localGram, i * LARGE_GRAM_WORDS); }
         for (let j = 0; j < columns.length; j++) {
           const [field, column] = columns[j], value = advancedFieldValue(book, field);
           if (column.masks) column.masks[i] = largeCharacterMask(value);
@@ -3246,7 +3252,7 @@
           if (field === 'title' && value) { const bit = largeLetterBit(value.charCodeAt(0)); if (bit) first[i] = 32 - Math.clz32(bit); }
         }
         if ((i & 255) === 255 && searchDiagNow() >= deadline) {
-          task.accountMemory?.(books.length * 21 + columns.reduce((total, pair) => total +
+          task.accountMemory?.(books.length * (5 + 4 * LARGE_GRAM_WORDS) + columns.reduce((total, pair) => total +
             (pair[1].masks?.byteLength || pair[1].codes.byteLength + pair[1].bytes * 2), 0));
           await catalogTaskCheckpoint(task); deadline = searchDiagNow() + 8;
         }
@@ -3291,7 +3297,7 @@
     if (largeSearchMasks.source !== books || !largeSearchMasks.fields.size) return null;
     catalogMemoryBudget.touch('index:large-search');
     const conditions = [], proved = new Set();
-    const grams = new Uint32Array(4), tmp = new Uint32Array(4);
+    const grams = new Uint32Array(LARGE_GRAM_WORDS), tmp = new Uint32Array(LARGE_GRAM_WORDS);
     let hasGrams = false;
     for (const clause of query.clauses) {
       if (clause.kind !== 'text' && clause.kind !== 'field') continue;
@@ -3317,7 +3323,7 @@
       }
       if (field === '*' && largeSearchMasks.grams) {
         largeGramSignature(clause.value, tmp);
-        for (let j = 0; j < 4; j++) { grams[j] |= tmp[j]; if (tmp[j]) hasGrams = true; }
+        for (let j = 0; j < LARGE_GRAM_WORDS; j++) { grams[j] |= tmp[j]; if (tmp[j]) hasGrams = true; }
       }
     }
     if (!conditions.length && !hasGrams) return null;
@@ -3337,8 +3343,8 @@
           if (typeof mask === 'number' ? ((value & mask) >>> 0) !== mask : !mask[value]) continue next;
         }
         if (hasGrams) {
-          const p = i * 4;
-          for (let j = 0; j < 4; j++) if (((data[p + j] & grams[j]) >>> 0) !== grams[j]) continue next;
+          const p = i * LARGE_GRAM_WORDS;
+          for (let j = 0; j < LARGE_GRAM_WORDS; j++) if (((data[p + j] & grams[j]) >>> 0) !== grams[j]) continue next;
         }
         out[count++] = i;
       }
