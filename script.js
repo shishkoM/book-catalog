@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 285;
+  const BUILD_TRACKING_ID = 286;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -990,8 +990,12 @@
       const hasReadyCachedSource = hostBooksCacheIsComplete || cachedHasExternal;
       if (hasReadyCachedSource && state.hostBooks.length) {
         setCatalogLoadingStatus(false);
+        const typeFilterStartedAt = searchDiagNow();
         rebuildTypeFilter();
+        diagLog('catalogue_startup_type_filter_ready', { elapsedMs: searchDiagNow() - typeFilterStartedAt, catalogueBooks: combinedBooks().length });
+        const requestStartedAt = searchDiagNow();
         render();
+        diagLog('catalogue_startup_cached_render_requested', { elapsedMs: searchDiagNow() - requestStartedAt });
         const cachedPreparation = initialCatalogPreparation?.promise;
         if (cachedPreparation) await cachedPreparation;
       } else {
@@ -3748,7 +3752,7 @@
       (fastVerify && single?.kind === 'field' ? createSingleFieldWordVerifier(single) : null) ||
       (book => matchesAdvancedQuery(book, remaining));
     const verifyRepo = repoClauses.length ? createRepositoryVerifier(repoClauses) : null;
-    const exactWord = compact && query.clauses.length > 1 && count >= 1000 && remainingWords?.length === 1 ? yield* largeExactWordVerifier(books, remainingWords[0]) : null;
+    const exactWord = compact && count >= 1000 && remainingWords?.length === 1 ? yield* largeExactWordVerifier(books, remainingWords[0]) : null;
     const dictionaryProof = !exactWord && compact && count >= 1000 && remainingWords?.length ? yield* largeDictionaryTextProof(books, remainingWords) : null;
     const verify = (book, position) => (!verifyRepo || verifyRepo(book)) &&
       (exactWord ? ((book.author === 0 || book.additionalAuthors === 0 || book.repository === 0 || book.type === 0) ? verifyRest(book) : exactWord(book, position)) : (dictionaryProof?.(position) || verifyRest(book)));
@@ -10362,10 +10366,16 @@
   }
 
   async function restorePersistedUnfilteredViewAsync(sourceBooks, viewKey, generation, task = null) {
-    if (!task) return runCatalogHeavyTask(`view:restore:${++catalogHeavySequence}`,
-      owned => restorePersistedUnfilteredViewAsync(sourceBooks, viewKey, generation, owned),
-      { optional: false, priority: 10, isCurrent: () => sourceBooks === combinedBooks() && viewKey === unfilteredViewKey() })
+    if (!task) {
+      const queuedAt = searchDiagNow();
+      return runCatalogHeavyTask(`view:restore:${++catalogHeavySequence}`, owned => {
+        if (catalogueStartupMetrics.firstRowsCommittedMs === null) {
+          diagLog('catalogue_startup_restore_admitted', { elapsedMs: searchDiagNow() - queuedAt });
+        }
+        return restorePersistedUnfilteredViewAsync(sourceBooks, viewKey, generation, owned);
+      }, { optional: false, priority: 10, isCurrent: () => sourceBooks === combinedBooks() && viewKey === unfilteredViewKey() })
       .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
+    }
     const restoreStartedAt = searchDiagNow();
     const restoreId = ++catalogViewRestoreSequence;
     const record = persistedUnfilteredView;

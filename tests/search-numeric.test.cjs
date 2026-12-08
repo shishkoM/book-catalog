@@ -384,3 +384,31 @@ test('compact field masks plus raw verification preserve global word matches', a
   }
   c.catalogHeavyScheduler.dispose();
 });
+
+test('single-word compact search uses exact field proofs for short global queries without changing results', async () => {
+  const c=loadSearchRuntime({extraExports:`ensureLargeSearchMasks, prepareExactSearchResults, catalogHeavyScheduler,
+    trackProof() { const previous=largeExactWordVerifier; let calls=0;
+      largeExactWordVerifier=function*(...args){calls++;return yield* previous(...args)};return ()=>calls; },`});
+  let books=c.setBooks(Array.from({length:6000},(_,i)=>({
+    id:String(i), title:i%3===0?'אור אב '+i:'אביב '+i, author:i%7===0?'רבי שָׁלוֹם '+i:'רבי משה '+i,
+    topics:i%5===0?'תורה':'הלכה', publisher:i%3?'דפוס':'אב', path:'ספרייה '+i,
+    type:'pdf', repository:'מאגר', printingYear:'1900', note:i%11===0?'אב':''
+  })));
+  c.state.refreshSettings.showEditions=false;
+  c.state.refreshSettings.indexesEnabled=false;
+  c.setBase(books,c.filteredBooks(books,''));
+  const queries=['אב','אבי','הל','מש','של','19','מאגר:מאגר,אב'];
+  const expected=queries.map(q=>output(c.filteredBooks(books,q)));
+  books=c.setBooks(Array.from(books, book=>({...book})));
+  c.setBase(books,c.filteredBooks(books,''));
+  c.state.refreshSettings.indexesEnabled=true;
+  await c.ensureLargeSearchMasks(books,0);
+  const calls=c.trackProof();
+  try {
+    for(let i=0;i<queries.length;i++){
+      const q=queries[i], rows=await c.prepareExactSearchResults(books,q,c.setQuery(q),{useIndexes:true});
+      assert.deepEqual(output(rows),expected[i],q);
+    }
+    assert.ok(calls()>0,'a broad single word uses the exact compact verifier');
+  } finally {c.catalogHeavyScheduler.dispose();}
+});

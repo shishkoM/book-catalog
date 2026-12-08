@@ -272,7 +272,7 @@ dialog::backdrop { background: var(--color-dialog-scrim); }
 .edition-actions .icon-button { width: 2rem; height: 2rem; flex: 0 0 auto; }
 
 .search-tools { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-sm); min-width: 0; }
-.search-result-count { align-self: center; padding: .15rem .25rem; font-size: var(--text-meta); color: var(--color-on-surface-variant); overflow-wrap: anywhere; }
+.search-result-count { align-self: end; min-height: var(--field-height); display: flex; align-items: center; box-sizing: border-box; padding: .15rem .25rem; font-size: var(--text-meta); color: var(--color-on-surface-variant); overflow-wrap: anywhere; }
 @media (max-width: 760px) { .search-tools .search-field { flex-basis: 100%; } .search-result-count { padding-inline-start: 0; } }
 
 .search-field { display: grid; flex: 1 1 12rem; grid-template-columns: minmax(0, 1fr); align-items: end; gap: .3rem; min-width: 0; }

@@ -157,6 +157,15 @@ function args() {
     // Selected records are personal records provided by the mock SDK, not a
     // replacement render pipeline. Actual Search and checkbox events run.
     await page.evaluate(() => __catalogTest.query('ספר אישי לבדיקה'));
+    await page.setViewportSize({ width: 1600, height: 900 }); await frame(page);
+    const countAlignment = await page.evaluate(() => {
+      const input = document.getElementById('query').getBoundingClientRect();
+      const count = document.getElementById('searchResultCount').getBoundingClientRect();
+      return { visible: count.height > 0, delta: Math.abs((input.top + input.bottom - count.top - count.bottom) / 2) };
+    });
+    assert.ok(countAlignment.visible && countAlignment.delta <= 2, JSON.stringify(countAlignment));
+    await page.setViewportSize({ width: 1280, height: 900 }); await frame(page);
+    report.checks.push('search result count aligns to the center of its input row');
     await page.locator('#bookList .row-selector').first().check();
     assert.equal(await page.evaluate(() => __catalogTest.snapshot().selected.length), 1);
     await page.locator('.select-visible-books').check();

@@ -692,3 +692,13 @@ test('compact sort vector survives a temporary large sort memory peak within the
     assert.equal(c.matchingTitlePositions(books),null);
   } finally { c.catalogHeavyScheduler.dispose(); }
 });
+
+test('search result count is vertically centered on the input and button row, not the label', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'style.css'), 'utf8');
+  const rule = css.split('.search-result-count {')[1].split('}')[0];
+  assert.match(rule, /align-self: end/);
+  assert.match(rule, /min-height: var\(--field-height\)/);
+  assert.match(rule, /display: flex/);
+  assert.match(rule, /align-items: center/);
+  assert.match(css, /\.hidden\s*\{\s*display: none !important/);
+});
