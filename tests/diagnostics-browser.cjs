@@ -53,6 +53,7 @@ const { createServer, launch, openCatalogue } = require('./helpers/browser-runti
         return r.left>=0 && r.right<=innerWidth+1 && r.top>=0 && r.bottom<=innerHeight+1 && footer.bottom<=r.bottom+1 && e.scrollWidth<=e.clientWidth+1;
       });
       assert.ok(fits, 'panel and actions must stay within viewport '+width+'×'+height);
+      if (height >= 730) assert.ok(await panel.locator('.diagnostics-body').evaluate(e => e.scrollHeight <= e.clientHeight+1), 'normal viewport should show all diagnostic metrics without scrolling');
     }
     await page.setViewportSize({width:1280,height:900});
     page.once('dialog', d => d.accept());

@@ -369,3 +369,18 @@ test('seeded compact candidate scan matches full posting intersection and never 
     }
   } finally {scratch.close();c.catalogHeavyScheduler.dispose();}
 });
+
+test('compact field masks plus raw verification preserve global word matches', async () => {
+  const c=loadSearchRuntime({extraExports:'ensureLargeSearchMasks, largeExactWordVerifier, bookSearchHaystack, catalogHeavyScheduler,'});
+  c.state.refreshSettings.indexesEnabled=true;
+  const fixture=generateFixture({count:3000,seed:1729});
+  fixture.push({id:'unicode',title:'בָּא',author:'אַב',topics:'קָד',repository:'אוצר',note:'ג״ה',extraTitles:'אב',serialNumber:'12345'});
+  const books=c.setBooks(fixture);
+  await c.ensureLargeSearchMasks(books,0);
+  for(const word of ['בא','אב','קד','גה','אוצר','תורה','רבי','123','12','הלכה','נושא','כמון']) {
+    const verify=Q.runSync(c.largeExactWordVerifier(books,word));
+    assert.equal(typeof verify,'function');
+    for(let i=0;i<books.length;i++) assert.equal(verify(books[i],i),c.bookSearchHaystack(books[i]).includes(word),word+' '+i);
+  }
+  c.catalogHeavyScheduler.dispose();
+});

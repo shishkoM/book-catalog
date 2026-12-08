@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 278;
+  const BUILD_TRACKING_ID = 279;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -410,7 +410,7 @@
             <dl class="diagnostics-metrics">
               <div class="diagnostics-metric diagnostics-highlight"><dt>זמן כולל</dt><dd data-diag-total>טרם נמדד</dd></div>
               <div class="diagnostics-metric diagnostics-highlight"><dt>מספר תוצאות</dt><dd data-diag-count>—</dd></div>
-              <div class="diagnostics-metric"><dt>טעינת / הכנת אינדקס</dt><dd data-diag-index>טרם נמדד</dd></div>
+              <div class="diagnostics-metric"><dt>הכנת אינדקס</dt><dd data-diag-index>טרם נמדד</dd></div>
               <div class="diagnostics-metric"><dt>איתור וסינון</dt><dd data-diag-filter>טרם נמדד</dd></div>
               <div class="diagnostics-metric"><dt>בניית התצוגה</dt><dd data-diag-render>טרם נמדד</dd></div>
               <div class="diagnostics-metric"><dt>המתנה לציור</dt><dd data-diag-paint>טרם נמדד</dd></div>
@@ -426,7 +426,7 @@
               <div><dt>אירועים שמורים</dt><dd data-diag-stat="saved">0</dd></div>
               <div><dt>הושמטו</dt><dd data-diag-stat="dropped">0</dd></div>
               <div><dt>חיפושים</dt><dd data-diag-stat="searches">0</dd></div>
-              <div><dt>חלונות גלילה שסוכמו</dt><dd data-diag-stat="scroll">0</dd></div>
+              <div><dt>גלילות שסוכמו</dt><dd data-diag-stat="scroll">0</dd></div>
               <div><dt>בניות אינדקס</dt><dd data-diag-stat="builds">0</dd></div>
               <div><dt>שחזורים</dt><dd data-diag-stat="restores">0</dd></div>
               <div><dt>שגיאות</dt><dd data-diag-stat="errors">0</dd></div>
@@ -3470,6 +3470,44 @@
     };
   }
 
+  function* largeExactWordVerifier(books, word) {
+    if (largeSearchMasks.source !== books || !/^[\u05d0-\u05ea0-9]{2,}$/.test(word)) return null;
+    const mask = largeCharacterMask(word);
+    const dictionaries = [], masked = [];
+    for (const field of FIELD_INDEX_FIELDS) {
+      const column = largeSearchMasks.fields.get(field);
+      if (!column) return null;
+      if (column instanceof Uint32Array) {
+        const verify = createSingleFieldWordVerifier({ field, value: word, rawValue: word });
+        if (!verify) return null;
+        masked.push({ column, verify });
+      } else {
+        const accepted = new Uint8Array(column.values.length);
+        let hits = 0;
+        for (let i = 0; i < accepted.length; i++) {
+          if (column.values[i].includes(word)) { accepted[i] = 1; hits++; }
+          if ((i & 2047) === 2047) yield;
+        }
+        if (hits === accepted.length) return () => true;
+        if (hits) dictionaries.push({ codes: column.codes, accepted });
+      }
+    }
+    // Normalized global text separates fields by spaces. A single Hebrew/digit
+    // word cannot span that separator. For non-string falsy metadata the
+    // global verifier has different coercion rules, so preserve its path.
+    return (book, position) => {
+      for (let i = 0; i < dictionaries.length; i++) {
+        const { codes, accepted } = dictionaries[i];
+        if (accepted[codes[position]]) return true;
+      }
+      for (let i = 0; i < masked.length; i++) {
+        const { column, verify } = masked[i];
+        if (((column[position] & mask) >>> 0) === mask && verify(book)) return true;
+      }
+      return false;
+    };
+  }
+
   function liveSearchDelay() {
     // Keep the cold debounce while expensive work is unavoidable. A ready
     // compact index can respond promptly without waiting another 300 ms.
@@ -3631,9 +3669,10 @@
       (fastVerify && single?.kind === 'field' ? createSingleFieldWordVerifier(single) : null) ||
       (book => matchesAdvancedQuery(book, remaining));
     const verifyRepo = repoClauses.length ? createRepositoryVerifier(repoClauses) : null;
-    const dictionaryProof = compact && count >= 1000 && remainingWords?.length ? yield* largeDictionaryTextProof(books, remainingWords) : null;
+    const exactWord = compact && query.clauses.length > 1 && count >= 1000 && remainingWords?.length === 1 ? yield* largeExactWordVerifier(books, remainingWords[0]) : null;
+    const dictionaryProof = !exactWord && compact && count >= 1000 && remainingWords?.length ? yield* largeDictionaryTextProof(books, remainingWords) : null;
     const verify = (book, position) => (!verifyRepo || verifyRepo(book)) &&
-      (dictionaryProof?.(position) || verifyRest(book));
+      (exactWord ? ((book.author === 0 || book.additionalAuthors === 0 || book.repository === 0 || book.type === 0) ? verifyRest(book) : exactWord(book, position)) : (dictionaryProof?.(position) || verifyRest(book)));
     let matches, matched = 0, deadline = searchDiagNow() + 8;
     if (history.exact) { matches = candidates; matched = matches.length; }
     else if (candidates && !residual.clauses.length && !selectedTypes.size && !hiddenRepositories.size) {
@@ -3643,7 +3682,7 @@
       const found = scratch.take(count);
       for (let i = 0; i < count; i++) {
         const position = candidates ? candidates[i] : i, book = books[position];
-        if (eligible(book) && verify(book, position)) found[matched++] = position;
+        if ((!selectedTypes.size && !hiddenRepositories.size || eligible(book)) && verify(book, position)) found[matched++] = position;
         if ((i + 1) % 768 === 0 || (i % 16 === 15 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
       }
       matches = found.subarray(0, matched);
