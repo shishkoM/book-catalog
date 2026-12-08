@@ -48,6 +48,27 @@ function instrument(source) {
     };
     globalThis.__catalogTest = {
       state, el, snapshot: testSnapshot, testPaint,
+      searchFrame() {
+        return { query: appliedSearchQuery, pending: state.loading || searchInProgress || el.bookList.inert,
+          mounted: Boolean(el.bookList.querySelector('[data-rendered-index]')), empty: !el.emptyState.classList.contains('hidden') };
+      },
+      displayedTitlesMatch() {
+        return [...el.bookList.querySelectorAll('[data-rendered-index]')].every(row => {
+          const book = renderedBooks[Number(row.dataset.renderedIndex)];
+          return book && row.querySelector('.book-title')?.firstChild?.textContent === (columnValue(book, 'title') || '—');
+        });
+      },
+      delayNextSearch(query) {
+        delete globalThis.__releaseDelayedSearch;
+        const prepare = prepareExactSearchResults;
+        prepareExactSearchResults = async (...args) => {
+          if (args[1] === query) {
+            prepareExactSearchResults = prepare;
+            await new Promise(resolve => { globalThis.__releaseDelayedSearch = resolve; });
+          }
+          return prepare(...args);
+        };
+      },
       async resultDigest() {
         const rows = renderedBooks.map(row => (row._editionGroup || [row]).map(book => String(book.bookUid || book.uid || book.id)));
         const bytes = new TextEncoder().encode(JSON.stringify(rows));

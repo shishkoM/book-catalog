@@ -52,6 +52,8 @@ jobs:
           .ci-deps/node_modules/.bin/playwright install --with-deps chromium
       - name: Verify UI and IndexedDB (short smoke)
         run: node tests/ui-browser.cjs --count 1000 --cycles 3 --output artifacts/ui-browser-smoke.json
+      - name: Verify live search transitions and cancellation
+        run: node tests/live-search-browser.cjs 3000
       - name: Verify offline Excel import and export (short smoke)
         run: node tests/excel-browser.cjs --cycles 3
       - name: Save browser evidence on failure

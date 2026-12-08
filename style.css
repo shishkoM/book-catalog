@@ -749,3 +749,10 @@ dialog .dialog-title-row { color: var(--color-on-surface); background: var(--sur
   .setting-switch, .setting-switch::after, .personal-folder-switch-input, .personal-folder-switch-input::before, .cache-clear-button { transition: none; }
   .catalog-loading-spinner { animation: none; }
 }
+
+/* Keep the count and export control in place while the last rows are visible. */
+.search-result-count.search-pending { position: relative; color: transparent; }
+.search-result-count.search-pending::after {
+  content: 'מחפש…'; position: absolute; inset: 0; color: var(--color-on-surface-variant);
+  display: flex; align-items: center; justify-content: center;
+}

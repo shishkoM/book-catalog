@@ -355,9 +355,9 @@ test('direct compact results preserve sorted rows, edition groups, visibility an
     books=c.setBooks(fixture.map(b=>({...b})));
     c.setBase(books,c.filteredBooks(books,''));
     c.state.refreshSettings.indexesEnabled=true;
-    assert.equal(c.liveSearchDelay(),300);
-    await c.ensureLargeSearchMasks(books,0);
     assert.equal(c.liveSearchDelay(),80);
+    await c.ensureLargeSearchMasks(books,0);
+    assert.equal(c.liveSearchDelay(),24);
     const direct=Q.runSync(c.directCompactSearchRows(books,c.parseAdvancedQuery('א'),c.unfilteredViewKey(),true));
     assert.equal(direct.membership,'direct-compact');
     assert.equal(JSON.stringify(direct.rows),expected.get('א'));

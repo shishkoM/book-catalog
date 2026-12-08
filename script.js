@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 294;
+  const BUILD_TRACKING_ID = 295;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -278,6 +278,9 @@
   let draggedColumnKey = '';
   let suppressSortClick = false;
   let searchDebounceTimer = null;
+  let liveInputStartedAt = null;
+  let committedCatalogueView = null;
+  let holdingSearchView = false;
   let appliedSearchQuery = '';
   let searchUndoQuery = '';
   let lastQueryInputValue = '';
@@ -1156,6 +1159,12 @@
 
   function applySearchMode() {
     const immediate = state.refreshSettings.searchImmediate !== false;
+    if (!immediate && searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+      liveInputStartedAt = null;
+      releaseHeldSearchView();
+    }
     if (el.runSearch) {
       el.runSearch.classList.toggle('hidden', immediate);
       el.runSearch.setAttribute('aria-hidden', String(immediate));
@@ -1222,16 +1231,19 @@
       el.runSearch.onclick = submitSearch;
     }
     listenCatalogUi(el.query, 'input', () => {
-      const previousInput = lastQueryInputValue;
+      liveInputStartedAt = searchDiagNow();
       lastQueryInputValue = el.query.value;
       // Hide the lazy-render notice as soon as the user starts typing, before
       // the debounced live search has updated appliedSearchQuery.
       updateAutomaticLoader();
       if (el.query.value === '') {
+        if (canHoldSearchView(combinedBooks(), unfilteredViewKey())) holdSearchView();
         // An empty input means the user deleted the last character. Never
         // restore an older query here: doing so makes Backspace alternate
         // between e.g. "ג" and "גר".
         clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+        liveInputStartedAt = null;
         searchUndoQuery = '';
         appliedSearchQuery = '';
         el.query.value = '';
@@ -1246,7 +1258,9 @@
       if (el.query.value.trim() !== appliedSearchQuery) {
         if (!searchUndoQuery) searchUndoQuery = appliedSearchQuery;
       }
-      // Invalidate the previous query immediately on every edit, not only when
+      // A manual draft must not cancel a submitted search that is still running.
+      if (state.refreshSettings.searchImmediate === false) { liveInputStartedAt = null; return; }
+      // Invalidate the previous query immediately on every live edit, not only when
       // the debounce expires. This prevents an older restore/build completion
       // from leaving the UI in a stale searching state while characters are
       // being deleted. The shared index promise itself is deliberately retained
@@ -1256,7 +1270,7 @@
       setCatalogLoadingStatus(false);
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
-      if (state.refreshSettings.searchImmediate === false) return;
+      if (canHoldSearchView(combinedBooks(), unfilteredViewKey())) holdSearchView();
       searchDebounceTimer = setTimeout(runLiveSearch, liveSearchDelay());
     });
     listenCatalogUi(el.query, 'keydown', event => {
@@ -1294,7 +1308,9 @@
         return;
       }
       if (event.key === 'Escape' && !document.querySelector('dialog[open]') && (el.query.value || appliedSearchQuery)) {
-        clearTimeout(searchDebounceTimer); searchUndoQuery = ''; appliedSearchQuery = ''; lastQueryInputValue = ''; searchInProgress = false; searchRunGeneration += 1;
+        if (canHoldSearchView(combinedBooks(), unfilteredViewKey())) holdSearchView();
+        clearTimeout(searchDebounceTimer); searchDebounceTimer = null; liveInputStartedAt = null;
+        searchUndoQuery = ''; appliedSearchQuery = ''; lastQueryInputValue = ''; searchInProgress = false; searchRunGeneration += 1;
         el.query.value = ''; resetAndRender(); el.query.focus(); return;
       }
       if (document.querySelector('dialog[open]') || isTypingTarget(catalogEventTarget(event))) return;
@@ -1351,8 +1367,7 @@
       fieldQueryResultCache = null;
       unfilteredViewCache = { source: null, key: '', books: null };
       diagLog('catalogue_view_mode_changed', { mode: state.refreshSettings.showEditions !== false ? 'grouped' : 'flat', query: appliedSearchQuery });
-      if (appliedSearchQuery.trim()) runPendingSearch();
-      else resetAndRender();
+      resetAndRender();
       void persistRefreshSettings().catch(error => { console.warn('[book-catalog] editions setting save failed', error); showNotice('שמירת הגדרת המהדורות נכשלה.', true); });
     });
     listenCatalogUi(el.saveRefreshSettings, 'click', saveRefreshSettings);
@@ -1361,7 +1376,7 @@
     listenCatalogUi(el.excelFile, 'change', importExcelFile);
     listenCatalogUi(el.exportExcel, 'click', openExportDialog);
     listenCatalogUi(el.exportSearchExcel, 'click', () => {
-      if (!el.query.value.trim() || !renderedBooks.length) return;
+      if (holdingSearchView || !el.query.value.trim() || !renderedBooks.length || committedCatalogueView?.query !== appliedSearchQuery) return;
       void exportExcel([...renderedBooks], 'תוצאות החיפוש.xlsx');
     });
     listenCatalogUi(el.closeExportDialog, 'click', closeExportDialog);
@@ -1449,10 +1464,39 @@
     bindCatalogLayout();
   }
 
+  function canHoldSearchView(books, key) {
+    if (!committedCatalogueView || committedCatalogueView.source !== books || committedCatalogueView.key !== key) return false;
+    return renderedBooks.length ? catalogRowNodes.size > 0 : Boolean(el.emptyState && !el.emptyState.classList.contains('hidden'));
+  }
+  function holdSearchView() {
+    if (holdingSearchView) return;
+    holdingSearchView = true;
+    el.bookList.inert = true;
+    el.bookList.setAttribute('aria-busy', 'true');
+    el.searchResultCount?.classList.add('search-pending');
+    if (el.exportSearchExcel) el.exportSearchExcel.disabled = true;
+    const toggle = el.catalogHeader?.querySelector('.select-visible-books');
+    if (toggle) toggle.disabled = true;
+  }
+  function releaseHeldSearchView() {
+    if (!holdingSearchView) return;
+    holdingSearchView = false;
+    el.bookList.inert = false;
+    el.bookList.removeAttribute('aria-busy');
+    el.searchResultCount?.classList.remove('search-pending');
+    if (el.exportSearchExcel) el.exportSearchExcel.disabled =
+      !renderedBooks.length || !appliedSearchQuery || committedCatalogueView?.query !== appliedSearchQuery;
+    updateCatalogSelectionHeader();
+  }
   function showSearchPendingView() {
-    // Do not call render() here: it scans the visible catalogue to rebuild
-    // column metadata and can run the same search twice when the index is already
-    // in memory. Clear the result area and wait for the single authoritative pass.
+    pendingSearchPaint = null;
+    if (canHoldSearchView(combinedBooks(), unfilteredViewKey())) {
+      holdSearchView();
+      setCatalogLoadingStatus(true);
+      return;
+    }
+    releaseHeldSearchView();
+    committedCatalogueView = null;
     renderGeneration += 1;
     if (catalogWindowFrame) { cancelAnimationFrame(catalogWindowFrame); catalogWindowFrame = 0; }
     catalogTopSpacer = null; catalogBottomSpacer = null;
@@ -1462,7 +1506,6 @@
     pendingCatalogFocusIndex = null;
     renderedBooks = []; renderedCount = 0;
     prepareCatalogSelection(); updateCatalogSelectionHeader();
-    pendingSearchPaint = null;
     if (el.bookList) el.bookList.replaceChildren();
     if (el.searchResultCount) {
       el.searchResultCount.textContent = '';
@@ -1494,6 +1537,8 @@
     searchDiagnostics.resultCount = null; searchDiagnostics.lastUpdatedAt = searchDiagnostics.startedAt;
     const searchBooksSnapshot = combinedBooks();
     activeSearchLog = { id: `${Date.now()}-${generation}`, wallStart: Date.now(), perfStart: searchDiagNow(), ...diagQueryInfo(appliedSearchQuery), catalogueBooks: searchBooksSnapshot.length, selectedTypes: [...getSelectedBookTypesSet()], sortKey: state.sortKey, sortDirection: state.sortDirection, showEditions: state.refreshSettings.showEditions !== false };
+    activeSearchLog.inputDelayMs = liveInputStartedAt === null ? 0 : searchDiagnostics.startedAt - liveInputStartedAt;
+    liveInputStartedAt = null;
     diagLog('search_start', { ...activeSearchLog, perfStart: undefined });
     updateSearchDiagnosticsPanel();
     if (!appliedSearchQuery) {
@@ -1515,6 +1560,7 @@
       if (generation === searchRunGeneration) {
         searchInProgress = false;
         setCatalogLoadingStatus(false);
+        releaseHeldSearchView();
         showNotice(`החיפוש נכשל: ${clean(error?.message || error)}`, true, true);
       }
     });
@@ -1523,6 +1569,7 @@
   function runPendingSearch(queryText = el.query.value.trim()) {
     clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
+    liveInputStartedAt = null;
     // Automatic render reentry resumes the submitted query. It must preserve
     // restored undo history as well as any input draft the user has not sent.
     if (queryText !== appliedSearchQuery) searchUndoQuery = appliedSearchQuery;
@@ -1553,6 +1600,7 @@
       if (generation === searchRunGeneration) {
         searchInProgress = false;
         setCatalogLoadingStatus(false);
+        releaseHeldSearchView();
         showNotice(`החיפוש נכשל: ${clean(error?.message || error)}`, true, true);
       }
     });
@@ -3675,12 +3723,20 @@
   }
 
   function liveSearchDelay() {
-    // Keep the cold debounce while expensive work is unavoidable. A ready
-    // compact index can respond promptly without waiting another 300 ms.
-    const books = combinedBooks();
-    return state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false &&
+    const books = combinedBooks(), key = unfilteredViewKey();
+    const draft = el.query?.value?.trim();
+    if (draft) {
+      const parsed = parseAdvancedQuery(draft);
+      if (!parsed.clauses.length && unfilteredViewCache.source === books && unfilteredViewCache.key === key && unfilteredViewCache.books) return 0;
+      const signature = physicalQuerySignature(parsed);
+      const record = exactSearchResultCache?.signature === signature ? exactSearchResultCache : recentExactResults.get(signature);
+      if (record?.source === books && record.viewKey === key) return 0;
+    }
+    const ready = state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false &&
       largeSearchMasks.source === books && largeSearchMasks.fields.size &&
-      numericQueryViewCache?.source === books && numericQueryViewCache.viewKey === unfilteredViewKey() ? 80 : 300;
+      numericQueryViewCache?.source === books && numericQueryViewCache.viewKey === key;
+    const previousSearchReady = committedCatalogueView?.source === books && committedCatalogueView.key === key && committedCatalogueView.query;
+    return ready || previousSearchReady ? 24 : 80;
   }
 
   function* directCompactSearchRows(books, query, viewKey, useIndexes) {
@@ -4258,6 +4314,7 @@
       if (generation === searchRunGeneration) {
         searchInProgress = false;
         setCatalogLoadingStatus(false);
+        releaseHeldSearchView();
         showNotice('רשימת הספרים השתנתה בזמן החיפוש. נסה שוב לאחר סיום הרענון.', true, true);
       }
     })();
@@ -4307,7 +4364,10 @@
       return;
     }
     const cachedBooks = combinedBooks();
-    if (exactSearchRows(cachedBooks, appliedSearchQuery)) { await completeIndexedSearch(cachedBooks, generation); return; }
+    if (exactSearchRows(cachedBooks, appliedSearchQuery)) {
+      if (await completeIndexedSearch(cachedBooks, generation) || generation !== searchRunGeneration) return;
+      return runExactSearch(generation, { useIndexes: true });
+    }
     if (!state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.search === false) return runExactSearch(generation);
     // Never hold the first non-field search hostage to a cold full-text index
     // restore/build. The existing exact, cooperative path can show correct
@@ -7199,6 +7259,7 @@
   function invalidateCatalogDerivedData() {
     // Any in-place metadata enrichment invalidates cached signatures as well.
     unfilteredSignatureCache = new WeakMap();
+    committedCatalogueView = null;
     catalogDerivedCache.hostBooks = null;
     catalogDerivedCache.manualBooks = null;
     catalogDerivedCache.books = null;
@@ -10939,12 +11000,13 @@
         paintedRows: paintMetrics.paintedRows ?? 0,
         paintWaitMs: searchDiagnostics.paintMs,
         totalUntilPaintMs: searchDiagnostics.totalMs,
+        inputToPaintMs: activeSearchLog.inputDelayMs == null ? null : activeSearchLog.inputDelayMs + searchDiagnostics.totalMs,
         resultRows: searchDiagnostics.resultCount,
         completedAt: new Date().toISOString(),
         totalWallMs: Date.now() - activeSearchLog.wallStart,
         resultBytesEstimate: null
       };
-      try { completed.resultBytesEstimate = new TextEncoder().encode(JSON.stringify(renderedBooks.slice(0, 500).map(b => ({ id: b.id, title: bookDisplayTitle(b), author: b.author, repository: b.repository })))).byteLength; } catch (_) {}
+      if (detailedDiagnosticsEnabled) try { completed.resultBytesEstimate = new TextEncoder().encode(JSON.stringify(renderedBooks.slice(0, 500).map(b => ({ id: b.id, title: bookDisplayTitle(b), author: b.author, repository: b.repository })))).byteLength; } catch (_) {}
       diagLog('search_complete', completed);
     }
     updateSearchDiagnosticsPanel();
@@ -10956,6 +11018,12 @@
     const hasSearchQuery = Boolean(appliedSearchQuery.trim());
     const queryNeedsIndex = parseAdvancedQuery(appliedSearchQuery).clauses.length > 0;
     const initialViewKey = unfilteredViewKey();
+    if (searchDebounceTimer !== null && state.refreshSettings.searchImmediate !== false && el.query.value.trim() !== appliedSearchQuery) {
+      // A filter/source change must use the pending draft. Resubmitting the former
+      // query here would clear the timer and silently drop the user's last edit.
+      if (!canHoldSearchView(allBooks, initialViewKey)) runLiveSearch();
+      return;
+    }
     const hasCachedInitialView = unfilteredViewCache.source === allBooks &&
       unfilteredViewCache.key === initialViewKey && unfilteredViewCache.books;
     // Multiple UI notifications for the same source/order must join the
@@ -10991,7 +11059,11 @@
     // evicted without changing the correctness of an already prepared result.
     const searchIndexEnabled = state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false;
     const exactRows = queryNeedsIndex ? exactSearchRows(allBooks, appliedSearchQuery) : null;
-    if (queryNeedsIndex && searchInProgress && !exactRows) { setCatalogLoadingStatus(true); return; }
+    if (queryNeedsIndex && searchInProgress && !exactRows) {
+      if (holdingSearchView && !canHoldSearchView(allBooks, initialViewKey)) showSearchPendingView();
+      else setCatalogLoadingStatus(true);
+      return;
+    }
     if (queryNeedsIndex && !exactRows && !searchIndexEnabled && !searchInProgress) {
       searchInProgress = true;
       showSearchPendingView();
@@ -10999,6 +11071,7 @@
       void runExactSearch(pendingGeneration).catch(error => {
         if (pendingGeneration !== searchRunGeneration) return;
         searchInProgress = false; setCatalogLoadingStatus(false);
+        releaseHeldSearchView();
         showNotice(`החיפוש נכשל: ${clean(error?.message || error)}`, true, true);
       });
       return;
@@ -11027,6 +11100,11 @@
       if (!queryNeedsIndex && sortChanged) { render(); return; }
       if (queryNeedsIndex && sortChanged) { runPendingSearch(appliedSearchQuery); return; }
     }
+    const replaceVisibleWindow = holdingSearchView;
+    const reuseHeader = replaceVisibleWindow && canHoldSearchView(allBooks, initialViewKey) && columns === renderedColumns;
+    const previousRows = reuseHeader ? renderedBooks : null;
+    releaseHeldSearchView();
+    committedCatalogueView = { source: allBooks, key: initialViewKey, query: appliedSearchQuery };
     clearVisibleColumnValues();
     renderedBooks = books; renderedColumns = columns; scheduleCatalogMemorySync(); renderedCount = 0;
     pendingCatalogFocusIndex = null;
@@ -11047,15 +11125,15 @@
       el.exportSearchExcel.title = searchAwaitingIndex ? 'ממתין לסיום הכנת אינדקס החיפוש' : (books.length === 0 ? 'אין תוצאות לייצוא' : 'ייצוא תוצאות החיפוש לאקסל');
     }
     const headerStartedAt = searchDiagNow();
-    renderCatalogHeader(columns);
+    if (reuseHeader) updateCatalogSelectionHeader();
+    else renderCatalogHeader(columns);
     const headerMs = searchDiagNow() - headerStartedAt;
-    el.bookList.replaceChildren();
     if (hasSearchQuery && !searchAwaitingIndex && searchDiagnostics.generation === searchRunGeneration) {
       searchDiagnostics.resultCount = books.length;
       pendingSearchPaint = { generation: searchRunGeneration, columnsMs, headerMs, virtualSetupMs: null, renderEndAt: null };
     } else pendingSearchPaint = null;
     const virtualStartedAt = searchDiagNow();
-    renderCatalogVirtualWindow(generation);
+    renderCatalogVirtualWindow(generation, previousRows);
     const virtualSetupMs = searchDiagNow() - virtualStartedAt;
     // Never show the “no matching books” message while the index is pending.
     el.emptyState.classList.toggle('hidden', books.length !== 0 || state.loading || searchAwaitingIndex);
@@ -11073,6 +11151,11 @@
         const paintGeneration = searchRunGeneration;
         requestAnimationFrame(() => finishPendingSearchPaint(paintGeneration));
       }
+    }
+    // Install the replacement rows before the browser can paint the empty virtual spacers.
+    if (replaceVisibleWindow && books.length && catalogLayoutFrame) {
+      cancelAnimationFrame(catalogLayoutFrame);
+      flushCatalogLayout();
     }
     if (!books.length && !state.loading && !searchAwaitingIndex) {
       requestAnimationFrame(() => {
@@ -11524,6 +11607,8 @@
     // A type/mode change can enter this path from an existing result set.
     // Clear its data as well as its DOM so export cannot use stale rows while
     // the new prepared view is still being restored or built.
+    releaseHeldSearchView();
+    committedCatalogueView = null;
     renderedBooks = []; renderedCount = 0;
     prepareCatalogSelection(); updateCatalogSelectionHeader();
     pendingSearchPaint = null;
@@ -11801,23 +11886,33 @@
     return { scroller: geometry.scroller, listOffset: geometry.listOffset, viewportHeight: geometry.viewportHeight,
       scrollTop: Math.max(0, (geometry.scroller ? geometry.scroller.scrollTop : window.scrollY) - geometry.listOffset) };
   }
-  function renderCatalogVirtualWindow(generation = renderGeneration) {
+  function renderCatalogVirtualWindow(generation = renderGeneration, previousRows = null) {
     if (generation !== renderGeneration) return;
     const { row, gap } = catalogVirtualStep();
-    const top = node('div', 'catalog-virtual-spacer');
-    const bottom = node('div', 'catalog-virtual-spacer');
-    top.style.display = 'none';
-    bottom.style.height = `${Math.max(0, renderedBooks.length * (row + gap) - gap)}px`;
-    catalogTopSpacer = top; catalogBottomSpacer = bottom;
+    const reuse = previousRows && renderedBooks.length && catalogTopSpacer?.parentNode === el.bookList && catalogBottomSpacer?.parentNode === el.bookList;
+    if (reuse) {
+      // A row's actions capture its book and logical index. Both must still match.
+      for (const [index, rowNode] of catalogRowNodes) {
+        if (previousRows[index] === renderedBooks[index]) continue;
+        rowNode.remove();
+        catalogRowNodes.delete(index);
+      }
+    } else {
+      catalogTopSpacer = node('div', 'catalog-virtual-spacer');
+      catalogBottomSpacer = node('div', 'catalog-virtual-spacer');
+      catalogRowNodes.clear();
+      el.bookList.replaceChildren(catalogTopSpacer, catalogBottomSpacer);
+    }
+    catalogTopSpacer.style.display = 'none';
+    catalogBottomSpacer.style.display = '';
+    catalogBottomSpacer.style.height = `${Math.max(0, renderedBooks.length * (row + gap) - gap)}px`;
     catalogWindowStart = -1; catalogWindowEnd = -1;
-    catalogRowNodes.clear();
     renderedCount = renderedBooks.length;
-    el.bookList.replaceChildren(top, bottom);
     invalidateCatalogGeometry();
     scheduleCatalogRestoreState();
   }
   function paintCatalogWindow() { requestCatalogLayout({ rows: true }); }
-  function flushCatalogLayout() {
+  function flushCatalogLayout(frameTime) {
     catalogLayoutFrame = 0;
     const work = catalogLayoutPending; catalogLayoutPending = {};
     if (catalogRestoreDisposed || !el.bookList?.isConnected) return;
@@ -11887,7 +11982,16 @@
       diagLog('catalog_virtual_window', { totalRows: count, start, end, scrollTop: metrics.scrollTop, viewportHeight: metrics.viewportHeight, scroller: geometry.scroller?.id || 'window' });
       scheduleCatalogRestoreState(250);
       recordFirstCatalogueRows({ resultRows: count, paintedRows: end - start, rowBuildMs, domCommitMs });
-      finishPendingSearchPaint(searchRunGeneration, { rowBuildMs, domCommitMs, paintedRows: end - start });
+      const pending = pendingSearchPaint;
+      if (pending) {
+        const report = () => {
+          if (pendingSearchPaint === pending) finishPendingSearchPaint(pending.generation, { rowBuildMs, domCommitMs, paintedRows: end - start });
+        };
+        // Synchronous replacement can finish between frames. Include the wait
+        // for the first paint opportunity in the user's input-to-display timing.
+        if (frameTime === undefined) requestAnimationFrame(report);
+        else report();
+      }
     }
     if (restoring) restoreCatalogueScrollIfNeeded(metrics, geometry);
     focusPendingCatalogRow();
@@ -12195,8 +12299,17 @@
     const valid = validManualSelectionIds();
     if (catalogSelection.source === renderedBooks && catalogSelection.validIds === valid) return;
     const ids = new Set();
-    if (valid.size) for (const book of renderedBooks) {
-      for (const id of deletableRecordIds(book)) if (valid.has(id)) ids.add(id);
+    if (valid.size) {
+      const addRecord = book => {
+        const id = deletableRecordId(book);
+        if (id && valid.has(id)) ids.add(id);
+      };
+      for (const book of renderedBooks) {
+        if (book._editionGroup) {
+          for (const edition of book._editionGroup) addRecord(edition);
+        } else addRecord(book);
+        if (ids.size === valid.size) break;
+      }
     }
     let selectedCount = 0;
     for (const id of ids) if (state.selectedManualIds.has(id)) selectedCount += 1;
@@ -12230,7 +12343,7 @@
     if (!selectAll) return;
     selectAll.checked = catalogSelection.ids.size > 0 && catalogSelection.selectedCount === catalogSelection.ids.size;
     selectAll.indeterminate = catalogSelection.selectedCount > 0 && !selectAll.checked;
-    selectAll.disabled = catalogSelection.ids.size === 0;
+    selectAll.disabled = holdingSearchView || catalogSelection.ids.size === 0;
   }
   function updateBulkActions() {
     validManualSelectionIds();
@@ -13029,6 +13142,8 @@
     catalogRestoreDialogObserver?.disconnect(); catalogRestoreDialogObserver = null;
     catalogRestoreEventDisposers.splice(0).forEach(dispose => dispose());
     renderGeneration += 1;
+    releaseHeldSearchView();
+    committedCatalogueView = null;
     pendingSearchPaint = null;
     activeColumnResizeCleanup?.();
     if (catalogWindowFrame) cancelAnimationFrame(catalogWindowFrame);
