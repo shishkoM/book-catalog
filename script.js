@@ -19,8 +19,8 @@
   let personalFolderPickerStack = [];
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
-  const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 289;
+  const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v6';
+  const BUILD_TRACKING_ID = 290;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -3242,6 +3242,18 @@
     return value instanceof Uint32Array ? value.byteLength :
       value.codes.byteLength + value.values.reduce((total, text) => total + 40 + text.length * 2, 0);
   }
+  function compactPayloadBytes(fields, first, grams) {
+    const encoder = new TextEncoder();
+    let bytes = (first?.byteLength || 0) + (grams?.byteLength || 0);
+    for (const [, column] of fields) {
+      if (column instanceof Uint32Array) bytes += column.byteLength;
+      else {
+        bytes += column.codes.byteLength;
+        for (const text of column.values) bytes += encoder.encode(text).byteLength;
+      }
+    }
+    return bytes;
+  }
   function validLargeColumn(value, count) {
     if (value instanceof Uint32Array) return value.length === count;
     return Boolean(value && (value.codes instanceof Uint8Array || value.codes instanceof Uint16Array) &&
@@ -3410,7 +3422,7 @@
       if (largeSearchMasks.source !== books || books !== combinedBooks()) return null;
       largeSearchAttempted.add(books);
       largeSearchMasks.fields = map; largeSearchMasks.grams = grams; largeSearchMasks.first = selected.includes('title') ? first : null; largeSearchMasks.bytes = bytes + 4096; largeSearchMasks.persisted = persisted;
-      if (persisted) saveIndexSize('search', bytes, false);
+      if (persisted) saveIndexSize('search-compact', compactPayloadBytes(map, first, grams), true);
       diagLog('large_search_masks_ready', { catalogueBooks: books.length, bytes, fields: selected, grams: hasGrams, restored: Boolean(saved),
         elapsedMs: +(searchDiagNow() - started).toFixed(3) });
       return largeSearchMasks;
@@ -4060,6 +4072,7 @@
         largeSearchMasks.source = books; largeSearchMasks.fields = saved.map;
         largeSearchMasks.grams = saved.grams; largeSearchMasks.first = saved.first;
         largeSearchMasks.bytes = saved.bytes + 4096; largeSearchMasks.persisted = true;
+        saveIndexSize('search-compact', compactPayloadBytes(saved.map, saved.first, saved.grams), true);
         largeSearchAttempted.add(books);
         diagLog('search_startup_compact_restored', { catalogueBooks: books.length, bytes: saved.bytes });
       }
@@ -9415,21 +9428,41 @@
       const target = targets[i];
       if (!target) return;
       if ((short === 'search' || short === 'fieldSearch') && combinedBooks().length >= LARGE_SEARCH_THRESHOLD && state.refreshSettings.indexes?.search !== false) {
-        if (largeSearchMasks.source === combinedBooks() && largeSearchMasks.fields.size) {
-          target.textContent = short === 'fieldSearch' ? `${FIELD_INDEX_FIELDS.length} עמודות באינדקס הקומפקטי` :
-            `אינדקס קומפקטי: ${formatIndexSize(largeSearchMasks.bytes)}${largeSearchMasks.persisted ? ' (נשמר)' : ' (בזיכרון)'}`;
-        } else target.textContent = largeSearchMasks.promise ? 'מכין אינדקס קומפקטי…' : 'אינדקס קומפקטי לפי דרישה';
+        const live = largeSearchMasks.source === combinedBooks() && largeSearchMasks.fields.size;
+        if (live && largeSearchMasks.persisted) {
+          const bytes = readIndexSize('search-compact')?.bytes ?? compactPayloadBytes(largeSearchMasks.fields, largeSearchMasks.first, largeSearchMasks.grams);
+          target.textContent = short === 'fieldSearch' ? 'כלול באינדקס החיפוש' : `שמור: ${formatIndexSize(bytes)}`;
+        } else {
+          target.textContent = 'בודק…';
+          missing.push({ dbKey, short, target, compact: true });
+        }
         return;
       }
       const cached = readIndexSize(short);
-      if (cached) target.textContent = `גודל: ${formatIndexSize(cached.bytes)} ${cached.exact ? '(בתים בפועל)' : '(הערכה)'}`;
+      if (cached) target.textContent = indexSizeLabel(cached.bytes, cached.exact);
       else { target.textContent = 'גודל: מחשב…'; missing.push({ dbKey, short, target }); }
     });
     if (!missing.length) return;
     let db;
     try {
       db = await openCatalogCache();
+      let compactChecked = false, compact = null;
       for (const item of missing) {
+        if (item.compact) {
+          if (!compactChecked) {
+            const record = await new Promise((resolve, reject) => {
+              const request = db.transaction('catalogs', 'readonly').objectStore('catalogs').get(LARGE_SEARCH_RECORD_KEY);
+              request.onsuccess = () => resolve(request.result || null); request.onerror = () => reject(request.error);
+            });
+            compact = compactIndexAuditInfo(record, null);
+            compactChecked = true;
+          }
+          if (compact) {
+            saveIndexSize('search-compact', compact.bytes, true);
+            item.target.textContent = item.short === 'fieldSearch' ? 'כלול באינדקס החיפוש' : indexSizeLabel(compact.bytes, true);
+            continue;
+          }
+        }
         let record = await new Promise((resolve, reject) => {
           const request = db.transaction('catalogs', 'readonly').objectStore('catalogs').get(item.dbKey);
           request.onsuccess = () => resolve(request.result || null);
@@ -9453,7 +9486,7 @@
           }
           if (found) {
             if (found === FIELD_INDEX_FIELDS.length) saveIndexSize('fieldSearch', total, allExact); else clearIndexSize('fieldSearch');
-            item.target.textContent = `גודל: ${formatIndexSize(total)} (${found}/${FIELD_INDEX_FIELDS.length} עמודות${allExact ? '; בתים בפועל נמדדו' : '; כולל אומדן'}${found < FIELD_INDEX_FIELDS.length ? '; חסרות עמודות' : ''})`;
+            item.target.textContent = `${indexSizeLabel(total, allExact)} · ${found}/${FIELD_INDEX_FIELDS.length}`;
           } else { clearIndexSize('fieldSearch'); item.target.textContent = 'לא נבנה'; }
           continue;
         }
@@ -9477,7 +9510,7 @@
             } else if (record.version >= 10) complete = false;
           }
           if (complete) saveIndexSize(item.short, bytes, totalExact); else clearIndexSize(item.short);
-          item.target.textContent = `גודל: ${formatIndexSize(bytes)} ${totalExact ? '(גודל שמור מדויק)' : '(הערכה; לפני דחיסה)'}${complete ? '' : ' — חסרה רשומת החיפוש הקצר'}`;
+          item.target.textContent = `${indexSizeLabel(bytes, totalExact)}${complete ? '' : ' · חלקי'}`;
           if (!compressed) scheduleIndexRecordCompression(item.dbKey, record);
         }
         await delay(0);
@@ -9491,21 +9524,25 @@
     return Boolean(record?.compressedData && ['gzip-json-v1', 'binary-search-v1', 'gzip-binary-search-v1'].includes(record.storageFormat));
   }
 
+  function indexSizeLabel(bytes, exact) {
+    return `שמור: ${exact ? '' : '≈'}${formatIndexSize(bytes)}`;
+  }
+
   function compactIndexAuditInfo(record, books = combinedBooks()) {
-    if (!record || record.version !== 3 || record.bookCount !== books.length ||
-        !recordMatchesCatalogSnapshot(record, books) ||
-        !(record.first instanceof Uint8Array) || record.first.length !== books.length ||
-        !(record.grams instanceof Uint32Array) || record.grams.length !== books.length * LARGE_GRAM_WORDS ||
+    const count = record?.bookCount;
+    if (!record || record.version !== 3 || !Number.isSafeInteger(count) || count < 0 ||
+        (books && (count !== books.length || !recordMatchesCatalogSnapshot(record, books))) ||
+        !(record.first instanceof Uint8Array) || record.first.length !== count ||
+        !(record.grams instanceof Uint32Array) || record.grams.length !== count * LARGE_GRAM_WORDS ||
         !Array.isArray(record.fields)) return null;
     const selected = ['*', ...FIELD_INDEX_FIELDS];
     if (record.fields.length !== selected.length ||
-        !record.fields.every((pair, i) => Array.isArray(pair) && pair[0] === selected[i] && validLargeColumn(pair[1], books.length)) ||
+        !record.fields.every((pair, i) => Array.isArray(pair) && pair[0] === selected[i] && validLargeColumn(pair[1], count)) ||
         !(record.fields[0][1] instanceof Uint32Array)) return null;
-    // Typed payloads have exact lengths, but IndexedDB's string/object overhead
-    // is estimated. Count the shared compact record only once.
-    const bytes = record.fields.reduce((total, pair) => total + largeColumnBytes(pair[1]),
-      record.first.byteLength + record.grams.byteLength) + 4096;
-    return { short: 'search', bytes, exact: false, compressed: false, complete: true,
+    // Count the actual binary arrays and UTF-8 dictionary contents, without
+    // invented object headers or estimated IndexedDB overhead.
+    const bytes = compactPayloadBytes(record.fields, record.first, record.grams);
+    return { short: 'search', bytes, exact: true, compressed: false, complete: true,
       missing: false, compact: true, fields: selected.slice(1) };
   }
 
@@ -9513,7 +9550,7 @@
     const button = el.verifyIndexSizes, status = el.indexSizeAuditStatus;
     if (button?.disabled) return;
     if (button) { button.disabled = true; button.textContent = 'מודד…'; }
-    if (status) status.textContent = `מודד מחדש את כל רשומות האינדקס, כולל ${FIELD_INDEX_FIELDS.length} אינדקסי העמודות…`;
+    if (status) status.textContent = 'מודד…';
     const results = []; let db;
     const readRecord = async (key) => new Promise((resolve, reject) => {
       const request = db.transaction('catalogs', 'readonly').objectStore('catalogs').get(key);
@@ -9522,23 +9559,36 @@
     try {
       db = await openCatalogCache();
       const compactRecord = await readRecord(LARGE_SEARCH_RECORD_KEY);
-      const compact = compactIndexAuditInfo(compactRecord);
+      const compact = compactIndexAuditInfo(compactRecord, null);
       if (compact) {
         results.push(compact);
-        saveIndexSize('search', compact.bytes, false);
+        saveIndexSize('search-compact', compact.bytes, true);
         const target = el.refreshIndexList?.querySelector('[data-index-size="search"]');
-        if (target) target.textContent = `אינדקס קומפקטי: ${formatIndexSize(compact.bytes)} (נשמר; אומדן אחסון)`;
+        if (target) target.textContent = indexSizeLabel(compact.bytes, true);
       }
       for (const [dbKey, indexShort] of [['searchIndex', 'search'], ['topicsIndex', 'topics'], ['authorsIndex', 'authors']]) {
         const short = compact && indexShort === 'search' ? 'search-legacy' : indexShort;
         let record = await readRecord(dbKey);
         if (!record) {
-          if (short === 'search-legacy') {
+          if (indexShort === 'search') {
             const sidecar = await readRecord('searchIndexShort');
-            if (sidecar) results.push({ short, bytes: hasStoredIndexPayload(sidecar) ? sidecar.compressedData.byteLength : await estimateStoredSizeBytes(sidecar), exact: hasStoredIndexPayload(sidecar), compressed: false, complete: true, missing: false });
-            continue;
+            if (sidecar) {
+              const exact = hasStoredIndexPayload(sidecar);
+              const bytes = exact ? sidecar.compressedData.byteLength : await estimateStoredSizeBytes(sidecar);
+              results.push({ short, bytes, exact, compressed: exact && sidecar.storageFormat.startsWith('gzip-'), complete: false, missing: false });
+              if (!compact) {
+                clearIndexSize(short);
+                const target = el.refreshIndexList?.querySelector('[data-index-size="search"]');
+                if (target) target.textContent = indexSizeLabel(bytes, exact) + ' · חלקי';
+              }
+              continue;
+            }
+            if (compact) continue;
           }
-          clearIndexSize(short); results.push({ short, bytes: 0, exact: false, compressed: false, complete: false, missing: true }); continue;
+          clearIndexSize(short);
+          const target = el.refreshIndexList?.querySelector(`[data-index-size="${short}"]`);
+          if (target) target.textContent = 'לא נבנה';
+          results.push({ short, bytes: 0, exact: false, compressed: false, complete: false, missing: true }); continue;
         }
         let exact = hasStoredIndexPayload(record);
         if (!exact && indexRecordPersistenceEnabled(dbKey) && indexRecordMatchesRelease(record, dbKey, { log: false })) {
@@ -9564,7 +9614,7 @@
         if (short !== 'search-legacy') { if (complete) saveIndexSize(short, bytes, Boolean(exact)); else clearIndexSize(short); }
         results.push({ short, bytes, exact: Boolean(exact), compressed, complete, missing: false, missingParts: complete ? [] : ['searchIndexShort'] });
         const target = el.refreshIndexList?.querySelector(`[data-index-size="${short}"]`);
-        if (target) target.textContent = `גודל: ${formatIndexSize(bytes)} ${exact ? '(גודל שמור; מדויק)' : '(אומדן)'}${complete ? '' : ' — חסרה רשומת החיפוש הקצר'}`;
+        if (target) target.textContent = `${indexSizeLabel(bytes, exact)}${complete ? '' : ' · חלקי'}`;
         await delay(0);
       }
       // Column search is stored as 12 independent records; audit every one, not a
@@ -9585,22 +9635,18 @@
       if (compact) clearIndexSize('fieldSearch');
       else if (fieldFound === FIELD_INDEX_FIELDS.length) saveIndexSize('fieldSearch', fieldTotal, fieldExact); else clearIndexSize('fieldSearch');
       const fieldTarget = el.refreshIndexList?.querySelector('[data-index-size="fieldSearch"]');
-      if (fieldTarget && compact) fieldTarget.textContent = `${compact.fields.length}/${FIELD_INDEX_FIELDS.length} עמודות באינדקס הקומפקטי (כלולות בגודל החיפוש)`;
-      else if (fieldTarget) fieldTarget.textContent = fieldFound ? `גודל: ${formatIndexSize(fieldTotal)} (${fieldFound}/${FIELD_INDEX_FIELDS.length} עמודות${fieldExact ? '; בתים בפועל נמדדו' : '; כולל אומדן'}${fieldFound < FIELD_INDEX_FIELDS.length ? '; חסרות עמודות' : ''})` : 'לא נבנה';
+      if (fieldTarget && compact) fieldTarget.textContent = 'כלול באינדקס החיפוש';
+      else if (fieldTarget) fieldTarget.textContent = fieldFound ? `${indexSizeLabel(fieldTotal, fieldExact)} · ${fieldFound}/${FIELD_INDEX_FIELDS.length}` : 'לא נבנה';
       if (!compact || fieldFound) results.push({ short: compact ? 'fieldSearch-legacy' : 'fieldSearch', bytes: fieldTotal, exact: fieldFound > 0 && fieldExact, compressed: fieldFound > 0 && fieldCompressed, complete: compact || fieldFound === FIELD_INDEX_FIELDS.length, found: fieldFound, totalFields: FIELD_INDEX_FIELDS.length, fields: fieldDetails, missing: fieldFound === 0 });
       const present = results.filter(item => !item.missing), total = present.reduce((sum, item) => sum + item.bytes, 0);
       const hasMissing = results.some(item => item.missing || item.complete === false);
       const hasEstimates = present.some(item => !item.exact);
-      const allExact = present.length > 0 && !hasMissing && !hasEstimates;
+      const allExact = present.length > 0 && !hasEstimates;
       const allCompressed = allExact && present.every(item => item.compressed);
-      let measurement = allCompressed ? ' — כל הרשומות נמדדו לפי הבתים הדחוסים'
-        : allExact ? ' — כל הרשומות נמדדו לפי הבתים השמורים בפועל'
-        : !present.length ? ' — לא נמצאו רשומות אינדקס שמורות'
-        : hasEstimates ? ' — כולל אומדנים לרשומות שלא ניתן למדוד במדויק'
-        : ' — הרשומות הקיימות נמדדו לפי הבתים השמורים בפועל';
-      if (hasMissing) measurement += '; חסרות רשומות אינדקס';
-      let message = `סך נתוני כל האינדקסים: ${formatIndexSize(total)}${measurement}. פירוט: ` + results.map(item => `${item.short}: ${item.missing ? 'לא נבנה' : formatIndexSize(item.bytes)}${item.missingParts?.length ? ' (חסרה רשומת החיפוש הקצר)' : ''}`).join(' | ') + `; אינדקסי עמודות: ${compact ? compact.fields.length : fieldFound}/${FIELD_INDEX_FIELDS.length}${compact ? ' (כלולים באינדקס החיפוש, נספר פעם אחת)' : ''}.`;
-      try { if (navigator.storage?.estimate) { const estimate = await navigator.storage.estimate(); if (Number.isFinite(estimate.usage)) { message += ` שימוש כולל באחסון סביבת אוצריא: ${formatIndexSize(estimate.usage)}`; if (Number.isFinite(estimate.quota)) message += ` מתוך ${formatIndexSize(estimate.quota)}`; message += ' (כולל נתונים נוספים של סביבת אוצריא).'; } } } catch (_) {}
+      const legacyBytes = present.filter(item => item.short.endsWith('-legacy')).reduce((sum, item) => sum + item.bytes, 0);
+      const message = present.length
+        ? `סה״כ שמור: ${hasEstimates ? '≈' : ''}${formatIndexSize(total)}${legacyBytes ? ' · כולל אינדקסים קודמים' : ''}`
+        : 'לא נמצאו אינדקסים שמורים';
       if (status) status.textContent = message;
       diagLog('index_size_audit_complete', { indexes: results, totalBytes: total, allExact, allCompressed, hasMissing, hasEstimates, browserStorageUsage: await (async () => { try { return (await navigator.storage?.estimate?.())?.usage ?? null; } catch (_) { return null; } })() });
     } catch (error) {
@@ -9635,6 +9681,7 @@
         tx.onerror = () => reject(tx.error || new Error('מחיקת המטמון נכשלה'));
         tx.onabort = () => reject(tx.error || new Error('מחיקת המטמון בוטלה'));
       });
+      try { localStorage.removeItem(INDEX_SIZE_META_KEY); } catch (_) {}
       // Clear the in-memory catalogue too. Otherwise the visible external books
       // remain on screen and loadHostBooks() can carry them forward into the next cache.
       lastSearchRecord = null; clearTimeout(lastSearchSaveTimer);
@@ -9823,7 +9870,7 @@
   }
 
   async function deletePersistedDerivedIndex(key) {
-    let db; try { db = await openCatalogCache(); await new Promise((resolve, reject) => { const tx = db.transaction('catalogs', 'readwrite'); const store = tx.objectStore('catalogs'); store.delete(`${key}Index`); store.delete(`indexRelease:${key}Index`); if (key === 'search') { store.delete('searchIndexShort'); store.delete('indexRelease:searchIndexShort'); store.delete(LARGE_SEARCH_RECORD_KEY); clearLargeSearchMasks(); largeSearchAttempted = new WeakSet(); } tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); }); }
+    let db; try { db = await openCatalogCache(); await new Promise((resolve, reject) => { const tx = db.transaction('catalogs', 'readwrite'); const store = tx.objectStore('catalogs'); store.delete(`${key}Index`); store.delete(`indexRelease:${key}Index`); if (key === 'search') { store.delete('searchIndexShort'); store.delete('indexRelease:searchIndexShort'); store.delete(LARGE_SEARCH_RECORD_KEY); clearIndexSize('search-compact'); clearLargeSearchMasks(); largeSearchAttempted = new WeakSet(); } tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); }); clearIndexSize(key); }
     finally { try { db?.close(); } catch (_) {} }
   }
 
