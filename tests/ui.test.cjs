@@ -674,3 +674,21 @@ test('large distinct-author dictionary uses cooperative exact order beyond 8192 
     }
   } finally { c.catalogHeavyScheduler.dispose(); }
 });
+
+test('compact sort vector survives a temporary large sort memory peak within the shared budget', async () => {
+  const { loadSearchRuntime } = require('./helpers/search-runtime.cjs');
+  const c = loadSearchRuntime({ extraExports: 'sortCatalogAsync,catalogHeavyScheduler,catalogMemoryBudget,syncCatalogMemoryBudget,matchingTitlePositions,' });
+  try {
+    const books = c.setBooks(Array.from({length:5000},(_,i)=>({id:String(i),title:'ספר '+i,author:'מחבר '+i%5,repository:'אוצריא'})));
+    await c.sortCatalogAsync(books,'title','asc',null);
+    const release = c.catalogMemoryBudget.pin('test:temporary-job');
+    try {
+      c.catalogMemoryBudget.track('test:temporary-job',{bytes:140*1024*1024,entries:1,evict(){}});
+      c.syncCatalogMemoryBudget();
+      assert.ok(c.matchingTitlePositions(books));
+    } finally { c.catalogMemoryBudget.remove('test:temporary-job'); release(); }
+    assert.ok(c.matchingTitlePositions(books));
+    c.invalidateCatalogDerivedData();
+    assert.equal(c.matchingTitlePositions(books),null);
+  } finally { c.catalogHeavyScheduler.dispose(); }
+});

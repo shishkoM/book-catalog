@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v5';
-  const BUILD_TRACKING_ID = 283;
+  const BUILD_TRACKING_ID = 284;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -669,7 +669,11 @@
     if (secondarySortOrder?.source !== catalogDerivedCache.books) clearSecondarySortOrder();
     const sortOwner = secondarySortOrder;
     trackCatalogMemory('sort:secondary', sortOwner, sortOwner?.positions.byteLength || 0, sortOwner ? 1 : 0,
-      () => { if (secondarySortOrder === sortOwner) clearSecondarySortOrder(); });
+      () => { if (secondarySortOrder === sortOwner) clearSecondarySortOrder(); },
+      // A 1M-book positional vector costs only 4MB. Preserve a small vector
+      // while a cold sort/group task briefly exceeds the derived-memory budget;
+      // it remains fully charged and is discarded on any snapshot change.
+      () => sortOwner.source === catalogDerivedCache.books && sortOwner.positions.byteLength <= 8 * 1024 * 1024);
     const base = unfilteredViewCache;
     trackCatalogMemory('view:base', base.books && base, base.books ? catalogRowsMemoryBytes(base.books, base.source?.length, base.key) : 0, base.books ? 1 : 0,
       () => { if (unfilteredViewCache === base) unfilteredViewCache = { source: null, key: '', books: null }; if (numericQueryViewCache?.rows === base.books) { numericQueryViewCache = null; catalogMemoryOwners.delete('view:numeric'); catalogMemoryBudget.remove('view:numeric'); } scheduleCatalogMemorySync(); },
