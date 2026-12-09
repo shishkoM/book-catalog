@@ -3926,7 +3926,7 @@
     return { rows: finalRows, grouped: true, prioritized: true, candidateCount: singletons ? finalRows.length : physicalMatches, matchCount: singletons ? finalRows.length : physicalMatches, membership: 'direct-compact' };
   }
 
-  function negativeSignatureVerifier(candidateCount, candidates, signatures, clause) {
+  function* negativeSignatureVerifier(books, candidateCount, candidates, signatures, clause) {
     const mask = largeGramSignature(clause.value, new Uint32Array(LARGE_GRAM_WORDS));
     const offsets = [];
     for (let i = 0; i < mask.length; i++) if (mask[i]) offsets.push(i);
@@ -3942,8 +3942,13 @@
       const p = Math.floor(i * candidateCount / 32);
       if (absent(candidates ? candidates[p] : p)) hits++;
     }
-    if (hits < 4) return null;
     const exact = { clauses: [clause] };
+    if (hits < 4) {
+      // Common words can instead be proven present in a normalized field.
+      // A missing dictionary hit says nothing about the other fields.
+      const present = yield* largeDictionaryTextProof(books, [clause.value]);
+      return present ? (book, position) => !present(position) && matchesAdvancedQuery(book, exact) : null;
+    }
     return (book, position) => absent(position) || matchesAdvancedQuery(book, exact);
   }
 
@@ -4014,7 +4019,7 @@
     if (useIndexes && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false &&
         count >= 1024 && largeSearchMasks.source === books && largeSearchMasks.grams) {
       for (const clause of residual.clauses) if (clause.kind === 'not') {
-        const verifier = negativeSignatureVerifier(count, candidates, largeSearchMasks.grams, clause);
+        const verifier = yield* negativeSignatureVerifier(books, count, candidates, largeSearchMasks.grams, clause);
         if (verifier) negatives.set(clause, verifier);
       }
     }

@@ -204,6 +204,26 @@ async function verifyActionablePrefix(browser) {
     await page.evaluate(() => __releaseDelayedSearch());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await page.evaluate(() => __catalogTest.snapshot().rows), 0);
+    // Closing an old text preview must also invalidate its outstanding SDK call.
+    await page.evaluate(async () => {
+      await __catalogTest.query('סוג:text');
+      const call = window.Otzaria.call;
+      window.Otzaria.call = function(method, args) {
+        if (method === 'library.getBookContent') return new Promise(resolve => { globalThis.__finishPreview = resolve; });
+        return call.call(this, method, args);
+      };
+    });
+    const infoButtons = page.locator('#bookList').getByRole('button', { name: 'פרטים נוספים ותצוגה מקדימה' });
+    await infoButtons.first().click();
+    await page.waitForFunction(() => typeof __finishPreview === 'function');
+    await page.locator('#detailsBody .details-actions button').waitFor({ state: 'visible' });
+    await page.evaluate(() => { globalThis.__finishPreviousPreview = __finishPreview; delete globalThis.__finishPreview; });
+    await page.keyboard.press('Escape');
+    await infoButtons.nth(1).click();
+    await page.waitForFunction(() => typeof __finishPreview === 'function');
+    await page.evaluate(() => { __finishPreviousPreview('תוכן קודם'); __finishPreview('תוכן עדכני'); });
+    await page.locator('#detailsBody .details-preview-text').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#detailsBody .details-preview-text').allTextContents().then(items => items.join('')), 'תוכן עדכני');
     assert.deepEqual(session.errors, []);
     assert.deepEqual(server.failures, []);
   } finally {

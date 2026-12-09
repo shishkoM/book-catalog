@@ -224,6 +224,25 @@ test('selection includes every edition and a one-record toggle never iterates fu
   assert.equal(ui.getSelection().selectedCount, 0);
 });
 
+test('changing results cancels a pending whole-result selection scan', () => {
+  const timers = [];
+  const ui = loadUi({ setTimeout(fn) { timers.push(fn); } });
+  const visible = book(1), elsewhere = book(2);
+  ui.state.manualBooks = [visible, elsewhere];
+  ui.setSelectionUi();
+  const filler = book(9, { catalogSource: 'otzaria' });
+  ui.setRows([visible, ...Array(5000).fill(filler)]);
+  ui.prepareCatalogSelection();
+  assert.equal(ui.getSelection().pending, true);
+  ui.setCatalogSelection(['1'], true);
+  ui.setRows([elsewhere]);
+  ui.prepareCatalogSelection();
+  while (timers.length) timers.shift()();
+  assert.deepEqual([...ui.getSelection().ids], ['2']);
+  assert.equal(ui.getSelection().selectedCount, 0);
+  assert.deepEqual([...ui.state.selectedManualIds], ['1']);
+});
+
 test('column reorder/hide uses cached availability, equal counts with changed data do not', () => {
   const ui = loadUi();
   const rows = [book(1, { note: '' })];
