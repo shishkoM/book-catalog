@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 295;
+  const BUILD_TRACKING_ID = 296;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -1126,11 +1126,12 @@
     // Lazy rendering deliberately leaves rows for later scrolling; that is not
     // a loading operation. Show the indicator only for an explicit operation
     // (for example, a submitted search or a repository refresh).
-    const shouldShow = Boolean(visible || searchInProgress);
+    const shouldShow = Boolean(visible || searchInProgress) && (!holdingSearchView || catalogRefreshInProgress || state.loading);
     const label = el.catalogLoadingStatus.querySelector('span:not(.catalog-loading-spinner)');
     // The cache may contain an index for an older catalogue snapshot. Only call
     // the index ready when it belongs to the exact current combined book list.
-    if (label) label.textContent = searchInProgress ? 'מחפש ספרים…' : 'מכין תצוגת ספרים…';
+    const message = searchInProgress ? 'מחפש ספרים…' : 'מכין תצוגת ספרים…';
+    if (shouldShow && label && label.textContent !== message) label.textContent = message;
     el.catalogLoadingStatus.classList.toggle('hidden', !shouldShow);
     el.catalogLoadingStatus.setAttribute('aria-hidden', String(!shouldShow));
   }
@@ -1217,8 +1218,8 @@
           showNotice('עדיין לא נטענו ספרים לחיפוש. המתן לטעינת המאגרים ונסה שוב.', false, true);
           return;
         }
-        // Show immediate, visible feedback before any asynchronous index work.
-        showNotice('החיפוש הופעל. בודק את אינדקס החיפוש…', false, true);
+        // On an existing list, the inline search status leaves the table in place.
+        if (!canHoldSearchView(books, unfilteredViewKey())) showNotice('החיפוש הופעל. בודק את אינדקס החיפוש…', false, true);
         runPendingSearch();
       } catch (error) {
         console.error('[book-catalog] Search button handler failed', error);
@@ -1473,19 +1474,21 @@
     holdingSearchView = true;
     el.bookList.inert = true;
     el.bookList.setAttribute('aria-busy', 'true');
-    el.searchResultCount?.classList.add('search-pending');
-    if (el.exportSearchExcel) el.exportSearchExcel.disabled = true;
+    el.query?.closest?.('.search-tools')?.setAttribute('aria-busy', 'true');
+    if (el.exportSearchExcel) el.exportSearchExcel.inert = true;
     const toggle = el.catalogHeader?.querySelector('.select-visible-books');
-    if (toggle) toggle.disabled = true;
+    if (toggle) toggle.inert = true;
   }
   function releaseHeldSearchView() {
     if (!holdingSearchView) return;
     holdingSearchView = false;
     el.bookList.inert = false;
     el.bookList.removeAttribute('aria-busy');
-    el.searchResultCount?.classList.remove('search-pending');
-    if (el.exportSearchExcel) el.exportSearchExcel.disabled =
-      !renderedBooks.length || !appliedSearchQuery || committedCatalogueView?.query !== appliedSearchQuery;
+    el.query?.closest?.('.search-tools')?.removeAttribute('aria-busy');
+    if (el.exportSearchExcel) {
+      el.exportSearchExcel.inert = false;
+      el.exportSearchExcel.disabled = !renderedBooks.length || !appliedSearchQuery || committedCatalogueView?.query !== appliedSearchQuery;
+    }
     updateCatalogSelectionHeader();
   }
   function showSearchPendingView() {
@@ -3736,7 +3739,7 @@
       largeSearchMasks.source === books && largeSearchMasks.fields.size &&
       numericQueryViewCache?.source === books && numericQueryViewCache.viewKey === key;
     const previousSearchReady = committedCatalogueView?.source === books && committedCatalogueView.key === key && committedCatalogueView.query;
-    return ready || previousSearchReady ? 24 : 80;
+    return ready || previousSearchReady ? 8 : 80;
   }
 
   function* directCompactSearchRows(books, query, viewKey, useIndexes) {
@@ -11105,7 +11108,7 @@
     const previousRows = reuseHeader ? renderedBooks : null;
     releaseHeldSearchView();
     committedCatalogueView = { source: allBooks, key: initialViewKey, query: appliedSearchQuery };
-    clearVisibleColumnValues();
+    if (!reuseHeader) clearVisibleColumnValues();
     renderedBooks = books; renderedColumns = columns; scheduleCatalogMemorySync(); renderedCount = 0;
     pendingCatalogFocusIndex = null;
     prepareCatalogSelection();
@@ -11114,7 +11117,8 @@
     // the current query has actually been evaluated against a ready index.
     const searchAwaitingIndex = queryNeedsIndex && searchInProgress && !exactRows;
     if (el.searchResultCount) {
-      el.searchResultCount.textContent = hasSearchQuery && !searchAwaitingIndex ? `${books.length.toLocaleString('he-IL')} ספרים נמצאו` : '';
+      const countText = hasSearchQuery && !searchAwaitingIndex ? `${books.length.toLocaleString('he-IL')} ספרים נמצאו` : '';
+      if (el.searchResultCount.textContent !== countText) el.searchResultCount.textContent = countText;
       el.searchResultCount.classList.toggle('hidden', !hasSearchQuery || searchAwaitingIndex);
       el.searchResultCount.setAttribute('aria-hidden', String(!hasSearchQuery || searchAwaitingIndex));
     }
@@ -11133,7 +11137,8 @@
       pendingSearchPaint = { generation: searchRunGeneration, columnsMs, headerMs, virtualSetupMs: null, renderEndAt: null };
     } else pendingSearchPaint = null;
     const virtualStartedAt = searchDiagNow();
-    renderCatalogVirtualWindow(generation, previousRows);
+    const sameRows = previousRows === books;
+    if (!sameRows) renderCatalogVirtualWindow(generation, previousRows);
     const virtualSetupMs = searchDiagNow() - virtualStartedAt;
     // Never show the “no matching books” message while the index is pending.
     el.emptyState.classList.toggle('hidden', books.length !== 0 || state.loading || searchAwaitingIndex);
@@ -11147,9 +11152,9 @@
       pendingSearchPaint.renderEndAt = searchDiagNow();
       searchDiagnostics.renderMs = pendingSearchPaint.renderEndAt - renderWorkStartedAt;
       updateSearchDiagnosticsPanel();
-      if (!books.length) {
+      if (!books.length || sameRows) {
         const paintGeneration = searchRunGeneration;
-        requestAnimationFrame(() => finishPendingSearchPaint(paintGeneration));
+        requestAnimationFrame(() => finishPendingSearchPaint(paintGeneration, { paintedRows: catalogRowNodes.size, domCommitMs: 0, rowBuildMs: 0 }));
       }
     }
     // Install the replacement rows before the browser can paint the empty virtual spacers.
@@ -11888,27 +11893,22 @@
   }
   function renderCatalogVirtualWindow(generation = renderGeneration, previousRows = null) {
     if (generation !== renderGeneration) return;
-    const { row, gap } = catalogVirtualStep();
-    const reuse = previousRows && renderedBooks.length && catalogTopSpacer?.parentNode === el.bookList && catalogBottomSpacer?.parentNode === el.bookList;
-    if (reuse) {
-      // A row's actions capture its book and logical index. Both must still match.
-      for (const [index, rowNode] of catalogRowNodes) {
-        if (previousRows[index] === renderedBooks[index]) continue;
-        rowNode.remove();
-        catalogRowNodes.delete(index);
-      }
+    renderedCount = renderedBooks.length;
+    catalogWindowStart = -1; catalogWindowEnd = -1;
+    if (previousRows && renderedCount && catalogTopSpacer?.parentNode === el.bookList && catalogBottomSpacer?.parentNode === el.bookList) {
+      // Keep both spacers and the old window intact until the new window is
+      // ready. Read scroll position against the last displayed layout.
+      requestCatalogLayout({ rows: true, sticky: true, previousRows });
     } else {
+      const { row, gap } = catalogVirtualStep();
       catalogTopSpacer = node('div', 'catalog-virtual-spacer');
       catalogBottomSpacer = node('div', 'catalog-virtual-spacer');
+      catalogTopSpacer.style.display = 'none';
+      catalogBottomSpacer.style.height = `${Math.max(0, renderedCount * (row + gap) - gap)}px`;
       catalogRowNodes.clear();
       el.bookList.replaceChildren(catalogTopSpacer, catalogBottomSpacer);
+      invalidateCatalogGeometry();
     }
-    catalogTopSpacer.style.display = 'none';
-    catalogBottomSpacer.style.display = '';
-    catalogBottomSpacer.style.height = `${Math.max(0, renderedBooks.length * (row + gap) - gap)}px`;
-    catalogWindowStart = -1; catalogWindowEnd = -1;
-    renderedCount = renderedBooks.length;
-    invalidateCatalogGeometry();
     scheduleCatalogRestoreState();
   }
   function paintCatalogWindow() { requestCatalogLayout({ rows: true }); }
@@ -11941,8 +11941,20 @@
       const end = Math.min(count, start + visibleCount);
       if (start !== catalogWindowStart || end !== catalogWindowEnd || geometry.row !== catalogWindowRowHeight) {
         const startedAt = searchDiagNow(), created = new Map();
-        for (let index = start; index < end; index += 1) if (!catalogRowNodes.has(index)) created.set(index, createBookRow(renderedBooks[index], renderedColumns, index));
-        plan = { count, start, end, step, created, rowBuildMs: searchDiagNow() - startedAt };
+        const retained = work.previousRows ? new Map() : null;
+        if (retained) {
+          const available = new Map();
+          for (const [index, row] of catalogRowNodes) available.set(work.previousRows[index], row);
+          for (let index = start; index < end; index++) {
+            const book = renderedBooks[index], row = available.get(book);
+            if (row) { retained.set(index, row); available.delete(book); }
+          }
+        }
+        const existing = retained || catalogRowNodes;
+        for (let index = start; index < end; index++) {
+          if (!existing.has(index)) created.set(index, createBookRow(renderedBooks[index], renderedColumns, index));
+        }
+        plan = { count, start, end, step, created, retained, rowBuildMs: searchDiagNow() - startedAt };
       }
     }
     // No geometry reads below: shared styles, pinning, scroll and row DOM writes.
@@ -11965,8 +11977,17 @@
     }
     catalogHorizontalSource = null;
     if (plan) {
-      const { count, start, end, step, created, rowBuildMs } = plan;
+      const { count, start, end, step, created, retained, rowBuildMs } = plan;
       const commitStartedAt = searchDiagNow();
+      if (retained) {
+        const keep = new Set(retained.values());
+        for (const row of catalogRowNodes.values()) if (!keep.has(row)) row.remove();
+        catalogRowNodes.clear();
+        for (const [index, row] of retained) {
+          if (row.dataset.renderedIndex !== String(index)) row.dataset.renderedIndex = String(index);
+          catalogRowNodes.set(index, row);
+        }
+      }
       catalogWindowStart = start; catalogWindowEnd = end; catalogWindowRowHeight = geometry.row;
       catalogTopSpacer.style.display = start ? '' : 'none';
       catalogBottomSpacer.style.display = end < count ? '' : 'none';
@@ -12067,7 +12088,7 @@
     const actionsHeader = node('span', 'actions-header');
     const selectAll = document.createElement('input');
     selectAll.type = 'checkbox'; selectAll.className = 'select-visible-books'; selectAll.title = 'בחירת כל הספרים הניתנים למחיקה';
-    selectAll.addEventListener('change', () => setCatalogSelection(catalogSelection.ids, selectAll.checked));
+    selectAll.addEventListener('change', () => { if (!holdingSearchView) setCatalogSelection(catalogSelection.ids, selectAll.checked); });
     selectAll.setAttribute('aria-label', 'בחירת כל הספרים הניתנים למחיקה');
     actionsHeader.append(selectAll);
     fragment.append(actionsHeader);
@@ -12343,7 +12364,8 @@
     if (!selectAll) return;
     selectAll.checked = catalogSelection.ids.size > 0 && catalogSelection.selectedCount === catalogSelection.ids.size;
     selectAll.indeterminate = catalogSelection.selectedCount > 0 && !selectAll.checked;
-    selectAll.disabled = holdingSearchView || catalogSelection.ids.size === 0;
+    selectAll.inert = holdingSearchView;
+    selectAll.disabled = catalogSelection.ids.size === 0;
   }
   function updateBulkActions() {
     validManualSelectionIds();

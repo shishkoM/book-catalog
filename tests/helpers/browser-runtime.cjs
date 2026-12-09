@@ -52,6 +52,9 @@ function instrument(source) {
         return { query: appliedSearchQuery, pending: state.loading || searchInProgress || el.bookList.inert,
           mounted: Boolean(el.bookList.querySelector('[data-rendered-index]')), empty: !el.emptyState.classList.contains('hidden') };
       },
+      mountedBooks() {
+        return new Map([...el.bookList.querySelectorAll('[data-rendered-index]')].map(row => [renderedBooks[Number(row.dataset.renderedIndex)], row]));
+      },
       displayedTitlesMatch() {
         return [...el.bookList.querySelectorAll('[data-rendered-index]')].every(row => {
           const book = renderedBooks[Number(row.dataset.renderedIndex)];

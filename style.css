@@ -226,7 +226,7 @@ dialog::backdrop { background: var(--color-dialog-scrim); }
 .source-label { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: 100%; overflow: visible; white-space: normal; line-height: 1.2; }
 .repository-name-line { display: block; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .repository-name-line:hover { position: relative; z-index: 20; overflow: visible; width: max-content; max-width: min(32rem, 70vw); background: var(--color-surface); box-shadow: 0 0.1rem 0.4rem var(--color-shadow); }
-@media (max-width: 48rem) { #detailsDialog { width: calc(100vw - 0.75rem); max-width: calc(100vw - 0.75rem); } .details-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 48rem) { #detailsDialog { width: calc(100% - 0.75rem); max-width: calc(100% - 0.75rem); } .details-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .repository-order-item { cursor: grab; user-select: none; }
 .repository-order-item:active { cursor: grabbing; }
 .repository-order-item.dragging { opacity: 0.45; }
@@ -728,7 +728,7 @@ dialog .dialog-title-row { color: var(--color-on-surface); background: var(--sur
 .setting-switch-row input[type="checkbox"] { width: 1px; height: 1px; min-height: 0; }
 .personal-folder-enter { overflow-wrap: anywhere; }
 @media (max-width: 48rem) {
-  #authorDialog, #topicDialog, #editionDialog { width: calc(100vw - 1rem); max-width: calc(100vw - 1rem); max-height: calc(100dvh - 1rem); }
+  #authorDialog, #topicDialog, #editionDialog { width: calc(100% - 1rem); max-width: calc(100% - 1rem); max-height: calc(100dvh - 1rem); }
   #authorDialog .related-table-cell, #topicDialog .related-table-cell, #editionDialog .edition-table-cell { font-size: var(--text-meta); }
   .author-dialog-content > .dialog-title-row, .topic-dialog-content > .dialog-title-row, #editionDialog .edition-title-row { padding: var(--space-sm) var(--space-smd); }
 }
@@ -750,9 +750,11 @@ dialog .dialog-title-row { color: var(--color-on-surface); background: var(--sur
   .catalog-loading-spinner { animation: none; }
 }
 
-/* Keep the count and export control in place while the last rows are visible. */
-.search-result-count.search-pending { position: relative; color: transparent; }
-.search-result-count.search-pending::after {
-  content: 'מחפש…'; position: absolute; inset: 0; color: var(--color-on-surface-variant);
-  display: flex; align-items: center; justify-content: center;
-}
+/* Search results can cross a wrapping breakpoint on a single keystroke.
+   Reserve the controls' resting space even when the search is empty. */
+html { scrollbar-gutter: stable; }
+#searchResultCount { min-inline-size: min(100%, calc(8ch + 6em)); font-variant-numeric: tabular-nums; white-space: nowrap; }
+#searchResultCount.hidden, #exportSearchExcel.hidden { display: inline-flex !important; visibility: hidden; }
+.search-progress { visibility: hidden; margin-inline-start: .65em; font-weight: normal; }
+.search-tools[aria-busy="true"] .search-progress { animation: search-progress-visible 0s .35s forwards; }
+@keyframes search-progress-visible { to { visibility: visible; } }
