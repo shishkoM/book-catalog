@@ -256,6 +256,7 @@
   let hostBooksCacheIsComplete = false;
   let catalogSummaryReady = false;
   let cachedHostBooksNeedingViewCleanup = null;
+  const normalizedHostSnapshots = new WeakSet();
   const SOURCE_TITLE_LAYOUT = 1;
   const LEGACY_TITLE_REPAIR_KEY = 'book_catalog_legacy_title_repair_v1';
   // Persist only the proof that old cached source titles were actually repaired.
@@ -1002,7 +1003,7 @@
       if (hasReadyCachedSource && state.hostBooks.length) {
         setCatalogLoadingStatus(false);
         const typeFilterStartedAt = searchDiagNow();
-        rebuildTypeFilter();
+        rebuildTypeFilter(lastSearchRecord || persistedUnfilteredView);
         diagLog('catalogue_startup_type_filter_ready', { elapsedMs: searchDiagNow() - typeFilterStartedAt, catalogueBooks: combinedBooks().length });
         const requestStartedAt = searchDiagNow();
         render();
@@ -4294,6 +4295,8 @@
   function showStartupWindow(rows, total, record, books, viewKey, query) {
     if (!canShowStartupWindow(total) || appliedSearchQuery !== query || viewKey !== unfilteredViewKey() ||
         books !== combinedBooks() || !recordMatchesCatalogSnapshot(record, books)) return;
+    const step = catalogVirtualStep();
+    if (Math.ceil(window.innerHeight / (step.row + step.gap)) + 2 * CATALOG_OVERSCAN > rows.length) return;
     useSavedSearchColumns(record, books);
     if (activeColumnsCache.source !== books || !activeColumnsCache.columns?.some(column => column.key === state.sortKey)) return;
     renderedColumns = activeColumnsCache.columns;
@@ -4315,11 +4318,25 @@
   }
 
   function* restoreLastSearchRows(record, books, viewKey, signature, onWindow = null) {
-    if (!record || record.version !== 1 || record.querySignature !== signature ||
-        record.viewKey !== viewKey || record.sourceCount !== books.length ||
-        !recordMatchesCatalogSnapshot(record, books) || !validPackedView(record.rows)) return null;
+    if (!record || record.querySignature !== signature || record.viewKey !== viewKey ||
+        record.sourceCount !== books.length || !recordMatchesCatalogSnapshot(record, books)) return null;
+    // Physical rows need only one vector. Validate as they are materialized and
+    // publish the complete result in one pass.
+    if (record.version === 2) {
+      const positions = record.flatPositions;
+      if (state.refreshSettings.showEditions !== false || !isViewPositionList(positions)) return null;
+      const rows = new Array(positions.length);
+      for (let i = 0; i < positions.length; i++) {
+        const position = positions[i];
+        if (!Number.isInteger(position) || position < 0 || position >= books.length) return null;
+        rows[i] = books[position];
+        if ((i & 8191) === 8191) yield;
+      }
+      return rows;
+    }
+    if (record.version !== 1 || !validPackedView(record.rows)) return null;
     const rows = new Array(record.rows.representatives.length);
-    const early = onWindow && canShowStartupWindow(rows.length) &&
+    const early = onWindow && state.refreshSettings.showEditions !== false && canShowStartupWindow(rows.length) &&
       (yield* validStartupPositions(record.rows, null, books.length));
     for (let i = 0; i < rows.length; i++) {
       const row = restorePackedViewRow(record.rows, i, books);
@@ -4342,20 +4359,34 @@
         state.refreshSettings.indexes?.search !== false && hostCatalogSnapshotCommitted();
       if (!current()) return;
       void runCatalogHeavyTask('persist:last-exact-search', async task => {
-        const positions = new Map();
+        const positions = new Map(), availableTypes = new Set();
         task.accountMemory?.(result.source.length * 32 + result.rows.length * 12);
         for (let i = 0; i < result.source.length; i++) {
           positions.set(result.source[i], i);
+          if (result.source[i].type) availableTypes.add(result.source[i].type);
           if ((i & 8191) === 8191) await catalogTaskCheckpoint(task, false);
         }
         if (!current()) return;
-        const packed = await BookCatalogQuery.run(serializeUnfilteredRowsSteps(result.rows, result.source, positions), {
-          pause: () => catalogTaskCheckpoint(task, false), isCurrent: current
-        });
-        if (!packed || !current()) return;
-        const record = { key: LAST_SEARCH_RECORD_KEY, version: 1, ...indexSnapshotMetadata(result.source),
+        let flatPositions = null, packed = null;
+        if (state.refreshSettings.showEditions === false) {
+          flatPositions = new Uint32Array(result.rows.length);
+          for (let i = 0; i < result.rows.length; i++) {
+            const position = positions.get(result.rows[i]);
+            if (position === undefined) { flatPositions = null; break; }
+            flatPositions[i] = position;
+            if ((i & 8191) === 8191) await catalogTaskCheckpoint(task, false);
+          }
+        }
+        if (!current()) return;
+        if (!flatPositions) {
+          packed = await BookCatalogQuery.run(serializeUnfilteredRowsSteps(result.rows, result.source, positions), {
+            pause: () => catalogTaskCheckpoint(task, false), isCurrent: current
+          });
+          if (!packed || !current()) return;
+        }
+        const record = { key: LAST_SEARCH_RECORD_KEY, version: flatPositions ? 2 : 1, ...indexSnapshotMetadata(result.source),
           sourceCount: result.source.length, viewKey: result.viewKey, querySignature: result.signature,
-          rows: packed, availableColumnKeys: activeColumnsCache.source === result.source ?
+          ...(flatPositions ? { flatPositions } : { rows: packed }), availableTypes: [...availableTypes], availableColumnKeys: activeColumnsCache.source === result.source ?
             [...(activeColumnsCache.availableKeys || [])] : null };
         let db;
         try {
@@ -4904,7 +4935,8 @@
         state.hostBooks = books; catalogStoreBooks = books;
         if (!record.legacy) adoptHostCatalogSnapshot(books, record.snapshot);
         else commitHostCatalogSnapshot(books);
-        cachedHostBooksNeedingViewCleanup = books;
+        if (record.normalizedChunksOnly) normalizedHostSnapshots.add(books);
+        cachedHostBooksNeedingViewCleanup = record.normalizedChunksOnly ? null : books;
         completeCatalogSourceBooks = record.complete ? books : null;
         catalogSummaryReady = !record.legacy && record.complete && record.summary?.savedAt === record.savedAt;
         if (!record.legacy) lastCatalogWrites[record.complete ? 'completeCatalog' : 'hostBooks'] = { books, revision: 0 };
@@ -4922,6 +4954,7 @@
 
   function markHostBooksDirty(books = state.hostBooks, book = null) {
     if (!Array.isArray(books)) return;
+    normalizedHostSnapshots.delete(books);
     hostBooksDirtyRevisions.set(books, (hostBooksDirtyRevisions.get(books) || 0) + 1);
     unfilteredSignatureCache.delete(books);
     if (catalogProviderStore && catalogStoreBooks === books) catalogProviderStore.dirty(book);
@@ -7413,8 +7446,9 @@
     };
     const cleanLegacyViewMetadata = cachedHostBooksNeedingViewCleanup === state.hostBooks;
     let cleanedViewBooks = 0, restoredPhysicalTitles = 0;
-    const hosts = [];
-    for (const host of state.hostBooks) {
+    const copyPhysicalRows = normalizedHostSnapshots.has(state.hostBooks) && !overlays.size && !selectedFolders.length;
+    const hosts = copyPhysicalRows ? state.hostBooks.slice() : [];
+    if (!copyPhysicalRows) for (const host of state.hostBooks) {
       if (cleanLegacyViewMetadata) {
         const cleaned = stripLegacyHostViewMetadata(host);
         if (cleaned) cleanedViewBooks += 1;
@@ -11045,7 +11079,7 @@
       const packed = mode === 'grouped' && record.version === 6 && validPackedView(record.grouped) ? record.grouped : null;
       const rowCount = packed ? packed.representatives.length : sortedPositions.length;
       phase = 'rows';
-      const early = generation != null && record.version === 6 && (packed || mode === 'flat') &&
+      const early = generation != null && packed &&
         canShowStartupWindow(rowCount) && !parseAdvancedQuery(appliedSearchQuery).clauses.length &&
         await BookCatalogQuery.run(validStartupPositions(packed, sortedPositions, sourceBooks.length), {
           pause: yieldSlice, isCurrent: stillCurrent
@@ -11137,8 +11171,11 @@
     if (viewKey !== unfilteredViewKey() || sourceBooks !== combinedBooks()) return;
     const mode = state.refreshSettings.showEditions !== false ? 'grouped' : 'flat';
     const previous = persistedViewMatches(sourceBooks, viewKey) && persistedUnfilteredView.version === 6 ? persistedUnfilteredView : null;
-    const positions = new Map();
-    for (let i = 0; i < sourceBooks.length; i += 1) positions.set(sourceBooks[i], i);
+    const positions = new Map(), availableTypes = new Set();
+    for (let i = 0; i < sourceBooks.length; i += 1) {
+      positions.set(sourceBooks[i], i);
+      if (sourceBooks[i].type) availableTypes.add(sourceBooks[i].type);
+    }
     const sortedPositions = new Uint32Array(sorted.length);
     for (let i = 0; i < sorted.length; i += 1) {
       const position = positions.get(sorted[i]?._editionGroup?.length === 1 ? sorted[i]._editionGroup[0] : sorted[i]);
@@ -11150,7 +11187,7 @@
     const record = {
       ...indexSnapshotMetadata(sourceBooks), key: 'unfilteredView', version: 6, savedAt: Date.now(), viewKey: unfilteredViewStorageKey(viewKey),
       hostCacheStamp: hostBooksCacheStamp, manualCount: state.manualBooks.length,
-      sourceCount: sourceBooks.length, sortedPositions, grouped,
+      sourceCount: sourceBooks.length, sortedPositions, grouped, availableTypes: [...availableTypes],
       availableColumnKeys: activeColumnsCache.source === sourceBooks && activeColumnsCache.availableKeys &&
         activeColumnsCache.visibleKey === [...state.hiddenRepositories].sort().join('\u001f')
         ? [...activeColumnsCache.availableKeys] : previous?.availableColumnKeys || null
@@ -14046,14 +14083,22 @@
     for (const checkbox of el.typeFilterOptions.querySelectorAll('input[type="checkbox"]')) checkbox.checked = false;
     updateTypeFilterLabel();
   }
-  function rebuildTypeFilter() {
+  function rebuildTypeFilter(savedView = null) {
     if (!el.typeFilter || !el.typeFilterOptions) return;
     const currentSelection = getSelectedBookTypes();
     const selected = new Set(currentSelection.length ? currentSelection : savedSelectedBookTypes);
     const focusedType = el.typeFilterOptions.contains(document.activeElement) ? document.activeElement.value : null;
-    const uniqueTypes = new Set();
-    for (const book of combinedBooks()) if (book.type) uniqueTypes.add(book.type);
-    const types = [...uniqueTypes].sort(catalogCompare);
+    const books = combinedBooks();
+    const savedTypes = savedView?.availableTypes;
+    let types;
+    if (Array.isArray(savedTypes) && savedTypes.every(type => typeof type === 'string' && type) &&
+        savedView.sourceCount === books.length && recordMatchesCatalogSnapshot(savedView, books)) {
+      types = [...new Set(savedTypes)].sort(catalogCompare);
+    } else {
+      const uniqueTypes = new Set();
+      for (const book of books) if (book.type) uniqueTypes.add(book.type);
+      types = [...uniqueTypes].sort(catalogCompare);
+    }
     el.typeFilter.replaceChildren();
     el.typeFilterOptions.replaceChildren();
     for (const type of types) {

@@ -326,3 +326,19 @@ test('validated provider partitions can be adopted without reclassifying or copy
   assert.equal(b.source('otzaria').books, record.providerRows.get('otzaria'));
   assert.deepEqual(b.books(), record.books);
 });
+
+
+test('a corrupt final compact chunk aborts a read without publishing partial provider rows', async () => {
+  const h = createMemoryStore(), a = makeStore(h, 'a');
+  const original = [row(1), row(2), row(3)];
+  a.ingest(original);
+  await save(a);
+  const key = a.source('otzaria').descriptor.chunks.at(-1).key;
+  const last = h.records.get(key);
+  assert.equal(last.version, 2);
+  last.json = '[]';
+  const fresh = makeStore(h, 'fresh');
+  await assert.rejects(fresh.read(), /Invalid provider chunk|Invalid compact provider rows/);
+  assert.equal(fresh.books().length, 0);
+  assert.equal((await a.books()).length, 3);
+});

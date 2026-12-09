@@ -608,3 +608,23 @@ test('opening a saved search reuses its first physical rows and rejects damaged 
     assert.equal(first, null);
   } finally { c.catalogHeavyScheduler.dispose(); }
 });
+
+
+test('a saved flat result restores the exact physical order and rejects damage or a grouped view', () => {
+  const c = loadSearchRuntime({ extraExports: 'restoreLastSearchRows, catalogHeavyScheduler,' });
+  try {
+    const books = c.setBooks(generateFixture({ count: 300 }));
+    c.state.refreshSettings.showEditions = false;
+    const key = c.unfilteredViewKey();
+    const record = { ...c.indexSnapshotMetadata(books), version: 2, viewKey: key, sourceCount: books.length,
+      querySignature: 'example', flatPositions: [237, 2, 166] };
+    const read = () => Q.runSync(c.restoreLastSearchRows(record, books, key, 'example'));
+    assert.deepEqual(Array.from(read(), book => book.id), [books[237].id, books[2].id, books[166].id]);
+    record.flatPositions[2] = books.length;
+    assert.equal(read(), null);
+    record.flatPositions = [];
+    assert.equal(read().length, 0);
+    c.state.refreshSettings.showEditions = true;
+    assert.equal(read(), null);
+  } finally { c.catalogHeavyScheduler.dispose(); }
+});
