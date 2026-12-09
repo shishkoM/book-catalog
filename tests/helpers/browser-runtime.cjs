@@ -201,7 +201,8 @@ function mockSdkScript({ grouped = false } = {}) {
     const host = window.__host = { bootAt: performance.now(), bootPaintMs: null, calls: {}, restored: null, failStorage: false, unsaved: false,
       worker: { created: 0, terminated: 0, active: 0, maxActive: 0 }, longTasks: [], heapSamples: [], errors: [] };
     const boot = { app: { version: '0.9.98.1', runMode: 'foreground' }, connectivity: { isOnline: false }, sessionId: 'browser-fixture',
-      restore: { reason: 'test-eviction', state: JSON.parse(sessionStorage.getItem('mock-restore') || 'null') } };
+      restore: { reason: 'test-eviction', state: sessionStorage.getItem('hold-startup-window') === 'yes' ? null :
+        JSON.parse(sessionStorage.getItem('mock-restore') || 'null') } };
     host.emit = (name, payload) => { for (const callback of handlers.get(name) || []) callback(payload); };
     window.Otzaria = {
       on(name, callback) { if (!handlers.has(name)) handlers.set(name, new Set()); handlers.get(name).add(callback); if (name === 'plugin.boot') queueMicrotask(() => callback(boot)); if (name === 'plugin.ready') queueMicrotask(() => callback({})); },
