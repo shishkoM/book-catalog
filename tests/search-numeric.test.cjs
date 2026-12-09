@@ -521,3 +521,62 @@ test('precomputed compact gram factors preserve original signatures for all char
     assert.equal(c.largeCharacterMask(value),expected[0]);
   }
 });
+
+test('negated queries preserve every result and edition in order, including signature collisions', async () => {
+  const fixture = generateFixture({ count: 6000 });
+  const queries = ['לא:נדירה', 'לא:בדיקה', 'הלכה,לא:נדירה', 'לא:נדירה,לא:משה', 'מאגר:בדיקה,לא:נדירה', 'לא:רבי יעקב', 'לא:שַׁעֲרֵי', 'לא:!'];
+  const encode = rows => Array.from(rows, row => Array.from(row._editionGroup || [row], book => book.id));
+  for (const grouped of [false, true]) {
+    async function search(indexed, collisions = false) {
+      const c = loadSearchRuntime({ extraExports: 'ensureLargeSearchMasks, largeSearchMasks, prepareExactSearchResults, catalogHeavyScheduler,' });
+      try {
+        c.state.refreshSettings.showEditions = grouped;
+        const books = c.setBooks(fixture.map(book => ({ ...book })));
+        c.setBase(books, c.filteredBooks(books, ''));
+        if (indexed) await c.ensureLargeSearchMasks(books, 0);
+        if (collisions) c.largeSearchMasks.grams.fill(0xffffffff);
+        const results = [];
+        for (const query of queries) results.push(encode(await c.prepareExactSearchResults(books, query, c.setQuery(query), { useIndexes: indexed })));
+        return results;
+      } finally { c.catalogHeavyScheduler.dispose(); }
+    }
+    const expected = await search(false);
+    assert.deepEqual(await search(true), expected);
+    assert.deepEqual(await search(true, true), expected);
+  }
+});
+
+test('readers see complete compact masks before storage settles, while refresh reports the durable result', async () => {
+  for (const outcome of ['saved', 'failed', 'replaced']) {
+    const c = loadSearchRuntime({
+      extraExports: 'ensureLargeSearchMasks, largeSearchMasks, catalogHeavyScheduler, whenWriting() { return writing; }, finish(value) { release(value); },',
+      setup: `let started, release;
+        const writing = new Promise(resolve => { started = resolve; });
+        writeLargeSignatureRecord = () => new Promise(resolve => { release = resolve; started(); });`
+    });
+    try {
+      const books = c.setBooks([{ id: 'one', title: 'הלכה' }, { id: 'two', title: 'אמת' }]);
+      const build = c.ensureLargeSearchMasks(books, 0);
+      await c.whenWriting();
+      assert.equal(c.largeSearchMasks.fields.size, 13);
+      assert.equal(c.largeSearchMasks.persisted, false);
+      let refreshDone = false;
+      const refresh = c.ensureLargeSearchMasks(books, 0, true).then(result => { refreshDone = true; return result; });
+      const current = await c.ensureLargeSearchMasks(books, 0);
+      assert.equal(current.grams.length, 12);
+      assert.equal(refreshDone, false);
+      if (outcome === 'replaced') c.setBooks([{ id: 'other', title: 'חדש' }]);
+      c.finish(outcome !== 'failed');
+      const result = await build;
+      assert.equal(await refresh, result);
+      if (outcome === 'replaced') {
+        assert.equal(result, null);
+        assert.equal(c.largeSearchMasks.fields.size, 0);
+      } else {
+        assert.equal(result, current);
+        assert.equal(result.persisted, outcome === 'saved');
+        assert.equal(result.writing, null);
+      }
+    } finally { c.catalogHeavyScheduler.dispose(); }
+  }
+});

@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 297;
+  const BUILD_TRACKING_ID = 298;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -646,7 +646,7 @@
       const stats = memo.stats();
       trackCatalogMemory(key, memo, stats.estimatedBytes, stats.entries ? 1 : 0, () => memo.clear());
     }
-    trackCatalogMemory('index:large-search', largeSearchMasks.fields.size ? largeSearchMasks : null, largeSearchMasks.bytes, largeSearchMasks.fields.size, clearLargeSearchMasks);
+    trackCatalogMemory('index:large-search', largeSearchMasks.fields.size && largeSearchMasks.fields !== largeSearchMasks.writing ? largeSearchMasks.fields : null, largeSearchMasks.bytes, largeSearchMasks.fields.size, clearLargeSearchMasks);
     const owner = searchIndexCache, index = owner.index;
     trackCatalogMemory('index:search', index, index?.estimateMemoryBytes || 0, index ? 1 : 0,
       () => { if (searchIndexCache === owner && owner.index === index) owner.index = null; },
@@ -1126,7 +1126,7 @@
     // Lazy rendering deliberately leaves rows for later scrolling; that is not
     // a loading operation. Show the indicator only for an explicit operation
     // (for example, a submitted search or a repository refresh).
-    const shouldShow = Boolean(visible || searchInProgress) && (!holdingSearchView || catalogRefreshInProgress || state.loading);
+    const shouldShow = Boolean(visible || searchInProgress) && ((!holdingSearchView && !committedCatalogueView?.partial) || catalogRefreshInProgress || state.loading);
     const label = el.catalogLoadingStatus.querySelector('span:not(.catalog-loading-spinner)');
     // The cache may contain an index for an older catalogue snapshot. Only call
     // the index ready when it belongs to the exact current combined book list.
@@ -1377,7 +1377,7 @@
     listenCatalogUi(el.excelFile, 'change', importExcelFile);
     listenCatalogUi(el.exportExcel, 'click', openExportDialog);
     listenCatalogUi(el.exportSearchExcel, 'click', () => {
-      if (holdingSearchView || !el.query.value.trim() || !renderedBooks.length || committedCatalogueView?.query !== appliedSearchQuery) return;
+      if (holdingSearchView || committedCatalogueView?.partial || !el.query.value.trim() || !renderedBooks.length || committedCatalogueView?.query !== appliedSearchQuery) return;
       void exportExcel([...renderedBooks], 'תוצאות החיפוש.xlsx');
     });
     listenCatalogUi(el.closeExportDialog, 'click', closeExportDialog);
@@ -1389,6 +1389,7 @@
     listenCatalogUi(el.selectAllVisibleColumns, 'change', () => { visibleColumnCheckboxes().forEach(box => { box.checked = el.selectAllVisibleColumns.checked; }); updateColumnSelectAllState(); });
     listenCatalogUi(el.saveColumnVisibility, 'click', saveColumnVisibility);
     listenCatalogUi(el.closeDetailsDialog, 'click', closeBookDetails);
+    listenCatalogUi(el.detailsDialog, 'cancel', event => { event.preventDefault(); closeBookDetails(); });
     listenCatalogUi(el.detailsDialog, 'click', event => { if (event.target === el.detailsDialog) closeBookDetails(); });
     listenCatalogUi(el.closeAuthorDialog, 'click', closeAuthorDialog);
     listenCatalogUi(el.authorDialog, 'click', event => { if (event.target === el.authorDialog) closeAuthorDialog(); });
@@ -1491,6 +1492,17 @@
     }
     updateCatalogSelectionHeader();
   }
+  function discardFailedSearchView() {
+    const view = committedCatalogueView;
+    if (view && !view.partial && view.query === appliedSearchQuery && canHoldSearchView(combinedBooks(), unfilteredViewKey())) {
+      releaseHeldSearchView();
+      return;
+    }
+    committedCatalogueView = null;
+    showSearchPendingView();
+    updateSummary(0);
+    setCatalogLoadingStatus(false);
+  }
   function showSearchPendingView() {
     pendingSearchPaint = null;
     if (canHoldSearchView(combinedBooks(), unfilteredViewKey())) {
@@ -1499,6 +1511,7 @@
       return;
     }
     releaseHeldSearchView();
+    el.bookList?.removeAttribute?.('aria-busy');
     committedCatalogueView = null;
     renderGeneration += 1;
     if (catalogWindowFrame) { cancelAnimationFrame(catalogWindowFrame); catalogWindowFrame = 0; }
@@ -1563,7 +1576,7 @@
       if (generation === searchRunGeneration) {
         searchInProgress = false;
         setCatalogLoadingStatus(false);
-        releaseHeldSearchView();
+        discardFailedSearchView();
         showNotice(`החיפוש נכשל: ${clean(error?.message || error)}`, true, true);
       }
     });
@@ -1603,7 +1616,7 @@
       if (generation === searchRunGeneration) {
         searchInProgress = false;
         setCatalogLoadingStatus(false);
-        releaseHeldSearchView();
+        discardFailedSearchView();
         showNotice(`החיפוש נכשל: ${clean(error?.message || error)}`, true, true);
       }
     });
@@ -3261,9 +3274,9 @@
   // can exceed the entire shared 128 MiB cache. A compact per-document
   // signature has fixed cost, independent of the number of distinct words.
   const LARGE_SEARCH_THRESHOLD = 200000;
-  const largeSearchMasks = { source: null, fields: new Map(), grams: null, first: null, persisted: false, bytes: 0, promise: null };
+  const largeSearchMasks = { source: null, fields: new Map(), grams: null, first: null, persisted: false, bytes: 0, promise: null, writing: null };
   function clearLargeSearchMasks() {
-    largeSearchMasks.source = null; largeSearchMasks.fields = new Map();
+    largeSearchMasks.source = null; largeSearchMasks.fields = new Map(); largeSearchMasks.writing = null;
     largeSearchMasks.grams = null; largeSearchMasks.first = null; largeSearchMasks.persisted = false; largeSearchMasks.bytes = 0; largeSearchMasks.promise = null;
   }
   function largeLetterBit(code) {
@@ -3455,7 +3468,7 @@
     let db;
     try {
       db = await task.wait(openCatalogCache());
-      if (books !== combinedBooks() || !hostCatalogSnapshotCommitted() ||
+      if (largeSearchMasks.fields !== map || books !== combinedBooks() || !hostCatalogSnapshotCommitted() ||
           !state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.search === false ||
           !recordMatchesCatalogSnapshot(record, books)) return false;
       await task.wait(new Promise((resolve, reject) => {
@@ -3470,12 +3483,16 @@
   async function ensureLargeSearchMasks(books, minimumBooks = LARGE_SEARCH_THRESHOLD, force = false) {
     if (books.length < minimumBooks || !state.refreshSettings.indexesEnabled ||
         state.refreshSettings.indexes?.search === false) return null;
-    if (largeSearchMasks.source === books && largeSearchMasks.promise) return largeSearchMasks.promise;
     if (!force && largeSearchMasks.source === books && largeSearchMasks.fields.size) return largeSearchMasks;
+    if (largeSearchMasks.source === books && largeSearchMasks.promise) return largeSearchMasks.promise;
     if (!force && largeSearchAttempted.has(books)) return null;
     clearLargeSearchMasks(); largeSearchMasks.source = books;
     const selected = ['*', ...FIELD_INDEX_FIELDS];
     const hasGrams = true;
+    const snapshot = indexSnapshotMetadata(books);
+    const owner = largeSearchMasks.fields;
+    const buildingCurrent = () => largeSearchMasks.source === books && books === combinedBooks() &&
+      recordMatchesCatalogSnapshot(snapshot, books) && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false;
     const key = catalogSnapshotTaskKey('build:large-search-masks', books);
     const promise = runCatalogHeavyTask(key, async task => {
       const started = searchDiagNow();
@@ -3518,18 +3535,25 @@
         bytes = first.byteLength + grams.byteLength;
         for (const column of map.values()) bytes += largeColumnBytes(column);
       }
-      if (largeSearchMasks.source !== books || books !== combinedBooks()) return null;
-      // Persist only a complete, committed snapshot. A failed disk write never
-      // prevents the in-memory accelerator from being used.
-      const persisted = Boolean(saved) || await writeLargeSignatureRecord(books, map, grams, first, task);
-      if (largeSearchMasks.source !== books || books !== combinedBooks()) return null;
+      if (!buildingCurrent() || largeSearchMasks.fields !== owner) return null;
       largeSearchAttempted.add(books);
-      largeSearchMasks.fields = map; largeSearchMasks.grams = grams; largeSearchMasks.first = selected.includes('title') ? first : null; largeSearchMasks.bytes = bytes + 4096; largeSearchMasks.persisted = persisted;
-      if (persisted) saveCompactIndexSizes(compactPayloadBreakdown(map, first, grams));
-      diagLog('large_search_masks_ready', { catalogueBooks: books.length, bytes, fields: selected, grams: hasGrams, restored: Boolean(saved),
-        elapsedMs: +(searchDiagNow() - started).toFixed(3) });
-      return largeSearchMasks;
-    }, { optional: !force, priority: force ? 0 : 100, isCurrent: () => largeSearchMasks.source === books && books === combinedBooks() && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false });
+      Object.assign(largeSearchMasks, { fields: map, grams, first, bytes: bytes + 4096,
+        persisted: Boolean(saved), writing: saved ? null : map });
+      diagLog('large_search_masks_ready', { catalogueBooks: books.length, bytes, fields: selected, grams: hasGrams,
+        restored: Boolean(saved), elapsedMs: +(searchDiagNow() - started).toFixed(3) });
+      // Readers can use this immutable snapshot during checksum and IndexedDB
+      // I/O. The build job owns its memory charge until that write settles.
+      try {
+        const persisted = Boolean(saved) || await writeLargeSignatureRecord(books, map, grams, first, task);
+        if (largeSearchMasks.fields !== map) return null;
+        if (!buildingCurrent()) { clearLargeSearchMasks(); return null; }
+        largeSearchMasks.persisted = persisted;
+        if (persisted) saveCompactIndexSizes(compactPayloadBreakdown(map, first, grams));
+        return largeSearchMasks;
+      } finally {
+        if (largeSearchMasks.writing === map) largeSearchMasks.writing = null;
+      }
+    }, { optional: !force, priority: force ? 0 : 100, isCurrent: buildingCurrent });
     largeSearchMasks.promise = promise;
     try {
       const result = await promise;
@@ -3905,6 +3929,32 @@
     return { rows: finalRows, grouped: true, prioritized: true, candidateCount: singletons ? finalRows.length : physicalMatches, matchCount: singletons ? finalRows.length : physicalMatches, membership: 'direct-compact' };
   }
 
+  function* negativeSignatureVerifier(books, candidateCount, candidates, signatures, clause) {
+    const mask = largeGramSignature(clause.value, new Uint32Array(LARGE_GRAM_WORDS));
+    const offsets = [];
+    for (let i = 0; i < mask.length; i++) if (mask[i]) offsets.push(i);
+    if (!offsets.length) return null;
+    const absent = position => {
+      const start = position * LARGE_GRAM_WORDS;
+      for (const offset of offsets) if ((~signatures[start + offset] & mask[offset]) !== 0) return true;
+      return false;
+    };
+    // Skip this extra per-book work when common terms fill every required bit.
+    let hits = 0;
+    for (let i = 0; i < 32; i++) {
+      const p = Math.floor(i * candidateCount / 32);
+      if (absent(candidates ? candidates[p] : p)) hits++;
+    }
+    const exact = { clauses: [clause] };
+    if (hits < 4) {
+      // Common words can instead be proven present in a normalized field.
+      // A missing dictionary hit says nothing about the other fields.
+      const present = yield* largeDictionaryTextProof(books, [clause.value]);
+      return present ? (book, position) => !present(position) && matchesAdvancedQuery(book, exact) : null;
+    }
+    return (book, position) => absent(position) || matchesAdvancedQuery(book, exact);
+  }
+
   function* collectNumericSearchRows(books, query, viewKey, scratch, useIndexes) {
     const selectedTypes = getSelectedBookTypesSet(), hiddenRepositories = ensureHiddenRepositoriesSet();
     const eligible = book => (!hiddenRepositories.size || repositoryIsVisible(book, hiddenRepositories)) && (!selectedTypes.size || selectedTypes.has(book.type));
@@ -3968,7 +4018,17 @@
     // The bounded per-query metadata memo avoids normalizing a document
     // for every candidate, including when a common word is absent.
     const repoClauses = count >= 20000 ? residual.clauses.filter(clause => clause.kind === 'field' && clause.field === 'repository') : [];
-    const remaining = repoClauses.length ? { clauses: residual.clauses.filter(clause => !repoClauses.includes(clause)) } : residual;
+    const negatives = new Map();
+    if (useIndexes && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false &&
+        count >= 1024 && largeSearchMasks.source === books && largeSearchMasks.grams) {
+      for (const clause of residual.clauses) if (clause.kind === 'not') {
+        const verifier = yield* negativeSignatureVerifier(books, count, candidates, largeSearchMasks.grams, clause);
+        if (verifier) negatives.set(clause, verifier);
+      }
+    }
+    const checkNegatives = [...negatives.values()];
+    const remaining = repoClauses.length || negatives.size
+      ? { clauses: residual.clauses.filter(clause => !repoClauses.includes(clause) && !negatives.has(clause)) } : residual;
     const single = remaining.clauses.length === 1 ? remaining.clauses[0] : null;
     const remainingWords = single?.kind === 'text' ? searchClauseWords(single) : null;
     const fastVerify = count >= (compact ? 1000 : 20000);
@@ -4013,6 +4073,7 @@
     }
     const verify = (book, position) => {
       if (verifyRepo && !verifyRepo(book)) return false;
+      for (let i = 0; i < checkNegatives.length; i++) if (!checkNegatives[i](book, position)) return false;
       if (exactWord || mixedProof) {
         // Preserve the canonical global coercion of unusual numeric metadata.
         if (book.author === 0 || book.additionalAuthors === 0 || book.repository === 0 || book.type === 0) return verifyRest(book);
@@ -4344,6 +4405,55 @@
     return rows;
   }
 
+  function scheduleOrderedSearchPrefix(books, queryText, generation) {
+    const base = unfilteredViewCache;
+    if (state.refreshSettings.showEditions !== false || !holdingSearchView || !el.bookList?.isConnected ||
+        base.source !== books || !base.books || base.books.length < 20000) return 0;
+    const query = parseAdvancedQuery(queryText);
+    if (!query.clauses.length || (query.clauses.length === 1 && query.clauses[0].kind === 'text')) return 0;
+    return requestAnimationFrame(() => {
+      if (generation !== searchRunGeneration || !searchInProgress || !holdingSearchView ||
+          catalogRestoreDisposed || document.hidden || appliedSearchQuery !== queryText || books !== combinedBooks() ||
+          unfilteredViewCache !== base || base.key !== unfilteredViewKey() || catalogRestoreScroll > 0 ||
+          !canHoldSearchView(books, base.key) || !catalogGeometry) return;
+      const viewport = catalogViewportMetrics(catalogGeometry);
+      if (viewport.scrollTop > 0) return;
+      const step = catalogVirtualStep();
+      const needed = Math.ceil(viewport.viewportHeight / (step.row + step.gap)) + 2 * CATALOG_OVERSCAN;
+      const rows = [], deadline = searchDiagNow() + 3;
+      // This prepared flat view already reflects the current sort, visibility
+      // and type filters. Only a standalone free-text clause reorders by title.
+      for (let i = 0; i < Math.min(4096, base.books.length); i++) {
+        const row = base.books[i];
+        if (row._editionGroup?.length > 1) return;
+        if (matchesAdvancedQuery(row._editionGroup?.[0] || row, query)) rows.push(row);
+        if (rows.length === needed) break;
+        if ((i & 31) === 31 && searchDiagNow() >= deadline) return;
+      }
+      if (rows.length !== needed) return;
+      const previous = renderedBooks;
+      releaseHeldSearchView();
+      committedCatalogueView = { source: books, key: base.key, query: queryText, partial: true };
+      renderedBooks = rows;
+      el.bookList.setAttribute('aria-busy', 'true');
+      el.emptyState.classList.add('hidden');
+      el.searchResultCount.textContent = 'סופר…';
+      el.searchResultCount.classList.remove('hidden');
+      el.searchResultCount.setAttribute('aria-hidden', 'false');
+      el.exportSearchExcel.disabled = true;
+      el.summary.textContent = 'ספירת תוצאות החיפוש נמשכת…';
+      prepareCatalogSelection(); updateCatalogSelectionHeader();
+      renderCatalogVirtualWindow(renderGeneration, previous);
+      if (catalogLayoutFrame) { cancelAnimationFrame(catalogLayoutFrame); flushCatalogLayout(); }
+    });
+  }
+
+  async function prepareDisplaySearch(books, query, generation, options) {
+    const frame = scheduleOrderedSearchPrefix(books, query, generation);
+    try { return await prepareExactSearchResults(books, query, generation, options); }
+    finally { if (frame) cancelAnimationFrame(frame); }
+  }
+
   async function runExactSearch(generation, { useIndexes = false } = {}) {
     if (generation !== searchRunGeneration || !appliedSearchQuery) return;
     if (exactSearchPreparation?.generation === generation) return exactSearchPreparation.promise;
@@ -4352,7 +4462,7 @@
       for (let attempt = 0; attempt < 6; attempt += 1) {
         if (generation !== searchRunGeneration || !appliedSearchQuery) return;
         const books = combinedBooks(), query = appliedSearchQuery;
-        const rows = await prepareExactSearchResults(books, query, generation, { useIndexes });
+        const rows = await prepareDisplaySearch(books, query, generation, { useIndexes });
         if (generation !== searchRunGeneration) return;
         if (!rows) { await yieldCatalogThread(); continue; }
         searchDiagnostics.filterMs = searchDiagNow() - startedAt;
@@ -4368,7 +4478,7 @@
       if (generation === searchRunGeneration) {
         searchInProgress = false;
         setCatalogLoadingStatus(false);
-        releaseHeldSearchView();
+        discardFailedSearchView();
         showNotice('רשימת הספרים השתנתה בזמן החיפוש. נסה שוב לאחר סיום הרענון.', true, true);
       }
     })();
@@ -4388,7 +4498,7 @@
 
   async function completeIndexedSearch(books, generation) {
     const startedAt = searchDiagNow();
-    const rows = await prepareExactSearchResults(books, appliedSearchQuery, generation, { useIndexes: true });
+    const rows = await prepareDisplaySearch(books, appliedSearchQuery, generation, { useIndexes: true });
     if (!rows || generation !== searchRunGeneration || books !== combinedBooks()) return false;
     scheduleLastSearchSave(exactSearchResultCache);
     searchDiagnostics.filterMs = searchDiagNow() - startedAt;
@@ -11114,7 +11224,7 @@
     const searchIndexEnabled = state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false;
     const exactRows = queryNeedsIndex ? exactSearchRows(allBooks, appliedSearchQuery) : null;
     if (queryNeedsIndex && searchInProgress && !exactRows) {
-      if (holdingSearchView && !canHoldSearchView(allBooks, initialViewKey)) showSearchPendingView();
+      if ((holdingSearchView || committedCatalogueView?.partial) && !canHoldSearchView(allBooks, initialViewKey)) showSearchPendingView();
       else setCatalogLoadingStatus(true);
       return;
     }
@@ -11125,7 +11235,7 @@
       void runExactSearch(pendingGeneration).catch(error => {
         if (pendingGeneration !== searchRunGeneration) return;
         searchInProgress = false; setCatalogLoadingStatus(false);
-        releaseHeldSearchView();
+        discardFailedSearchView();
         showNotice(`החיפוש נכשל: ${clean(error?.message || error)}`, true, true);
       });
       return;
@@ -11154,7 +11264,8 @@
       if (!queryNeedsIndex && sortChanged) { render(); return; }
       if (queryNeedsIndex && sortChanged) { runPendingSearch(appliedSearchQuery); return; }
     }
-    const replaceVisibleWindow = holdingSearchView;
+    const replaceVisibleWindow = holdingSearchView || Boolean(committedCatalogueView?.partial);
+    if (committedCatalogueView?.partial) el.bookList.removeAttribute('aria-busy');
     const reuseHeader = replaceVisibleWindow && canHoldSearchView(allBooks, initialViewKey) && columns === renderedColumns;
     const previousRows = reuseHeader ? renderedBooks : null;
     releaseHeldSearchView();
@@ -11664,6 +11775,7 @@
     // Clear its data as well as its DOM so export cannot use stale rows while
     // the new prepared view is still being restored or built.
     releaseHeldSearchView();
+    el.bookList?.removeAttribute?.('aria-busy');
     committedCatalogueView = null;
     renderedBooks = []; renderedCount = 0;
     prepareCatalogSelection(); updateCatalogSelectionHeader();
@@ -12139,7 +12251,7 @@
     const actionsHeader = node('span', 'actions-header');
     const selectAll = document.createElement('input');
     selectAll.type = 'checkbox'; selectAll.className = 'select-visible-books'; selectAll.title = 'בחירת כל הספרים הניתנים למחיקה';
-    selectAll.addEventListener('change', () => { if (!holdingSearchView) setCatalogSelection(catalogSelection.ids, selectAll.checked); });
+    selectAll.addEventListener('change', () => { if (!holdingSearchView && !committedCatalogueView?.partial && !catalogSelection.pending) setCatalogSelection(catalogSelection.ids, selectAll.checked); });
     selectAll.setAttribute('aria-label', 'בחירת כל הספרים הניתנים למחיקה');
     actionsHeader.append(selectAll);
     fragment.append(actionsHeader);
@@ -12370,22 +12482,32 @@
   function prepareCatalogSelection() {
     const valid = validManualSelectionIds();
     if (catalogSelection.source === renderedBooks && catalogSelection.validIds === valid) return;
-    const ids = new Set();
-    if (valid.size) {
-      const addRecord = book => {
-        const id = deletableRecordId(book);
-        if (id && valid.has(id)) ids.add(id);
-      };
-      for (const book of renderedBooks) {
-        if (book._editionGroup) {
-          for (const edition of book._editionGroup) addRecord(edition);
-        } else addRecord(book);
-        if (ids.size === valid.size) break;
+    const selection = catalogSelection = { source: renderedBooks, validIds: valid, ids: new Set(), selectedCount: 0, pending: false };
+    if (!valid.size || !renderedBooks.length) return;
+    const rows = renderedBooks;
+    let row = 0, member = 0;
+    function advance() {
+      const budget = selection.pending ? 2048 : 64;
+      if (catalogSelection !== selection || renderedBooks !== rows) return;
+      for (let work = 0; row < rows.length && selection.ids.size < valid.size; work++) {
+        const editions = rows[row]._editionGroup;
+        const id = deletableRecordId(editions ? editions[member] : rows[row]);
+        if (id && valid.has(id)) selection.ids.add(id);
+        if (!editions || ++member >= editions.length) { row++; member = 0; }
+        if (work + 1 === budget && row < rows.length && selection.ids.size < valid.size) {
+          selection.pending = true;
+          setTimeout(advance, 0);
+          return;
+        }
+      }
+      selection.selectedCount = 0;
+      for (const id of state.selectedManualIds) if (selection.ids.has(id)) selection.selectedCount++;
+      if (selection.pending) {
+        selection.pending = false;
+        updateCatalogSelectionHeader();
       }
     }
-    let selectedCount = 0;
-    for (const id of ids) if (state.selectedManualIds.has(id)) selectedCount += 1;
-    catalogSelection = { source: renderedBooks, ids, selectedCount, validIds: valid };
+    advance();
   }
   function setCatalogSelection(ids, selected) {
     const valid = validManualSelectionIds();
@@ -12413,10 +12535,10 @@
   function updateCatalogSelectionHeader() {
     const selectAll = el.catalogHeader?.querySelector('.select-visible-books');
     if (!selectAll) return;
-    selectAll.checked = catalogSelection.ids.size > 0 && catalogSelection.selectedCount === catalogSelection.ids.size;
-    selectAll.indeterminate = catalogSelection.selectedCount > 0 && !selectAll.checked;
+    selectAll.checked = !catalogSelection.pending && catalogSelection.ids.size > 0 && catalogSelection.selectedCount === catalogSelection.ids.size;
+    selectAll.indeterminate = !catalogSelection.pending && catalogSelection.selectedCount > 0 && !selectAll.checked;
     selectAll.inert = holdingSearchView;
-    selectAll.disabled = catalogSelection.ids.size === 0;
+    selectAll.disabled = Boolean(committedCatalogueView?.partial || catalogSelection.pending || catalogSelection.ids.size === 0);
   }
   function updateBulkActions() {
     validManualSelectionIds();
@@ -13216,6 +13338,7 @@
     catalogRestoreEventDisposers.splice(0).forEach(dispose => dispose());
     renderGeneration += 1;
     releaseHeldSearchView();
+    el.bookList?.removeAttribute?.('aria-busy');
     committedCatalogueView = null;
     pendingSearchPaint = null;
     activeColumnResizeCleanup?.();
@@ -13338,17 +13461,28 @@
       const details = unwrap(await sdkCall('library.getBookDetails', bookIdentity(baseBook)));
       if (!details || typeof details !== 'object') throw new Error('פרטי הספר אינם זמינים');
       if (generation !== detailsGeneration) return;
-      applyBookDetails(baseBook, details);
-      const previewText = await loadBookPreviewText(baseBook);
-      if (generation !== detailsGeneration) return;
-      renderBookDetails(details, [], previewText, book);
+      const changed = applyBookDetails(baseBook, details);
+      const actions = renderBookDetails(details, book);
       el.detailsLoading.classList.add('hidden');
       el.detailsBody.classList.remove('hidden');
-      rebuildTypeFilter();
-      render();
-      const biographies = await loadBookBiographies(details.authors);
-      if (generation !== detailsGeneration) return;
-      renderBookDetails(details, biographies, previewText, book);
+      if (changed) render();
+      await Promise.all([
+        loadBookPreviewText(baseBook).then(text => {
+          if (generation !== detailsGeneration || !text) return;
+          const preview = node('section', 'details-preview');
+          preview.append(node('h3', 'details-preview-title', 'תצוגה מקדימה'));
+          preview.append(node('p', 'details-preview-text', text));
+          preview.append(node('p', 'details-preview-note', 'תוכן הספר כפי שניתן לקריאה באוצריא, ללא סימוני ממשק.'));
+          actions.after(preview);
+        }),
+        loadBookBiographies(details.authors).then(biographies => {
+          if (generation !== detailsGeneration || !biographies.length) return;
+          const section = node('section', 'details-section');
+          section.append(node('h3', '', 'ביוגרפיות'));
+          biographies.forEach(biography => section.append(renderBiography(biography)));
+          el.detailsBody.append(section);
+        })
+      ]);
     } catch (error) {
       if (generation !== detailsGeneration) return;
       console.error('[book-catalog] book details failed', error);
@@ -13465,7 +13599,7 @@
   }
 
   function applyBookDetails(book, details, invalidate = true, overwrite = false) {
-    if (!book || !details) return book;
+    if (!book || !details) return false;
     const originalValues = [book.author, book.additionalAuthors, book.topics, book.printingPlace, book.printingYear, book.path, book.generation, book.era];
     const authors = parseCatalogList(details.authors);
     const additions = {
@@ -13480,11 +13614,12 @@
     if (clean(details.generation) && (overwrite || !clean(book.generation))) book.generation = clean(details.generation);
     if (clean(details.era) && (overwrite || !clean(book.era))) book.era = clean(details.era);
     const changed = [book.author, book.additionalAuthors, book.topics, book.printingPlace, book.printingYear, book.path, book.generation, book.era].some((value, i) => value !== originalValues[i]);
-    if (changed) { markHostBooksDirty(state.hostBooks, book); commitHostCatalogSnapshot(state.hostBooks, { orderChanged: false }); }
+    if (!changed) return false;
+    markHostBooksDirty(state.hostBooks, book); commitHostCatalogSnapshot(state.hostBooks, { orderChanged: false });
     searchCache.delete(book);
     sortCache.delete(book);
     if (invalidate) invalidateCatalogDerivedData();
-    return book;
+    return true;
   }
 
   async function loadBookPreviewText(book) {
@@ -13501,7 +13636,7 @@
     }
   }
 
-  function renderBookDetails(details, biographies, previewText = '', book = null) {
+  function renderBookDetails(details, book) {
     const grid = node('dl', 'details-grid');
     const grouped = book?._editionGroup?.length > 1;
     const fields = grouped ? editionDifferenceFields(book._editionGroup) : [
@@ -13528,13 +13663,6 @@
     });
     openActions.append(openBookButton);
     content.append(openActions);
-    if (previewText) {
-      const preview = node('section', 'details-preview');
-      preview.append(node('h3', 'details-preview-title', 'תצוגה מקדימה')); 
-      preview.append(node('p', 'details-preview-text', previewText));
-      preview.append(node('p', 'details-preview-note', 'תוכן הספר כפי שניתן לקריאה באוצריא, ללא סימוני ממשק.'));
-      content.append(preview);
-    }
     if (grid.childElementCount) content.append(grid);
     if (safeHttpUrl(details.textSource?.url)) {
       const sourceButton = node('button', 'tonal-button details-source-button', 'פתיחת מקור הטקסט');
@@ -13544,14 +13672,8 @@
     }
     appendDetailsSection(content, 'תיאור קצר', details.shortDescription);
     if (normalizeText(details.fullDescription) !== normalizeText(details.shortDescription)) appendDetailsSection(content, 'תיאור מלא', details.fullDescription);
-    if (biographies.length) {
-      const section = node('section', 'details-section');
-      section.append(node('h3', '', 'ביוגרפיות'));
-      biographies.forEach(biography => section.append(renderBiography(biography)));
-      content.append(section);
-    }
-    if (!content.childNodes.length) content.append(node('p', 'details-loading', 'לא נמצאו פרטים נוספים לספר זה.'));
     el.detailsBody.replaceChildren(content);
+    return openActions;
   }
 
   function editionFieldDefinitions() {

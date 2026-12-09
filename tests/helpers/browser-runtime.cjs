@@ -61,6 +61,13 @@ function instrument(source) {
           return book && row.querySelector('.book-title')?.firstChild?.textContent === (columnValue(book, 'title') || '—');
         });
       },
+      failSearch(query) {
+        const prepare = prepareExactSearchResults;
+        prepareExactSearchResults = (...args) => {
+          if (args[1] === query) throw new Error('Injected search failure');
+          return prepare(...args);
+        };
+      },
       delayNextSearch(query) {
         delete globalThis.__releaseDelayedSearch;
         const prepare = prepareExactSearchResults;
