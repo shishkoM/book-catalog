@@ -459,3 +459,68 @@ test('physical match history safely narrows added clauses, field substrings and 
   assert.ok(c.history().entries<=12 && c.history().bytes<=8*1024*1024);
   c.setTypes(['pdf']); assert.equal(run('מחבר:מש').length,0);
 });
+
+test('approved Hebrew column prefixes resolve to their intended fields', () => {
+  const c = loadSearchRuntime();
+  const groups = {
+    repository: ['מאגר', 'שם המאגר', 'ספרייה', 'מקור'],
+    publisher: ['הוצאה', 'הוצאת', 'מוציא לאור', 'מו״ל', 'מו"ל'],
+    bookNames: ['שם', 'ספר', 'שם הספר'],
+    type: ['סוג', 'סוג קובץ', 'סוג הקובץ', 'פורמט'],
+    author: ['מחבר', 'שם המחבר', 'מחבר הספר', 'מאת'],
+    topics: ['נושא', 'נושאים', 'נושא הספר', 'תחום'],
+    printingPlace: ['מקום', 'מקום הדפסה', 'מקום הדפוס', 'עיר הדפסה'],
+    printingYear: ['שנה', 'שנת הדפסה', 'שנת הוצאה'],
+    printing: ['הדפסה'],
+    note: ['הערה', 'הערות'],
+    path: ['נתיב', 'נתיב הקובץ', 'נתיב הספרייה', 'מיקום']
+  };
+  for (const [field, prefixes] of Object.entries(groups)) {
+    for (const prefix of prefixes) {
+      const clause = c.parseAdvancedQuery(prefix + ' : ערך').clauses[0];
+      assert.equal(clause.kind, 'field', prefix);
+      assert.equal(clause.field, field, prefix);
+      assert.equal(c.parseAdvancedQuery(prefix + ':').clauses.length, 0);
+    }
+  }
+  for (const prefix of ['כותרת', 'שנת הדפסה עברית', 'מיקום הקובץ', 'toString']) {
+    assert.equal(c.parseAdvancedQuery(prefix + ':ערך').clauses[0].kind, 'text');
+  }
+  assert.equal(c.parseAdvancedQuery('שם הספר:א מקום:ב, שנת הדפסה:1900').clauses[0].rawValue, 'א מקום:ב');
+});
+
+for (const mode of ['cold', 'one column', 'columns', 'full', 'compact']) {
+  test('title and printing searches use either physical field with ' + mode, async () => {
+    const c = loadSearchRuntime({ extraExports: 'prepareExactSearchResults, ensureLargeSearchMasks, catalogHeavyScheduler,' });
+    const input = [
+      {id:'a', title:'אור גדול', printingPlace:'וילנה', printingYear:'1920', author:'דוד'},
+      {id:'b', title:'דרך', extraTitles:'אור גדול', printingPlace:'1920', printingYear:'תרנא', additionalAuthors:'דוד'},
+      {id:'c', title:'אור גדול ג', extraTitles:'אור גדול', printingPlace:'1920', printingYear:'1920'},
+      {id:'d', title:'אחר', note:'אור גדול וילנה 1920'},
+      {id:'e', title:'אור', extraTitles:'גדול', printingPlace:'דפוס', printingYear:'חדש'}
+    ];
+    c.state.refreshSettings.showEditions = false;
+    const books = c.setBooks(input.map(b => ({source:'manual', type:'pdf', ...b})));
+    c.setBase(books, c.filteredBooks(books, ''));
+    try {
+      if (mode === 'full') await c.build(books);
+      if (mode === 'compact') await c.ensureLargeSearchMasks(books, 0);
+      if (mode === 'columns' || mode === 'one column') {
+        const fields = mode === 'one column' ? ['title', 'printingYear'] : ['title', 'extraTitles', 'printingPlace', 'printingYear'];
+        for (const field of fields) c.setFieldIndex(field, books, await c.buildFieldSearchIndex(field, books, 0));
+      }
+      const cases = [
+        ['שם הספר:אור גדול', ['a','b','c']], ['ספר:אור גדול, מאת:דוד', ['a','b']],
+        ['הדפסה:וילנה', ['a']], ['הדפסה:1920', ['a','b','c']], ['הדפסה:תרנא', ['b']],
+        ['הדפסה:1900-1950', ['a','c']], ['הדפסה:דפוס חדש', []], ['הדפסה:תרנא, שם:אור גדול', ['b']],
+        ['עיר הדפסה:1920', ['b','c']], ['שנת הוצאה:1920', ['a','c']],
+        ['שם:א', ['a','b','c','d','e']], ['הדפסה:1920,הדפסה:וילנה', ['a']],
+        ['הדפסה:1', ['a','b','c']], ['הדפסה:1910-1940', ['a','c']], ['חסר:הדפסה', ['d']]
+      ];
+      for (const [q, expected] of cases) {
+        const actual = await c.prepareExactSearchResults(books, q, c.setQuery(q), {useIndexes:mode !== 'cold'});
+        assert.deepEqual(ids(actual), expected, q);
+      }
+    } finally { c.catalogHeavyScheduler.dispose(); }
+  });
+}

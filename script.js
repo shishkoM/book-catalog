@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 296;
+  const BUILD_TRACKING_ID = 297;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -1615,7 +1615,7 @@
     // Year ranges are evaluated numerically (not as literal substrings). The
     // compact bigram index cannot safely narrow them, so keep those queries on
     // the full-index path rather than risk dropping valid matches.
-    if (parsed.clauses.some(clause => clause.kind === 'field' && clause.field === 'printingYear' &&
+    if (physicalFieldClauses(parsed.clauses).some(clause => clause.field === 'printingYear' &&
       /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) return false;
     return parsed.clauses.some(clause => clause.kind === 'text' || clause.kind === 'field');
   }
@@ -2230,23 +2230,23 @@
   const FIELD_INDEX_VERSION = 3;
   const FIELD_INDEX_FIELDS = ['author', 'topics', 'printingYear', 'repository', 'type', 'title', 'publisher', 'printingPlace', 'path', 'note', 'extraTitles', 'serialNumber'];
 
+  function physicalFieldClauses(clauses) {
+    return clauses.filter(clause => clause.kind === 'field').flatMap(clause => clause.alternatives || [clause]);
+  }
+
   function isFieldIndexOnlyQuery(queryText) {
     const parsed = parseAdvancedQuery(queryText);
-    if (!parsed.clauses.length || !parsed.clauses.every(clause => clause.kind === 'field' && FIELD_INDEX_FIELDS.includes(clause.field))) return null;
-    return { fields: [...new Set(parsed.clauses.map(clause => clause.field))], clauses: parsed.clauses, parsed };
+    if (!parsed.clauses.length || !parsed.clauses.every(clause => clause.kind === 'field')) return null;
+    const clauses = physicalFieldClauses(parsed.clauses);
+    return { fields: [...new Set(clauses.map(clause => clause.field))], clauses, parsed };
   }
 
   function isMixedFieldTextIndexQuery(queryText) {
     const parsed = parseAdvancedQuery(queryText);
-    if (!parsed.clauses.length ||
-        !parsed.clauses.some(clause => clause.kind === 'field' && FIELD_INDEX_FIELDS.includes(clause.field)) ||
-        !parsed.clauses.some(clause => clause.kind === 'text') ||
-        parsed.clauses.some(clause => !(
-          (clause.kind === 'field' && FIELD_INDEX_FIELDS.includes(clause.field)) ||
-          clause.kind === 'text'
-        ))) return null;
-    const clauses = parsed.clauses.filter(clause => clause.kind === 'field');
-    return { fields: [...new Set(clauses.map(clause => clause.field))], clauses, parsed };
+    if (!parsed.clauses.some(clause => clause.kind === 'text') ||
+        parsed.clauses.some(clause => clause.kind !== 'field' && clause.kind !== 'text')) return null;
+    const clauses = physicalFieldClauses(parsed.clauses);
+    return clauses.length ? { fields: [...new Set(clauses.map(clause => clause.field))], clauses, parsed } : null;
   }
 
   function fieldIndexGrams(value) {
@@ -3045,7 +3045,7 @@
     // Numeric ranges must preserve the raw endpoints (normalization strips
     // the dash), unlike ordinary substrings.
     return JSON.stringify([clause.kind, clause.field || '', clause.value || '',
-      clause.field === 'printingYear' ? clause.rawValue || '' : '']);
+      (clause.field === 'printingYear' || clause.field === 'printing') ? clause.rawValue || '' : '']);
   }
   function physicalQuerySignature(query) {
     return JSON.stringify(query.clauses.map(clauseSignature).sort());
@@ -3057,7 +3057,7 @@
       const words = searchClauseWords(current);
       return searchClauseWords(previous).every(word => words.some(value => value.includes(word)));
     }
-    return current.kind === 'field' && current.field !== 'printingYear' &&
+    return current.kind === 'field' && current.field !== 'printingYear' && current.field !== 'printing' &&
       current.value.includes(previous.value);
   }
   function physicalMatchScope() {
@@ -3134,12 +3134,32 @@
     return yield* BookCatalogQuery.union(postingLists, books.length, scratch);
   }
 
+  function* unionFieldBranches(lists, required, count, scratch) {
+    // A missing index on either side cannot rule out a matching book. Reuse a
+    // lone nonempty posting directly when the other field has no matches.
+    const result = lists.length === required
+      ? yield* BookCatalogQuery.union(lists.filter(list => list.length), count, scratch) : null;
+    for (const list of lists) if (list !== result) scratch.release(list);
+    return result;
+  }
+
   function* numericSearchCandidatePositions(books, query, scratch, useIndexes = true, providedIndex = undefined) {
     if (!useIndexes || !state.refreshSettings.indexesEnabled) return null;
     const index = providedIndex !== undefined ? providedIndex : state.refreshSettings.indexes?.search !== false && searchIndexCache.books === books &&
       recordMatchesCatalogSnapshot(searchIndexCache.index, books) && !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
     const plans = [];
     for (const clause of query.clauses) {
+      if (clause.alternatives) {
+        const lists = [];
+        for (const member of clause.alternatives) {
+          const positions = yield* numericSearchCandidatePositions(books, { clauses: [member] }, scratch, useIndexes, index);
+          if (positions === null) break;
+          lists.push(positions);
+        }
+        const joined = yield* unionFieldBranches(lists, clause.alternatives.length, books.length, scratch);
+        if (joined !== null) plans.push({ lists: [joined], estimate: joined.length });
+        continue;
+      }
       if (clause.kind === 'not' || clause.kind === 'missing' ||
           (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) continue;
       const fieldOwner = clause.kind === 'field' && state.refreshSettings.indexes?.fieldSearch !== false ? fieldSearchIndexCaches.get(clause.field) : null;
@@ -3532,6 +3552,30 @@
   function* largeMaskCandidates(books, query, scratch, seed = null) {
     if (largeSearchMasks.source !== books || !largeSearchMasks.fields.size) return null;
     catalogMemoryBudget.touch('index:large-search');
+    if (query.clauses.some(clause => clause.alternatives)) {
+      const ordinary = query.clauses.filter(clause => !clause.alternatives);
+      const base = ordinary.length ? yield* largeMaskCandidates(books, { clauses: ordinary }, scratch, seed) : null;
+      let positions = base?.positions ?? seed, used = Boolean(base);
+      const proved = base?.proved || new Set();
+      for (const clause of query.clauses) {
+        if (!clause.alternatives || positions?.length === 0) continue;
+        const lists = [];
+        let exact = true;
+        for (const member of clause.alternatives) {
+          const hit = yield* largeMaskCandidates(books, { clauses: [member] }, scratch, positions);
+          if (!hit) break;
+          lists.push(hit.positions);
+          if (!hit.proved.has(member)) exact = false;
+        }
+        const joined = yield* unionFieldBranches(lists, clause.alternatives.length, books.length, scratch);
+        if (joined !== null) {
+          if (positions !== seed) scratch.release(positions);
+          positions = joined; used = true;
+          if (exact) proved.add(clause);
+        }
+      }
+      return used ? { positions, proved, seeded: Boolean(seed) } : null;
+    }
     const conditions = [], proved = new Set(), byColumn = new Map();
     const addMask = (column, mask) => {
       const prior = byColumn.get(column);
@@ -3754,6 +3798,14 @@
     const singletons = state.refreshSettings.showEditions === false && lookup.members.length === base.length;
     const clause = query.clauses[0];
     if (clause.kind !== 'text' && clause.kind !== 'field') return null;
+    if (clause.alternatives) {
+      // Keep the direct sorted-view path when the other physical column is empty.
+      const usable = clause.alternatives.filter(member => {
+        const values = largeSearchMasks.fields.get(member.field)?.values;
+        return !(Array.isArray(values) && values.length === 1 && values[0] === '');
+      });
+      return usable.length === 1 ? yield* directCompactSearchRows(books, { clauses: usable }, viewKey, useIndexes) : null;
+    }
     const strict = clause.kind === 'field' && ['repository', 'type'].includes(clause.field);
     if (clause.kind === 'field' && (state.refreshSettings.indexes?.fieldSearch === false ||
         clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) return null;
@@ -4218,8 +4270,7 @@
   async function prepareExactSearchResults(books, queryText, generation, { useIndexes = false, task = null } = {}) {
     if (!task) {
       const cached = exactSearchRows(books, queryText); if (cached) { catalogMemoryBudget.touch('query:exact'); return cached; }
-      const usedFields = useIndexes ? [...new Set(parseAdvancedQuery(queryText).clauses
-        .filter(clause => clause.kind === 'field').map(clause => clause.field))] : [];
+      const usedFields = useIndexes ? [...new Set(physicalFieldClauses(parseAdvancedQuery(queryText).clauses).map(clause => clause.field))] : [];
       return runCatalogHeavyTask(`query:${generation}`, owned => prepareExactSearchResults(books, queryText, generation, { useIndexes, task: owned }),
         { optional: false, priority: 10, memoryPins: ['index:search', 'index:large-search', 'view:base', 'view:numeric', 'query:scratch', ...usedFields.map(field => `index:field:${field}`)], isCurrent: () => generation === searchRunGeneration && books === combinedBooks() && queryText === appliedSearchQuery })
         .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
@@ -14212,33 +14263,46 @@
     const words = normalizedQuery.split(' ').filter(Boolean);
     return words.every(word => haystack.includes(word));
   }
-  const SEARCH_FIELD_ALIASES = {
-    'מחבר': 'author', 'נושא': 'topics', 'שנה': 'printingYear', 'מאגר': 'repository', 'סוג': 'type',
-    'שם': 'title', 'ספר': 'title', 'הוצאה': 'publisher', 'מקום': 'printingPlace', 'נתיב': 'path', 'הערה': 'note'
-  };
+  const SEARCH_FIELD_ALIASES = new Map(Object.entries({
+    repository: ['מאגר', 'שם המאגר', 'ספרייה', 'מקור'],
+    publisher: ['הוצאה', 'הוצאת', 'מוציא לאור', 'מו״ל'],
+    bookNames: ['שם', 'ספר', 'שם הספר'],
+    type: ['סוג', 'סוג קובץ', 'סוג הקובץ', 'פורמט'],
+    author: ['מחבר', 'שם המחבר', 'מחבר הספר', 'מאת'],
+    topics: ['נושא', 'נושאים', 'נושא הספר', 'תחום'],
+    printingPlace: ['מקום', 'מקום הדפסה', 'מקום הדפוס', 'עיר הדפסה'],
+    printingYear: ['שנה', 'שנת הדפסה', 'שנת הוצאה'],
+    printing: ['הדפסה'],
+    note: ['הערה', 'הערות'],
+    path: ['נתיב', 'נתיב הקובץ', 'נתיב הספרייה', 'מיקום']
+  }).flatMap(([field, names]) => names.map(name => [name, field])));
+  const combinedSearchFields = new Map([
+    ['bookNames', ['title', 'extraTitles']],
+    ['printing', ['printingPlace', 'printingYear']]
+  ]);
+  function searchPrefix(text) {
+    return text.trim().replace(/\s+/gu, ' ').replace(/"/g, '״');
+  }
   function parseAdvancedQuery(value) {
-    const text = clean(value);
     const clauses = [];
-    // A comma is the only clause separator. Once a prefix is recognized, its
-    // entire value (including words that resemble another prefix) stays in that
-    // field until the next comma.
-    const prefixPattern = new RegExp(`^(${Object.keys(SEARCH_FIELD_ALIASES).map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')}|לא|חסר)\\s*:`, 'u');
-    const commaParts = text.split(',').map(part => part.trim()).filter(Boolean);
-    for (const part of commaParts) {
-      const match = part.match(prefixPattern);
-      if (match) {
-        const key = match[1];
-        const rawValue = part.slice(match[0].length).trim().replace(/^['"]|['"]$/g, '').trim();
-        if (!rawValue) continue;
-        if (key === 'לא') clauses.push({ kind: 'not', value: normalizeText(rawValue) });
-        else if (key === 'חסר') clauses.push({ kind: 'missing', field: SEARCH_FIELD_ALIASES[rawValue] || rawValue });
-        else clauses.push({ kind: 'field', field: SEARCH_FIELD_ALIASES[key], value: normalizeText(rawValue), rawValue });
-        continue;
+    for (const item of clean(value).split(',')) {
+      const part = item.trim(), colon = part.indexOf(':');
+      const key = colon > 0 ? searchPrefix(part.slice(0, colon)) : '';
+      const field = SEARCH_FIELD_ALIASES.get(key);
+      const rawValue = (colon > 0 ? part.slice(colon + 1) : part).trim().replace(/^['"]|['"]$/g, '').trim();
+      if (!rawValue) continue;
+      if (key === 'חסר') {
+        const missing = SEARCH_FIELD_ALIASES.get(searchPrefix(rawValue)) || rawValue;
+        // An explicitly missing primary title keeps its historical meaning.
+        clauses.push({ kind: 'missing', field: missing === 'bookNames' ? 'title' : missing });
+      } else if (field) {
+        const clause = { kind: 'field', field, value: normalizeText(rawValue), rawValue };
+        const fields = combinedSearchFields.get(field);
+        if (fields) clause.alternatives = fields.map(member => ({ ...clause, field: member }));
+        clauses.push(clause);
+      } else {
+        clauses.push({ kind: key === 'לא' ? 'not' : 'text', value: normalizeText(rawValue) });
       }
-      // Unknown prefixes are ignored, while their value remains searchable.
-      const colon = part.indexOf(':');
-      const ordinary = (colon > 0 ? part.slice(colon + 1) : part).trim().replace(/^['"]|['"]$/g, '');
-      if (ordinary) clauses.push({ kind: 'text', value: normalizeText(ordinary) });
     }
     return { clauses };
   }
@@ -14262,6 +14326,7 @@
   function advancedFieldValue(book, field) {
     let value;
     switch (field) {
+      case 'printing': return advancedFieldValue(book, 'printingPlace') || advancedFieldValue(book, 'printingYear');
       case 'title': value = clean(bookDisplayTitle(book)); break;
       case 'author': value = [book?.author, book?.additionalAuthors].filter(Boolean).join(' '); break;
       case 'topics': value = clean(book?.topics); break;
@@ -14302,7 +14367,7 @@
         const words = searchClauseWords(clause).filter(word =>
           !shortTextIndexed || Array.from(word).length > 2);
         if (words.length) clauses.push({ ...clause, words });
-      } else if (clause.kind !== 'field' || Array.from(clause.value).length > 3 ||
+      } else if (clause.alternatives || clause.kind !== 'field' || Array.from(clause.value).length > 3 ||
           (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) {
         clauses.push(clause);
       }
@@ -14324,6 +14389,7 @@
           return false;
         });
       }
+      if (clause.alternatives) return matchesAdvancedQuery(book, { clauses: [clause] });
       if (clause.kind === 'field') {
         const value = advancedFieldValue(book, clause.field);
         if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '')) {
@@ -14402,6 +14468,10 @@
     };
   }
   function createSingleFieldWordVerifier(clause) {
+    if (clause.alternatives) {
+      const checks = clause.alternatives.map(createSingleFieldWordVerifier);
+      return checks.every(Boolean) ? book => checks.some(check => check(book)) : null;
+    }
     if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue)) return null;
     const word = clause.value, matcher = compileRawWordMatcher(word);
     if (!matcher) return null;
@@ -14471,7 +14541,7 @@
     let plan = advancedVerificationCache.get(parsedQuery);
     if (!plan) {
       plan = parsedQuery.clauses.map(clause => ({
-        clause, words: clause.kind === 'text' ? searchClauseWords(clause) : null,
+        clause, alternatives: clause.alternatives?.map(member => ({ clauses: [member] })), words: clause.kind === 'text' ? searchClauseWords(clause) : null,
         range: clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue)
           ? clause.rawValue.split(/\s*[-–—]\s*/).map(Number) : null,
         rawMatcher: clause.kind === 'text' && searchClauseWords(clause).length === 1 ? compileRawWordMatcher(searchClauseWords(clause)[0]) :
@@ -14483,7 +14553,11 @@
       advancedVerificationCache.set(parsedQuery, plan);
     }
     let haystack;
-    for (const { clause, words, range, rawMatcher, singleText } of plan) {
+    for (const { clause, alternatives, words, range, rawMatcher, singleText } of plan) {
+      if (alternatives) {
+        if (!alternatives.some(query => matchesAdvancedQuery(book, query))) return false;
+        continue;
+      }
       if (rawMatcher && (coldQueryDocBytes >= COLD_QUERY_DOC_LIMIT - 4096 || (plan.mixedField && singleText)) && haystack === undefined) {
         const word = clause.kind === 'text' ? words[0] : clause.value;
         const found = singleText && plan.mixedField ? exactIndependentWordMatch(book, rawMatcher, word) : exactOverflowWordMatch(book, rawMatcher, word);
