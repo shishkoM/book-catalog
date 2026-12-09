@@ -1493,13 +1493,15 @@
     updateCatalogSelectionHeader();
   }
   function discardFailedSearchView() {
-    if (committedCatalogueView?.partial) {
-      committedCatalogueView = null;
-      el.bookList.removeAttribute('aria-busy');
-      showSearchPendingView();
-      updateSummary(0);
-      setCatalogLoadingStatus(false);
-    } else releaseHeldSearchView();
+    const view = committedCatalogueView;
+    if (view && !view.partial && view.query === appliedSearchQuery && canHoldSearchView(combinedBooks(), unfilteredViewKey())) {
+      releaseHeldSearchView();
+      return;
+    }
+    committedCatalogueView = null;
+    showSearchPendingView();
+    updateSummary(0);
+    setCatalogLoadingStatus(false);
   }
   function showSearchPendingView() {
     pendingSearchPaint = null;
@@ -3543,7 +3545,8 @@
       // I/O. The build job owns its memory charge until that write settles.
       try {
         const persisted = Boolean(saved) || await writeLargeSignatureRecord(books, map, grams, first, task);
-        if (!buildingCurrent() || largeSearchMasks.fields !== map) return null;
+        if (largeSearchMasks.fields !== map) return null;
+        if (!buildingCurrent()) { clearLargeSearchMasks(); return null; }
         largeSearchMasks.persisted = persisted;
         if (persisted) saveCompactIndexSizes(compactPayloadBreakdown(map, first, grams));
         return largeSearchMasks;

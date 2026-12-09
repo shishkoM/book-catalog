@@ -224,6 +224,12 @@ async function verifyActionablePrefix(browser) {
     await page.evaluate(() => { __finishPreviousPreview('תוכן קודם'); __finishPreview('תוכן עדכני'); });
     await page.locator('#detailsBody .details-preview-text').waitFor({ state: 'visible' });
     assert.equal(await page.locator('#detailsBody .details-preview-text').allTextContents().then(items => items.join('')), 'תוכן עדכני');
+    await page.locator('#closeDetailsDialog').click();
+    await page.evaluate(() => __catalogTest.failSearch('חיפוש בדיקת תקלה'));
+    await input.fill('חיפוש בדיקת תקלה');
+    await page.waitForFunction(() => __catalogTest.el.notice.textContent.includes('החיפוש נכשל'));
+    assert.equal(await page.locator('#bookList [data-rendered-index]').count(), 0);
+    assert.equal(await page.locator('#exportSearchExcel').isDisabled(), true);
     assert.deepEqual(session.errors, []);
     assert.deepEqual(server.failures, []);
   } finally {
