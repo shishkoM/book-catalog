@@ -58,9 +58,18 @@ async function trial(browser, count, grouped, ref) {
     const search = await readResult(page, query);
     assert.equal(search.digest, expected);
     if (!ref && count === 24000) {
+      // Exercise a deliberately slow restore from the top of a settled catalogue.
+      // A previous reload may legitimately leave an in-progress host restore
+      // state or a nonzero scroll position, both of which preclude this window.
+      await page.evaluate(() => __catalogTest.idle());
+      await page.waitForFunction(() => __catalogTest.startupRecordReady('unfilteredView'));
       await page.evaluate(() => sessionStorage.setItem('hold-startup-window', 'yes'));
       await page.reload();
-      await page.waitForFunction(() => window.__firstFrame?.partial && !__catalogTest.el.bookList.inert);
+      await page.waitForFunction(() => window.__firstFrame);
+      const frame = await page.evaluate(() => ({ ...__firstFrame, inert: __catalogTest.el.bookList.inert }));
+      assert.equal(frame.query, '');
+      assert.equal(frame.partial, true);
+      assert.equal(frame.inert, false);
       const rows = page.locator('#bookList [data-rendered-index]');
       const title = await page.evaluate(() => __firstBooks[1][0].title);
       await page.evaluate(() => {
