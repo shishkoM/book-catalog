@@ -155,12 +155,77 @@ async function measure(browser, count, ref, queries) {
   }
 }
 
+async function verifyActionablePrefix(browser) {
+  const server = await createServer({ count: 24000, grouped: false });
+  let session;
+  try {
+    session = await openCatalogue(browser, server);
+    const { page } = session, input = page.locator('#query');
+    const query = 'מאגר:בדיקה';
+    await page.evaluate(async query => {
+      await __catalogTest.idle();
+      __catalogTest.state.refreshSettings.searchImmediate = true;
+      __catalogTest.delayNextSearch(query);
+    }, query);
+    await input.fill(query);
+    await page.waitForFunction(() => typeof __releaseDelayedSearch === 'function' && !__catalogTest.el.bookList.inert &&
+      __catalogTest.el.searchResultCount.textContent === 'סופר…', null, { timeout: 15000 });
+    const prefix = await page.evaluate(() => {
+      const entries = [...__catalogTest.mountedBooks()];
+      globalThis.__prefixRows = entries;
+      const call = window.Otzaria.call;
+      window.Otzaria.call = function(method, args) {
+        if (method === 'library.getBookDetails') return Promise.resolve({ authors: [] });
+        return call.call(this, method, args);
+      };
+      return { count: entries.length, title: entries[1][0].title, exact: __catalogTest.displayedTitlesMatch(),
+        exportDisabled: __catalogTest.el.exportSearchExcel.disabled,
+        selectAllDisabled: document.querySelector('.select-visible-books').disabled };
+    });
+    assert.ok(prefix.count > 2);
+    assert.ok(prefix.exact && prefix.exportDisabled && prefix.selectAllDisabled);
+    const row = page.locator('#bookList [data-rendered-index="1"]');
+    // A real pointer action while the remainder of the search is paused.
+    await row.getByRole('button', { name: 'פרטים נוספים ותצוגה מקדימה' }).click();
+    assert.ok((await page.locator('#detailsTitle').innerText()).includes(prefix.title));
+    await page.locator('#detailsBody .details-actions button').waitFor({ state: 'visible' });
+    await page.locator('#closeDetailsDialog').click();
+    assert.ok(await sameMountedPrefix(page), 'the clicked rows still refer to the same books');
+    await page.evaluate(() => __releaseDelayedSearch());
+    await waitForResult(page, query);
+    assert.ok(await sameMountedPrefix(page), 'the final result retained every initially mounted book and DOM node');
+    assert.equal(await page.locator('#exportSearchExcel').isDisabled(), false);
+    assert.ok(await page.evaluate(() => __catalogTest.snapshot().rows) > prefix.count);
+    await page.evaluate(() => __catalogTest.delayNextSearch('סוג:pdf'));
+    await input.fill('סוג:pdf');
+    await page.waitForFunction(() => __catalogTest.el.searchResultCount.textContent === 'סופר…' && !__catalogTest.el.bookList.inert);
+    await input.fill('זזזזזז');
+    await waitForResult(page, 'זזזזזז');
+    await page.evaluate(() => __releaseDelayedSearch());
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.evaluate(() => __catalogTest.snapshot().rows), 0);
+    assert.deepEqual(session.errors, []);
+    assert.deepEqual(server.failures, []);
+  } finally {
+    await session?.context.close();
+    await server.close();
+  }
+}
+
+async function sameMountedPrefix(page) {
+  return page.evaluate(() => {
+    const rows = [...__catalogTest.mountedBooks()];
+    return __prefixRows.every(([book, node], i) => rows[i]?.[0] === book && rows[i]?.[1] === node);
+  });
+}
+
 async function main() {
   const count = Number(process.argv[2] || 30000);
   const baselineRef = process.argv[3];
   const queries = ['מ', 'מש', 'משה', 'מש', 'מ', 'מא', 'מאג', 'מאגר', 'מאגר:', 'מאגר:בדיקה', 'נ', 'נו', 'נושא:הלכה', 'מאגר:בדיקה א,ד', 'מאגר:בדיקה א,דו', 'הל', 'הלכה', 'זזזזזז', 'הלכה', ''];
   const browser = await launch();
   try {
+    await verifyActionablePrefix(browser);
     const before = baselineRef ? await measure(browser, count, baselineRef, queries) : null;
     if (before) console.log(JSON.stringify({ version: baselineRef, count, ...before }));
     const after = await measure(browser, count, null, queries);

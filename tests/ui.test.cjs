@@ -199,11 +199,17 @@ test('large dialog lists keep only the viewport and cancel all scheduled work on
 });
 
 test('selection includes every edition and a one-record toggle never iterates full rows', () => {
-  const ui = loadUi();
+  const timers = [];
+  const ui = loadUi({ setTimeout(fn) { timers.push(fn); } });
   const records = Array.from({ length: 10000 }, (_, i) => book(i));
   ui.state.manualBooks = records;
   const rows = [{ ...records[0], _editionGroup: records.slice(0, 2) }, ...records.slice(2)];
   ui.setRows(rows); ui.setSelectionUi(); ui.prepareCatalogSelection();
+  assert.equal(ui.getSelection().pending, true);
+  assert.ok(ui.getSelection().ids.size < records.length);
+  ui.setCatalogSelection(['0'], true);
+  while (timers.length) timers.shift()();
+  assert.equal(ui.getSelection().pending, false);
   assert.equal(ui.getSelection().ids.size, records.length);
   rows[Symbol.iterator] = () => { throw new Error('unexpected complete result scan'); };
   records.map = () => { throw new Error('unexpected complete manual-record scan'); };
