@@ -61,6 +61,9 @@ jobs:
       - name: Compare against Build 272
         run: |
           node scripts/browser-benchmark.cjs --count ${{ matrix.books }} --cycles 3 --boot-samples 1 --baseline-ref 3e8c284a364a033e49686695b2a6271db6cc0730 ${{ matrix.mode == 'grouped' && '--grouped' || '' }} --output artifacts/search-${{ matrix.books }}-${{ matrix.mode }}.json
+      - name: Compare first actionable screen with Build 298
+        if: matrix.books == 260339
+        run: node tests/startup-browser.cjs 260339 3 77b3611067fb6f24836eecb07ce4222ece93270a ${{ matrix.mode }}
       - name: Upload complete measured results
         if: always()
         uses: actions/upload-artifact@v4

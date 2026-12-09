@@ -20,7 +20,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 298;
+  const BUILD_TRACKING_ID = 299;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -249,7 +249,7 @@
   }
 
   let lastCatalogueRenderRequest = null;
-  let persistedUnfilteredView = null;
+  let persistedUnfilteredView = null, startupViewReadDeferred = false, startupViewRead = null;
   let catalogViewRestoreSequence = 0;
   let hostBooksCacheStamp = null;
   let hostBooksCacheSignature = null;
@@ -976,7 +976,14 @@
       void detectHebrewBooksPlugin();
       await loadStartupPreferences();
     })();
-    await Promise.all([loadCachedHostBooks(), loadPersistedUnfilteredView(), preferencesReady.then(() =>
+    const startupViewReady = pluginBootEvent.then(() => {
+      if (parseAdvancedQuery(catalogRestorePending?.query || '').clauses.length) {
+        startupViewReadDeferred = true;
+        return;
+      }
+      return loadPersistedUnfilteredView();
+    });
+    await Promise.all([loadCachedHostBooks(), startupViewReady, preferencesReady.then(() =>
       appliedSearchQuery.trim() && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false
         ? loadLastSearchResult() : null)]);
     state.loading = false;
@@ -991,8 +998,7 @@
       // A host-only cache is deliberately not painted: wait for the first enabled
       // external provider, then show one unified list rather than a host-only list
       // that is immediately replaced by a larger catalogue.
-      const cachedHasExternal = state.hostBooks.some(book => book?.source === 'external');
-      const hasReadyCachedSource = hostBooksCacheIsComplete || cachedHasExternal;
+      const hasReadyCachedSource = hostBooksCacheIsComplete || state.hostBooks.some(book => book?.source === 'external');
       if (hasReadyCachedSource && state.hostBooks.length) {
         setCatalogLoadingStatus(false);
         const typeFilterStartedAt = searchDiagNow();
@@ -4262,15 +4268,64 @@
     } catch (_) { lastSearchRecord = null; }
     finally { try { db?.close(); } catch (_) {} }
   }
-  function* restoreLastSearchRows(record, books, viewKey, signature) {
+  const STARTUP_WINDOW_ROWS = 96;
+
+  function canShowStartupWindow(length) {
+    return length >= 4096 && catalogueStartupMetrics.firstRowsCommittedMs === null &&
+      !committedCatalogueView && !state.loading && !document.hidden && !pluginSuspended &&
+      !catalogRestoreDisposed && !(catalogRestoreScroll > 0) && el.bookList?.isConnected;
+  }
+
+  function* validStartupPositions(packed, flat, sourceCount) {
+    const positions = packed ? packed.positions : flat;
+    const valid = value => Number.isInteger(value) && value >= 0 && value < sourceCount;
+    for (let i = 0; i < positions.length; i++) {
+      if (!valid(positions[i])) return false;
+      if ((i & 32767) === 32767) yield;
+    }
+    if (packed) for (let i = 0; i < packed.representatives.length; i++) {
+      if (!valid(packed.representatives[i]) || !Number.isInteger(packed.offsets[i + 1]) ||
+          packed.offsets[i + 1] <= packed.offsets[i]) return false;
+      if ((i & 32767) === 32767) yield;
+    }
+    return true;
+  }
+
+  function showStartupWindow(rows, total, record, books, viewKey, query) {
+    if (!canShowStartupWindow(total) || appliedSearchQuery !== query || viewKey !== unfilteredViewKey() ||
+        books !== combinedBooks() || !recordMatchesCatalogSnapshot(record, books)) return;
+    useSavedSearchColumns(record, books);
+    if (activeColumnsCache.source !== books || !activeColumnsCache.columns?.some(column => column.key === state.sortKey)) return;
+    renderedColumns = activeColumnsCache.columns;
+    renderedBooks = rows;
+    committedCatalogueView = { source: books, key: viewKey, query, total, partial: true };
+    prepareCatalogSelection();
+    renderCatalogHeader(renderedColumns);
+    el.emptyState.classList.add('hidden');
+    if (query) {
+      el.searchResultCount.textContent = `${total.toLocaleString('he-IL')} ספרים נמצאו`;
+      el.searchResultCount.classList.remove('hidden');
+      el.searchResultCount.setAttribute('aria-hidden', 'false');
+      el.exportSearchExcel.disabled = true;
+    }
+    updateSummary(total);
+    setCatalogLoadingStatus(false);
+    renderCatalogVirtualWindow(renderGeneration);
+    diagLog('catalogue_startup_window_ready', { rows: rows.length, total, savedSearch: Boolean(query) });
+  }
+
+  function* restoreLastSearchRows(record, books, viewKey, signature, onWindow = null) {
     if (!record || record.version !== 1 || record.querySignature !== signature ||
         record.viewKey !== viewKey || record.sourceCount !== books.length ||
         !recordMatchesCatalogSnapshot(record, books) || !validPackedView(record.rows)) return null;
     const rows = new Array(record.rows.representatives.length);
+    const early = onWindow && canShowStartupWindow(rows.length) &&
+      (yield* validStartupPositions(record.rows, null, books.length));
     for (let i = 0; i < rows.length; i++) {
       const row = restorePackedViewRow(record.rows, i, books);
       if (!row) return null;
       rows[i] = row;
+      if (early && i + 1 === STARTUP_WINDOW_ROWS) { onWindow(rows.slice(0, i + 1), rows.length); yield; }
       if ((i & 4095) === 4095) yield;
     }
     return rows;
@@ -4320,6 +4375,11 @@
     const defined = new Set(columnDefinitions().map(column => column.key));
     const keys = record.availableColumnKeys;
     if (!Array.isArray(keys) || !keys.length || !keys.every(key => defined.has(key))) return;
+    if (activeColumnsCache.source === books && activeColumnsCache.availableKeys?.size === keys.length && keys.every(key => activeColumnsCache.availableKeys.has(key)) &&
+        activeColumnsCache.visibleKey === [...state.hiddenRepositories].sort().join('\u001f')) {
+      activeColumnsForCatalogue(books);
+      return;
+    }
     const availableKeys = new Set(keys);
     activeColumnsCache = { source: books, sourceCount: books.length, hostStamp: hostBooksCacheStamp,
       hostBooksRef: state.hostBooks, manualBooks: state.manualBooks,
@@ -4345,13 +4405,18 @@
     if (lastSearchRecord) {
       const record = lastSearchRecord; lastSearchRecord = null;
       const signature = physicalQuerySignature(query);
-      const saved = useIndexes && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false ? await BookCatalogQuery.run(restoreLastSearchRows(record, books, viewKey, signature), options) : null;
+      const saved = useIndexes && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false ? await BookCatalogQuery.run(restoreLastSearchRows(record, books, viewKey, signature,
+        (rows, total) => { if (stillCurrent()) showStartupWindow(rows, total, record, books, viewKey, queryText); }), options) : null;
       if (saved && stillCurrent()) {
         exactSearchResultCache = { source: books, query: queryText, signature, viewKey, rows: saved };
         useSavedSearchColumns(record, books);
         diagLog('search_saved_result_restored', { resultRows: saved.length, catalogueBooks: books.length });
         return saved;
       }
+    }
+    if (startupViewReadDeferred || startupViewRead) {
+      await resumeStartupViewRead();
+      if (!stillCurrent()) return null;
     }
     // Use saved compact signatures on a different startup query, but do not
     // block first paint constructing a missing index.
@@ -6526,10 +6591,14 @@
       const categoryBooks = Array.isArray(category.books) ? category.books : [];
       for (const book of categoryBooks) {
         if (!book || typeof book !== 'object') continue;
-        const inherited = { categoryPath };
-        if (!book.source && categorySource) inherited.source = categorySource;
-        if (categoryDatabase) inherited._database = categoryDatabase;
-        const normalized = normalizeHostBook({ ...inherited, ...book });
+        const inheritSource = !book.source && categorySource && !Object.hasOwn(book, 'source');
+        const inheritDatabase = categoryDatabase && !Object.hasOwn(book, '_database');
+        const inheritPath = categoryPath && !Object.hasOwn(book, 'categoryPath');
+        const input = inheritSource || inheritDatabase ? {
+          ...(inheritSource ? { source: categorySource } : {}),
+          ...(inheritDatabase ? { _database: categoryDatabase } : {}), ...book
+        } : book;
+        const normalized = normalizeHostBook(input, [], inheritPath ? categoryPath : '');
         if (normalized.source === 'attached') {
           const slug = extractAttachedSlug(normalized) || clean(normalized.attachedDatabase?.slug);
           const officialDisplayName = clean(
@@ -6555,7 +6624,7 @@
       }
     }
     await walkCategory(payload);
-    return books.filter(book => book.title);
+    return books;
   }
 
   function isEmptyLibraryTree(value) { return Array.isArray(value?.categories) && Array.isArray(value?.books) && value.categories.length === 0 && value.books.length === 0; }
@@ -6570,14 +6639,15 @@
   }
 
   async function deduplicateBooksAsync(books) {
-    const result = [], seen = new Set();
-    let work = 0, deadline = searchDiagNow() + 8;
-    for (const book of books) {
-      const key = book.bookUid || `${book.source}:${book.id ?? ''}:${book.type}:${book.bookId}`;
-      if (!seen.has(key)) { seen.add(key); result.push(book); }
-      if (++work % 128 === 0 && searchDiagNow() >= deadline) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
+    const seen = new Set();
+    let result = null, deadline = searchDiagNow() + 8;
+    for (let i = 0; i < books.length; i++) {
+      const book = books[i], key = book.bookUid || `${book.source}:${book.id ?? ''}:${book.type}:${book.bookId}`;
+      if (seen.has(key)) result ??= books.slice(0, i);
+      else { seen.add(key); if (result) result.push(book); }
+      if ((i & 127) === 127 && searchDiagNow() >= deadline) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
     }
-    return result;
+    return result || books;
   }
 
   async function enrichCategoryPaths(books) {
@@ -6783,13 +6853,16 @@
     return pending;
   }
 
-  function normalizeHostBook(book, inheritedPath = []) {
-    const rawPath = book?.categoryPath || book?.categories || book?.bookPath || book?.path || book?.filePath || '';
+  function normalizeHostBook(book, inheritedPath = [], categoryPath = '') {
+    const rawPath = book?.categoryPath || categoryPath || book?.categories || book?.bookPath || book?.path || book?.filePath || '';
     const path = normalizePath(rawPath);
     const title = clean(book?.title || book?.name || book?.bookId) || 'ללא שם';
     const type = inferBookType(book, path);
+    const id = numericId(book?.id ?? book?.bookNumericId);
+    const source = normalizeBookSource(book);
+    const link = safeHttpUrl(book?.openLink);
     return {
-      id: numericId(book?.id ?? book?.bookNumericId),
+      id,
       bookId: clean(book?.bookId || book?.identifier || book?.key || book?.title || book?.name),
       bookUid: clean(book?.bookUid),
       title,
@@ -6798,11 +6871,11 @@
       author: clean(book?.author),
       topics: clean(book?.topics),
       type,
-      source: normalizeBookSource(book),
+      source,
       attachedDatabase: normalizeAttachedDatabase(book),
       external: book?.external && typeof book.external === 'object' ? { ...book.external } : null,
-      repository: repositoryLabel(book),
-      serialNumber: numericId(book?.id ?? book?.bookNumericId),
+      repository: repositoryLabel(book, source),
+      serialNumber: id,
       catalogSource: 'otzaria',
       path: path || inheritedPath.join(' / '),
       filePath: clean(book?.filePath || book?.sourcePath || book?.absolutePath || book?.uri),
@@ -6814,7 +6887,7 @@
       ,printingYear: clean(book?.printingYear || book?.publicationYear || book?.year)
       ,extraTitles: clean(book?.extraTitles || book?.alternativeTitles)
       ,additionalAuthors: clean(book?.additionalAuthors || book?.extraAuthors)
-      ,openLink: hebrewBooksOpenLinkForRecord(book) || safeHttpUrl(book?.openLink)
+      ,openLink: hebrewBooksOpenLinkForRecord(book, link) || link
       ,_detailsFetchedAt: clean(book?._detailsFetchedAt)
     };
   }
@@ -10835,6 +10908,14 @@
       packed.offsets[0] === 0 && packed.offsets[packed.offsets.length - 1] === packed.positions.length);
   }
 
+  function resumeStartupViewRead() {
+    if (startupViewReadDeferred) {
+      startupViewReadDeferred = false;
+      startupViewRead = loadPersistedUnfilteredView().finally(() => { startupViewRead = null; });
+    }
+    return startupViewRead;
+  }
+
   async function loadPersistedUnfilteredView() {
     const startedAt = searchDiagNow();
     let loaded = false, message = null;
@@ -10887,6 +10968,7 @@
   }
 
   async function restorePersistedUnfilteredViewAsync(sourceBooks, viewKey, generation, task = null) {
+    if (startupViewReadDeferred || startupViewRead) await resumeStartupViewRead();
     if (!task) {
       const queuedAt = searchDiagNow();
       return runCatalogHeavyTask(`view:restore:${++catalogHeavySequence}`, owned => {
@@ -10963,6 +11045,12 @@
       const packed = mode === 'grouped' && record.version === 6 && validPackedView(record.grouped) ? record.grouped : null;
       const rowCount = packed ? packed.representatives.length : sortedPositions.length;
       phase = 'rows';
+      const early = generation != null && record.version === 6 && (packed || mode === 'flat') &&
+        canShowStartupWindow(rowCount) && !parseAdvancedQuery(appliedSearchQuery).clauses.length &&
+        await BookCatalogQuery.run(validStartupPositions(packed, sortedPositions, sourceBooks.length), {
+          pause: yieldSlice, isCurrent: stillCurrent
+        });
+      if (!stillCurrent()) return abort(staleReason());
       const restored = new Array(rowCount);
       for (let start = 0; start < rowCount; start += CATALOG_PREPARE_CHUNK) {
         const end = Math.min(start + CATALOG_PREPARE_CHUNK, rowCount);
@@ -10976,6 +11064,9 @@
             if (!Number.isInteger(position) || position < 0 || position >= sourceBooks.length) return abort('invalid-position', { row: i });
             restored[i] = flatCatalogRow(sourceBooks[position]);
           }
+        }
+        if (early && start === 0) {
+          showStartupWindow(restored.slice(0, STARTUP_WINDOW_ROWS), rowCount, record, sourceBooks, viewKey, appliedSearchQuery);
         }
         processedRows = end;
         if (end < rowCount) await yieldSlice();
@@ -11518,7 +11609,8 @@
     // Dictionary ranks avoid repeated locale comparisons for low-cardinality
     // columns (types, repositories, subjects, years). High-cardinality columns
     // stay on the exact comparator, with no additional retained index.
-    let primaryDictionary = key !== 'title' && books.length >= 4096 ? new Map() : null;
+    let primaryDictionary = books.length >= 4096 ? new Map() : null;
+    const dictionaryLimit = key === 'title' ? Math.min(131072, books.length >>> 1) : 8192;
     for (let start = 0; start < books.length; start += CATALOG_PREPARE_CHUNK) {
       const end = Math.min(start + CATALOG_PREPARE_CHUNK, books.length);
       for (let i = start; i < end; i += 1) {
@@ -11527,7 +11619,7 @@
         const row = decorated[i] = decorateCatalogSortRow(book, i, key, title, repositoryMemo, true);
         if (primaryDictionary && !primaryDictionary.has(row.primary)) {
           primaryDictionary.set(row.primary, { primary: row.primary, primaryBucket: row.primaryBucket, rank: 0 });
-          if (primaryDictionary.size > 8192) primaryDictionary = null;
+          if (primaryDictionary.size > dictionaryLimit || (key === 'title' && i === 1023 && primaryDictionary.size > 768)) primaryDictionary = null;
         }
       }
       if (end < books.length) await catalogTaskCheckpoint(task, false);
@@ -11535,7 +11627,8 @@
     }
     let compare = (a, b) => compareDecoratedCatalogRows(a, b, factor);
     if (primaryDictionary && primaryDictionary.size < books.length / 2) {
-      const distinct = [...primaryDictionary.values()].sort(compareSortPrimary);
+      const distinct = await sortDistinctPrimaryEntries([...primaryDictionary.values()], compareSortPrimary, current, task);
+      if (!distinct || !current()) return null;
       let rank = 0;
       for (let i = 0; i < distinct.length; i++) {
         if (i && compareSortPrimary(distinct[i - 1], distinct[i]) !== 0) rank++;
@@ -11811,8 +11904,10 @@
           ? new Set(keys) : await columnDataKeysAsync(allBooks, stillCurrent);
         if (!availableKeys || !stillCurrent()) return;
         unfilteredViewCache = { source: allBooks, key: viewKey, books: restored }; scheduleCatalogMemorySync();
-        const columns = columnsWithData(availableKeys);
-        activeColumnsCache = { source: combinedBooks(), sourceCount: combinedBooks().length, hostStamp: hostBooksCacheStamp, hostBooksRef: state.hostBooks, manualBooks: state.manualBooks, visibleKey: [...state.hiddenRepositories].sort().join('\u001f'), hiddenKey: [...state.hiddenColumns].sort().join('\u001f'), orderKey: state.columnOrder.join('\u001f'), availableKeys, columns };
+        if (!committedCatalogueView?.partial || activeColumnsCache.source !== allBooks) {
+          const columns = columnsWithData(availableKeys);
+          activeColumnsCache = { source: allBooks, sourceCount: allBooks.length, hostStamp: hostBooksCacheStamp, hostBooksRef: state.hostBooks, manualBooks: state.manualBooks, visibleKey: [...state.hiddenRepositories].sort().join('\u001f'), hiddenKey: [...state.hiddenColumns].sort().join('\u001f'), orderKey: state.columnOrder.join('\u001f'), availableKeys, columns };
+        }
         finishPreparation('persisted-view', restored);
         console.info('[book-catalog perf] restored complete persisted catalogue view', { books: allBooks.length, rows: restored.length });
         return;
@@ -11855,6 +11950,7 @@
     } catch (error) {
       console.error('[book-catalog] async initial catalogue preparation failed', error);
       if (stillCurrent()) {
+        if (committedCatalogueView?.partial) discardFailedSearchView();
         setCatalogLoadingStatus(false);
         showNotice('לא ניתן להכין את תצוגת הקטלוג. נסה לרענן את התוסף.', false, true, 5000);
       }
@@ -12165,7 +12261,7 @@
       const domCommitMs = searchDiagNow() - commitStartedAt;
       diagLog('catalog_virtual_window', { totalRows: count, start, end, scrollTop: metrics.scrollTop, viewportHeight: metrics.viewportHeight, scroller: geometry.scroller?.id || 'window' });
       scheduleCatalogRestoreState(250);
-      recordFirstCatalogueRows({ resultRows: count, paintedRows: end - start, rowBuildMs, domCommitMs });
+      recordFirstCatalogueRows({ resultRows: committedCatalogueView?.total ?? count, paintedRows: end - start, rowBuildMs, domCommitMs });
       const pending = pendingSearchPaint;
       if (pending) {
         const report = () => {
@@ -13576,11 +13672,10 @@
     return provider === 'hebrewbooks' || /(?:hebrewbooks|היברובוקס|הברובוקס)/i.test(repository) || /hebrewbooks\.org/i.test(link);
   }
 
-  function hebrewBooksOpenLinkForRecord(book) {
+  function hebrewBooksOpenLinkForRecord(book, sourceLink = safeHttpUrl(book?.openLink)) {
     if (!book || typeof book !== 'object') return '';
     const rawProvider = clean(book?.external?.provider).toLowerCase();
-    const repository = normalizeText(book?.repository).replace(/[\s_-]/g, '');
-    const sourceLink = safeHttpUrl(book?.openLink);
+    const repository = normalizedSearchValue(book?.repository).replace(/[\s_-]/g, '');
     const isHebrewBooks = rawProvider === 'hebrewbooks' || /(?:hebrewbooks|היברובוקס|הברובוקס)/i.test(repository) || /hebrewbooks\.org/i.test(sourceLink);
     if (!isHebrewBooks) return '';
     const id = clean(book?.external?.id || book?.serialNumber || book?.id)
@@ -15166,6 +15261,7 @@
     const rawSource = clean(book?.source);
     if (rawSource.toLowerCase().startsWith('d:')) return clean(rawSource.slice(2));
     const uid = clean(book?.bookUid);
+    if (!uid.startsWith('db:')) return '';
     const match = uid.match(/^db:([^:]+):/u);
     return clean(match?.[1]);
   }
@@ -15251,21 +15347,25 @@
     return '';
   }
 
+  const friendlyDatabaseLabels = new Map();
   function friendlyAttachedDatabaseLabel(value) {
-    let label = clean(value);
-    if (!label) return '';
+    const raw = clean(value);
+    if (!raw) return '';
+    const known = friendlyDatabaseLabels.get(raw);
+    if (known !== undefined) return known;
+    let label = raw;
     // When Otzaria exposes only an internal path/filename, show the database's
     // identity rather than leaking a machine-specific path or a .db filename.
     label = label.split(/[\\/]/u).filter(Boolean).pop() || label;
     label = label.replace(/\.(?:sqlite3?|db)$/iu, '');
     label = label.replace(/^אוצריא\s*[-–—:]\s*/u, '').trim();
     label = label.replace(/[_-]+/gu, ' ').replace(/\s+/gu, ' ').trim();
+    if (raw.length <= 512 && friendlyDatabaseLabels.size < 512) friendlyDatabaseLabels.set(raw, label);
     return label;
   }
 
-  function repositoryLabel(book) {
+  function repositoryLabel(book, source = normalizeBookSource(book)) {
     const explicit = clean(book?.repository);
-    const source = normalizeBookSource(book);
     if (source === 'user') return 'אוצריא אישי';
     // Most rows have only a repository string, not attached database
     // metadata. Skip building candidate arrays for those rows, but retain
