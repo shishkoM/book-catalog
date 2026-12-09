@@ -46,8 +46,27 @@ function instrument(source) {
         firstNote: record?.books?.[0]?.note || '', timestamp: record?.books?.[600]?._detailsFetchedAt,
         complete: record?.complete, keys: await backend.keys() };
     };
+    if (typeof showStartupWindow === 'function' && sessionStorage.getItem('hold-startup-window') === 'yes') {
+      const checkpoint = catalogTaskCheckpoint;
+      let resume;
+      const gate = new Promise(resolve => { resume = resolve; });
+      globalThis.__releaseStartupWindow = () => { sessionStorage.removeItem('hold-startup-window'); resume(); };
+      catalogTaskCheckpoint = async (task, force) => {
+        if (committedCatalogueView?.partial) await gate;
+        return checkpoint(task, force);
+      };
+    }
     globalThis.__catalogTest = {
       state, el, snapshot: testSnapshot, testPaint,
+      fullViewReady() { return committedCatalogueView && !committedCatalogueView.partial && !el.bookList.inert && !state.loading && !searchInProgress; },
+      async startupRecordReady(key) {
+        const { backend } = catalogStorageServices();
+        return backend.transact([key], records => {
+          const record = records.get(key), books = combinedBooks();
+          return { value: recordMatchesCatalogSnapshot(record, books) && (key !== LAST_SEARCH_RECORD_KEY ||
+            record.querySignature === physicalQuerySignature(parseAdvancedQuery(appliedSearchQuery))) };
+        });
+      },
       searchFrame() {
         return { query: appliedSearchQuery, pending: state.loading || searchInProgress || el.bookList.inert,
           mounted: Boolean(el.bookList.querySelector('[data-rendered-index]')), empty: !el.emptyState.classList.contains('hidden') };
@@ -244,8 +263,9 @@ async function attachMetrics(page) {
     return { metrics: Object.fromEntries(performance.metrics.map(item => [item.name, item.value])), heap, dom, collectedGarbage: gc };
   }, close: () => client.detach() };
 }
-async function openCatalogue(browser, server) {
+async function openCatalogue(browser, server, initScript = null) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'he-IL' });
+  if (initScript) await context.addInitScript(initScript);
   const page = await context.newPage();
   page.setDefaultTimeout(180000);
   const errors = [], externalRequests = [];

@@ -580,3 +580,51 @@ test('readers see complete compact masks before storage settles, while refresh r
     } finally { c.catalogHeavyScheduler.dispose(); }
   }
 });
+
+test('opening a saved search reuses its first physical rows and rejects damaged positions before publishing any', () => {
+  const c = loadSearchRuntime({
+    extraExports: 'serializeUnfilteredRows, restoreLastSearchRows, physicalQuerySignature, catalogHeavyScheduler,',
+    setup: 'canShowStartupWindow = () => true;'
+  });
+  try {
+    const books = c.setBooks(generateFixture({ count: 5000 }));
+    const viewKey = c.unfilteredViewKey(), query = c.physicalQuerySignature(c.parseAdvancedQuery('מאגר:בדיקה'));
+    const rows = [ { ...books[0], _editionGroup: [books[0], books[1]] }, ...books.slice(2) ];
+    const record = { version: 1, ...c.indexSnapshotMetadata(books), sourceCount: books.length,
+      viewKey, querySignature: query, rows: c.serializeUnfilteredRows(rows, books) };
+    let first;
+    function restore() {
+      return Q.runSync(c.restoreLastSearchRows(record, books, viewKey, query, (prefix, total) => {
+        first = prefix; assert.equal(total, rows.length);
+      }));
+    }
+    const result = restore();
+    assert.ok(first.length > 1 && first.length < result.length);
+    first.forEach((row, i) => assert.equal(row, result[i]));
+    assert.deepEqual(Array.from(first[0]._editionGroup, b => b.id), [books[0].id, books[1].id]);
+    first = null;
+    record.rows.positions[record.rows.positions.length - 1] = books.length;
+    assert.equal(restore(), null);
+    assert.equal(first, null);
+  } finally { c.catalogHeavyScheduler.dispose(); }
+});
+
+
+test('a saved flat result restores the exact physical order and rejects damage or a grouped view', () => {
+  const c = loadSearchRuntime({ extraExports: 'restoreLastSearchRows, catalogHeavyScheduler,' });
+  try {
+    const books = c.setBooks(generateFixture({ count: 300 }));
+    c.state.refreshSettings.showEditions = false;
+    const key = c.unfilteredViewKey();
+    const record = { ...c.indexSnapshotMetadata(books), version: 2, viewKey: key, sourceCount: books.length,
+      querySignature: 'example', flatPositions: [237, 2, 166] };
+    const read = () => Q.runSync(c.restoreLastSearchRows(record, books, key, 'example'));
+    assert.deepEqual(Array.from(read(), book => book.id), [books[237].id, books[2].id, books[166].id]);
+    record.flatPositions[2] = books.length;
+    assert.equal(read(), null);
+    record.flatPositions = [];
+    assert.equal(read().length, 0);
+    c.state.refreshSettings.showEditions = true;
+    assert.equal(read(), null);
+  } finally { c.catalogHeavyScheduler.dispose(); }
+});

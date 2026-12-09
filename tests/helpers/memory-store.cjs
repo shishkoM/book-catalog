@@ -6,12 +6,16 @@ function createMemoryStore(initial = []) {
   let queue = Promise.resolve(), fail = null, transactionCount = 0, writes = 0;
   const commits = [], reads = [];
   const backend = {
-    transact(keys, update, { write = false, expand = null } = {}) {
+    transact(keys, update, { write = false, expand = null, readValue = null } = {}) {
       const execute = async () => {
         transactionCount++;
         const values = new Map(), pending = [...keys];
         while (pending.length) {
-          for (const key of pending.splice(0)) if (!values.has(key)) { values.set(key, records.has(key) ? structuredClone(records.get(key)) : null); reads.push(key); }
+          for (const key of pending.splice(0)) if (!values.has(key)) {
+            const value = records.has(key) ? structuredClone(records.get(key)) : null;
+            values.set(key, readValue ? readValue(key, value) : value);
+            reads.push(key);
+          }
           if (expand) for (const key of expand(values)) if (!values.has(key)) pending.push(key);
         }
         const output = update(values) || {};

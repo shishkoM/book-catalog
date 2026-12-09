@@ -47,26 +47,33 @@
       return { keys, json: JSON.stringify(books.map(book => Object.values(book))) };
     } catch (_) { return null; }
   }
-  function storedBooks(record, count) {
-    let books = record?.books;
-    if (record?.version === 2) {
-      const keys = record.columns;
-      if (!Array.isArray(keys) || !keys.length || keys.some(key => typeof key !== 'string' || key === '__proto__') || new Set(keys).size !== keys.length || typeof record.json !== 'string') throw new Error('Invalid compact provider schema');
-      const rows = JSON.parse(record.json);
-      if (!Array.isArray(rows) || rows.length !== count) throw new Error('Invalid compact provider rows');
-      const normalized = sameKeys(keys, normalizedBookKeys), width = keys.length;
-      books = new Array(count);
-      // Validate and materialize in one pass, using the common fixed-shape
-      // constructor for normalized books. No change to the stored format.
-      for (let i = 0; i < count; i++) {
-        const row = rows[i];
-        if (!Array.isArray(row) || row.length !== width) throw new Error('Invalid compact provider rows');
-        if (normalized) books[i] = normalizedBookFromValues(row);
-        else { const book = {}; for (let k = 0; k < width; k++) book[keys[k]] = row[k]; books[i] = book; }
-      }
+  const normalizedChunk = Symbol('normalized provider records');
+  function decodeCompactBooks(record, expectedCount) {
+    const keys = record.columns;
+    if (!Array.isArray(keys) || !keys.length || keys.some(key => typeof key !== 'string' || key === '__proto__') || new Set(keys).size !== keys.length || typeof record.json !== 'string') throw new Error('Invalid compact provider schema');
+    const rows = JSON.parse(record.json);
+    if (!Array.isArray(rows) || (expectedCount !== undefined && rows.length !== expectedCount)) throw new Error('Invalid compact provider rows');
+    const normalized = sameKeys(keys, normalizedBookKeys), width = keys.length;
+    const books = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!Array.isArray(row) || row.length !== width) throw new Error('Invalid compact provider rows');
+      if (normalized) books[i] = normalizedBookFromValues(row);
+      else { const book = {}; for (let k = 0; k < width; k++) book[keys[k]] = row[k]; books[i] = book; }
     }
+    return books;
+  }
+  function storedBooks(record, count) {
+    const books = record?.version === 2 ? decodeCompactBooks(record, count) : record?.books;
     if (!Array.isArray(books) || books.length !== count) throw new Error('Invalid provider chunk');
     return books;
+  }
+  // Decode each delivered chunk while other reads are still in flight. The
+  // manifest reader validates every descriptor and count before exposing books.
+  function materializeChunk(key, record) {
+    if (!key.startsWith('catalogChunk:') || record?.version !== 2) return record;
+    const books = decodeCompactBooks(record);
+    return { version: 1, books, codecChecked: true, [normalizedChunk]: sameKeys(record.columns, normalizedBookKeys) };
   }
   function encodeChunk(record) {
     const encoded = encodeBooks(record.books);
@@ -77,7 +84,7 @@
 
   function createIdbBackend(openDb) {
     return {
-      async transact(keys, update, { write = false, expand = null } = {}) {
+      async transact(keys, update, { write = false, expand = null, readValue = null } = {}) {
         const db = await openDb();
         try {
           return await new Promise((resolve, reject) => {
@@ -89,7 +96,13 @@
                 if (requested.has(key)) continue;
                 requested.add(key); pending++;
                 const read = store.get(key);
-                read.onsuccess = () => { values.set(key, read.result || null); pending--; if (!pending) apply(); };
+                read.onsuccess = () => {
+                  if (failure) return;
+                  try { values.set(key, readValue ? readValue(key, read.result || null) : read.result || null); }
+                  catch (error) { fail(error); return; }
+                  pending--;
+                  if (!pending) apply();
+                };
                 read.onerror = () => fail(read.error || new Error('Catalogue record read failed'));
               }
             };
@@ -460,6 +473,7 @@
         // counts fail the same snapshot validation before allocating memory.
         if (!Number.isSafeInteger(record.bookCount) || record.bookCount < 0) throw new Error('Invalid catalogue snapshot count');
         const rows = [], descriptors = new Map(), providerRows = new Map(), legacyChunks = [];
+        let normalizedChunksOnly = true;
         for (const ref of record.sources) {
           const descriptor = values.get(ref.recordKey);
           if (!descriptor || descriptor.revision !== ref.revision || !Array.isArray(descriptor.chunks)) throw new Error('Missing provider snapshot');
@@ -471,6 +485,7 @@
           for (const chunk of descriptor.chunks) {
             const stored = values.get(chunk.key);
             const chunkBooks = storedBooks(stored, chunk.count);
+            if (!stored[normalizedChunk] && !(stored.version === 2 && sameKeys(stored.columns, normalizedBookKeys))) normalizedChunksOnly = false;
             if (stored.version === 1 && !stored.codecChecked) legacyChunks.push(chunk.key);
             // A bounded chunk is safe to append in bulk. Avoid two JS calls
             // plus an identity branch per physical book.
@@ -484,8 +499,8 @@
           if (count !== descriptor.bookCount) throw new Error('Provider snapshot count mismatch');
         }
         if (rows.length !== record.bookCount) throw new Error('Catalogue snapshot count mismatch');
-        return { value: { ...record, books: rows, descriptors, providerRows, legacyChunks, complete, legacy: false, summary: values.get('catalogSummary') } };
-      }, { expand: values => {
+        return { value: { ...record, books: rows, descriptors, providerRows, legacyChunks, normalizedChunksOnly, complete, legacy: false, summary: values.get('catalogSummary') } };
+      }, { readValue: materializeChunk, expand: values => {
         if (source) {
           const pointer = values.get(sourcePointerKey(source)), descriptor = pointer && values.get(pointer.recordKey);
           return [...(pointer ? [pointer.recordKey] : []), ...(descriptor?.chunks || []).map(chunk => chunk.key)];
