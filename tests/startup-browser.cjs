@@ -57,6 +57,31 @@ async function trial(browser, count, grouped, ref) {
     await page.reload();
     const search = await readResult(page, query);
     assert.equal(search.digest, expected);
+    if (!ref && count === 24000) {
+      await page.evaluate(() => sessionStorage.setItem('hold-startup-window', 'yes'));
+      await page.reload();
+      await page.waitForFunction(() => window.__firstFrame?.partial && !__catalogTest.el.bookList.inert);
+      const rows = page.locator('#bookList [data-rendered-index]');
+      const title = await page.evaluate(() => __firstBooks[1][0].title);
+      await page.evaluate(() => {
+        const call = window.Otzaria.call;
+        window.Otzaria.call = function(method, args) {
+          if (method === 'library.getBookDetails') return Promise.resolve({ authors: [] });
+          return call.call(this, method, args);
+        };
+      });
+      await rows.nth(1).getByRole('button', { name: 'פרטים נוספים ותצוגה מקדימה' }).click();
+      assert.ok((await page.locator('#detailsTitle').innerText()).includes(title));
+      await page.locator('#closeDetailsDialog').click();
+      await page.evaluate(() => {
+        __catalogTest.state.refreshSettings.searchImmediate = true;
+        const input = __catalogTest.el.query;
+        input.value = 'זזזזזז'; input.dispatchEvent(new Event('input', { bubbles: true }));
+        __releaseStartupWindow();
+      });
+      await page.waitForFunction(() => __catalogTest.fullViewReady() && __catalogTest.snapshot().query === 'זזזזזז');
+      assert.equal(await page.evaluate(() => __catalogTest.snapshot().rows), 0);
+    }
     assert.deepEqual(session.errors, []);
     assert.deepEqual(server.failures, []);
     return { cold, warm, search };

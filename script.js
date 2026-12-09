@@ -11619,15 +11619,17 @@
         const row = decorated[i] = decorateCatalogSortRow(book, i, key, title, repositoryMemo, true);
         if (primaryDictionary && !primaryDictionary.has(row.primary)) {
           primaryDictionary.set(row.primary, { primary: row.primary, primaryBucket: row.primaryBucket, rank: 0 });
-          if (primaryDictionary.size > dictionaryLimit || (key === 'title' && i === 1023 && primaryDictionary.size > 768)) primaryDictionary = null;
+          if (primaryDictionary.size > dictionaryLimit) primaryDictionary = null;
         }
       }
+      if (key === 'title' && start === 0 && primaryDictionary?.size > (end - start) * 0.75) primaryDictionary = null;
       if (end < books.length) await catalogTaskCheckpoint(task, false);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
     }
     let compare = (a, b) => compareDecoratedCatalogRows(a, b, factor);
     if (primaryDictionary && primaryDictionary.size < books.length / 2) {
-      const distinct = await sortDistinctPrimaryEntries([...primaryDictionary.values()], compareSortPrimary, current, task);
+      const entries = [...primaryDictionary.values()];
+      const distinct = key === 'title' ? await sortDistinctPrimaryEntries(entries, compareSortPrimary, current, task) : entries.sort(compareSortPrimary);
       if (!distinct || !current()) return null;
       let rank = 0;
       for (let i = 0; i < distinct.length; i++) {
@@ -11713,9 +11715,19 @@
     return ordered;
   }
 
-  function appendCatalogGroup(book, groupedMode, result, groups, owned, knownGroup = null) {
+  function appendCatalogGroup(book, groupedMode, result, groups, owned, knownGroup = null, previous = null) {
     const special = groupedMode ? authorTitleSetGroup(book) : null;
-    const key = knownGroup || book?._personalFolderGroupKey || (groupedMode ? editionGroupKey(book, special) : '');
+    let key = knownGroup || book?._personalFolderGroupKey;
+    if (groupedMode && !key) {
+      if (previous && !special) {
+        const title = bookDisplayTitle(book), author = book.author;
+        if (previous.title === title && previous.author === author) key = previous.key;
+        else {
+          key = editionGroupKey(book, null);
+          previous.title = title; previous.author = author; previous.key = key;
+        }
+      } else key = editionGroupKey(book, special);
+    }
 
     if (!key) { result.push(groupedMode ? book : flatCatalogRow(book)); return; }
     const existing = groups.get(key);
@@ -11811,9 +11823,9 @@
     return result;
   }
 
-  async function groupCatalogEditionsAsync(sorted, generation, isCurrent = () => true, task = null) {
+  async function groupCatalogEditionsAsync(sorted, generation, isCurrent = () => true, task = null, onWindow = null) {
     if (!task) return runCatalogHeavyTask(`view:group:${++catalogHeavySequence}`,
-      owned => groupCatalogEditionsAsync(sorted, generation, isCurrent, owned), { optional: false, priority: 10, isCurrent })
+      owned => groupCatalogEditionsAsync(sorted, generation, isCurrent, owned, onWindow), { optional: false, priority: 10, isCurrent })
       .catch(error => { if (error?.name === 'AbortError') return null; throw error; });
     const groupedMode = state.refreshSettings.showEditions !== false;
     const stillCurrent = () => groupedMode === (state.refreshSettings.showEditions !== false) && isCurrent() && (generation == null || generation === renderGeneration);
@@ -11832,9 +11844,9 @@
       }
       if (ordinary && stillCurrent()) return sorted.slice();
     }
-    const result = [], groups = new Map(), owned = new WeakSet();
+    const result = [], groups = new Map(), owned = new WeakSet(), previous = {};
     for (let i = 0; i < sorted.length; i++) {
-      appendCatalogGroup(sorted[i], groupedMode, result, groups, owned);
+      appendCatalogGroup(sorted[i], groupedMode, result, groups, owned, null, previous);
       if (i && i % CATALOG_PREPARE_CHUNK === 0) {
         await catalogTaskCheckpoint(task, false);
         if (!stillCurrent()) return null;
@@ -11843,6 +11855,9 @@
     for (let start = 0; start < result.length; start += CATALOG_PREPARE_CHUNK) {
       const end = Math.min(start + CATALOG_PREPARE_CHUNK, result.length);
       for (let i = start; i < end; i++) result[i] = finalizeCatalogGroup(result[i], owned);
+      if (onWindow && start === 0 && result.length > STARTUP_WINDOW_ROWS) {
+        onWindow(result.slice(0, STARTUP_WINDOW_ROWS), result.length);
+      }
       if (end < result.length) await catalogTaskCheckpoint(task, false);
       if (!stillCurrent()) return null;
     }
@@ -11926,17 +11941,20 @@
       const reusable = reusableGroupedView(allBooks);
       const sorted = await sortCatalogAsync(visible, state.sortKey, state.sortDirection, generation, stillCurrent);
       if (!sorted || !stillCurrent()) return;
-      const regrouped = reusable ? await regroupCatalogueFromView(sorted, reusable, generation, stillCurrent) : null;
-      if (!stillCurrent()) return;
-      const grouped = regrouped || await groupCatalogEditionsAsync(sorted, generation, stillCurrent);
-      if (!grouped || !stillCurrent()) return;
       const visibleKey = [...state.hiddenRepositories].sort().join('\u001f');
       const availableKeys = activeColumnsCache.source === allBooks && activeColumnsCache.visibleKey === visibleKey && activeColumnsCache.availableKeys
         ? activeColumnsCache.availableKeys : await columnDataKeysAsync(allBooks, stillCurrent);
       if (!availableKeys || !stillCurrent()) return;
+      const record = { ...indexSnapshotMetadata(allBooks), availableColumnKeys: [...availableKeys] };
+      const onWindow = canShowStartupWindow(sorted.length) ? (rows, total) => {
+        if (stillCurrent()) showStartupWindow(rows, total, record, allBooks, viewKey, appliedSearchQuery);
+      } : null;
+      const regrouped = reusable ? await regroupCatalogueFromView(sorted, reusable, generation, stillCurrent) : null;
+      if (!stillCurrent()) return;
+      const grouped = regrouped || await groupCatalogEditionsAsync(sorted, generation, stillCurrent, null, onWindow);
+      if (!grouped || !stillCurrent()) return;
       unfilteredViewCache = { source: allBooks, key: viewKey, books: grouped }; scheduleCatalogMemorySync();
-      const columns = columnsWithData(availableKeys);
-      activeColumnsCache = { source: combinedBooks(), sourceCount: combinedBooks().length, hostStamp: hostBooksCacheStamp, hostBooksRef: state.hostBooks, manualBooks: state.manualBooks, visibleKey: [...state.hiddenRepositories].sort().join('\u001f'), hiddenKey: [...state.hiddenColumns].sort().join('\u001f'), orderKey: state.columnOrder.join('\u001f'), availableKeys, columns };
+      useSavedSearchColumns(record, allBooks);
       finishPreparation('rebuilt-view', grouped);
       // Persist after the first paint, not in the critical rendering path.
       requestAnimationFrame(() => {
@@ -13675,7 +13693,7 @@
   function hebrewBooksOpenLinkForRecord(book, sourceLink = safeHttpUrl(book?.openLink)) {
     if (!book || typeof book !== 'object') return '';
     const rawProvider = clean(book?.external?.provider).toLowerCase();
-    const repository = normalizedSearchValue(book?.repository).replace(/[\s_-]/g, '');
+    const repository = normalizeText(book?.repository).replace(/[\s_-]/g, '');
     const isHebrewBooks = rawProvider === 'hebrewbooks' || /(?:hebrewbooks|היברובוקס|הברובוקס)/i.test(repository) || /hebrewbooks\.org/i.test(sourceLink);
     if (!isHebrewBooks) return '';
     const id = clean(book?.external?.id || book?.serialNumber || book?.id)
