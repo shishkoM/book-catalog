@@ -8,7 +8,6 @@
   const COLUMN_ORDER_KEY = 'column_order_v1';
   const COLUMN_WIDTHS_KEY = 'column_widths_v1';
   const REPOSITORY_ORDER_KEY = 'repository_order_v1';
-  const AUTO_REFRESH_BOOT_KEY = 'automatic_refresh_boot_v1';
   const REFRESH_SETTINGS_KEY = 'refresh_settings_v1';
   const PERSONAL_FOLDER_SETTINGS_KEY = 'personal_folder_display_settings_v1';
   const BOOK_TYPE_FILTER_KEY = 'selected_book_types_v1';
@@ -20,7 +19,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 299;
+  const BUILD_TRACKING_ID = 300;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -404,7 +403,7 @@
       session: { startedAt: rows[0]?.time || null, endedAt: rows[rows.length - 1]?.time || new Date().toISOString(), eventCount: rows.length, aggregatedScrollWindowCount: diagAggregates.virtualWindow.count, totalDiagnosticActivity: rows.length + diagAggregates.virtualWindow.count, eventsTruncated: diagBuffer.stats().dropped > 0, detailed: detailedDiagnosticsEnabled, buffer: diagBuffer.stats() },
       runtime: { userAgent: navigator.userAgent || null, language: navigator.language || null, platform: navigator.platform || null, online: navigator.onLine, memory: performance?.memory ? { usedJSHeapSize: performance.memory.usedJSHeapSize, totalJSHeapSize: performance.memory.totalJSHeapSize, jsHeapSizeLimit: performance.memory.jsHeapSizeLimit } : null },
       work: { scheduler: catalogHeavyScheduler.stats(), caches: catalogMemoryBudget.stats(), largestCacheOwners: catalogMemoryBudget.describe(), sources: catalogProviderStore?.stats() || null },
-      requests: { metadata: metadataRequestGate.stats(), database: databaseRequestGate.stats(), responsa: responsaRequestGate.stats() },
+      requests: { native: { ...nativeBridgeStats }, metadata: metadataRequestGate.stats(), database: databaseRequestGate.stats(), responsa: responsaRequestGate.stats() },
       build: { trackingId: BUILD_TRACKING_ID, manifestVersion: PLUGIN_RELEASE_VERSION },
       startup: { firstRowsCommittedMs: catalogueStartupMetrics.firstRowsCommittedMs, firstRows: catalogueStartupMetrics.firstRows, initiallyHidden: catalogueStartupMetrics.initiallyHidden, phases: catalogueStartupMetrics.phases.slice(), elapsedSinceStartMs: +(searchDiagNow() - catalogueStartupMetrics.startedAt).toFixed(3) },
       indexCompatibility: { ...indexReleaseMaintenanceState, pendingKeys: indexReleaseMaintenanceState.pendingKeys.slice(), failures: indexReleaseMaintenanceState.failures.map(item => ({ ...item })) },
@@ -789,6 +788,11 @@
     return ready;
   }
 
+  // Numeric counters only. Avoid serializing library content a second time
+  // just for diagnostics, or storing paths and titles in the startup report.
+  const nativeBridgeStats = { treeRequests: 0, treeBooks: 0, largestTreeBooks: 0,
+    active: 0, peak: 0, slowestTreeMs: 0, pathRequests: 0, largestPathBatch: 0,
+    manualRecords: 0, deferredMigration: false, rateLimitWaits: 0 };
   const metadataRequestGate = BookCatalogRuntime.createRequestGate({ name: 'פרטי ספרים', limit: 12, timeoutMs: 12000 });
   const databaseRequestGate = BookCatalogRuntime.createRequestGate({ name: 'מסד הנתונים', limit: 4, timeoutMs: 120000 });
   const responsaRequestGate = BookCatalogRuntime.createRequestGate({ name: 'בר אילן', limit: 3, timeoutMs: 0 });
@@ -827,8 +831,7 @@
   let noticeAutoHideTimer = null;
   let backgroundStatusHideTimer = null;
   let backgroundStatusSignature = '';
-  let appBootSeen = false;
-  let appBootToken = '';
+  let hostVersion = '';
   let appRunMode = 'foreground';
   let pluginSuspended = false;
   let authorDialogGeneration = 0;
@@ -872,10 +875,9 @@
     if (lifecycleListenersRegistered || !window.Otzaria) return;
     lifecycleListenersRegistered = true;
     window.Otzaria.on('plugin.boot', (payload) => {
-      appBootSeen = true;
       diagLog('catalogue_startup_boot_received');
       appRunMode = clean(payload?.app?.runMode || payload?.runMode || 'foreground').toLowerCase();
-      appBootToken = clean(payload?.sessionId || payload?.session_id || payload?.appSessionId || payload?.bootId || payload?.launchId);
+      hostVersion = clean(payload?.app?.version);
       captureCatalogRestoreBoot(payload);
       applyTheme(payload?.theme);
       if (payload?.connectivity?.isOnline != null) isOnline = payload.connectivity.isOnline === true;
@@ -911,9 +913,9 @@
   window.addEventListener('pageshow', () => { catalogHeavyScheduler.suspend(false); });
   if (window.__bookCatalogBackgroundBoot) {
     const bootstrap = window.__bookCatalogBackgroundBoot;
-    appBootSeen = true; appRunMode = 'background'; sdkReady = true;
+    appRunMode = 'background'; sdkReady = true;
     if (bootstrap.boot?.connectivity?.isOnline != null) isOnline = bootstrap.boot.connectivity.isOnline === true;
-    appBootToken = clean(bootstrap.boot?.sessionId || bootstrap.boot?.session_id || bootstrap.boot?.appSessionId || bootstrap.boot?.bootId || bootstrap.boot?.launchId);
+    hostVersion = clean(bootstrap.boot?.app?.version);
     state.refreshSettings = normalizeRefreshSettings(bootstrap.settings);
     resolvePluginBoot(bootstrap.boot); resolveSdkReady();
   }
@@ -934,19 +936,24 @@
     });
   }
 
+  // A hidden window publishes host providers only. Manual entries and folder
+  // filters belong to the foreground view and are never part of a source write.
+  async function runBackgroundRefresh() {
+    try {
+      if (state.refreshSettings.auto !== true) return;
+      await loadCachedHostBooks();
+      state.loading = false;
+      if (state.refreshSettings.sources.otzaria &&
+          !await loadHostBooks({ deferCommit: true, silent: true })) return;
+      await startCatalogBackgroundQueue({ onlyMissing: false });
+    } catch (error) { console.warn('[book-catalog] background refresh failed', error); }
+    finally { state.loading = false; await finishBackgroundStartup(); }
+  }
+
   async function init() {
     if (window.__bookCatalogBackgroundBoot) {
-      try {
-        await Promise.all([pluginBootEvent, sdkReadyEvent]);
-        await Promise.all([loadCachedHostBooks(), loadManualBooks(), loadPersonalFolderSettings()]);
-        state.loading = false;
-        if (((!state.hostBooks.length && !hostBooksCacheIsComplete) || state.refreshSettings.auto) && state.refreshSettings.sources.otzaria) {
-          await loadHostBooks({ deferCommit: true, silent: true });
-        }
-        await startCatalogBackgroundQueue({ onlyMissing: !state.refreshSettings.auto });
-      } catch (error) { console.warn('[book-catalog] background refresh failed', error); }
-      finally { await finishBackgroundStartup(); }
-      return;
+      await Promise.all([pluginBootEvent, sdkReadyEvent]);
+      return runBackgroundRefresh();
     }
     for (const id of ['summary', 'addBook', 'importExcel', 'refreshLibraries', 'exportExcel', 'settingsButton', 'settingsDialog', 'settingsTitle', 'settingsMainView', 'displaySettingsView', 'refreshSettingsView', 'repositorySettingsView', 'columnSettingsView', 'personalFoldersView', 'addPersonalFolder', 'closePersonalFolderPicker', 'personalFolderPicker', 'personalFolderSelected', 'refreshSettingsRow', 'displaySettingsRow', 'settingsBackFromDisplay', 'settingsBackFromRefresh', 'settingsBackFromRepository', 'settingsBackFromColumn', 'personalFoldersRow', 'settingsBackFromPersonalFolders', 'loadPersonalFolderTree', 'personalFolderTree', 'personalFolderStatus', 'closeSettingsDialog', 'autoRefreshEnabled', 'searchImmediateEnabled', 'showEditionsEnabled', 'refreshSourceList', 'refreshIndexList', 'indexesEnabled', 'saveRefreshSettings', 'clearCatalogCache', 'verifyIndexSizes', 'indexSizeAuditStatus', 'indexReleaseStatus', 'repositoryVisibility', 'columnVisibility', 'zoomOut', 'zoomValue', 'zoomIn', 'zoomReset', 'excelFile', 'query', 'runSearch', 'searchResultCount', 'exportSearchExcel', 'typeFilter', 'typeFilterDropdown', 'typeFilterButton', 'typeFilterOptions', 'clearFilters', 'bulkActions', 'selectedCount', 'deleteSelected', 'clearSelection', 'notice', 'catalogHeaderAnchor', 'catalogHeaderViewport', 'catalogHeader', 'catalogScroll', 'bookList', 'showMore', 'backgroundStatus', 'catalogLoadingStatus', 'emptyState', 'bookDialog', 'bookForm', 'dialogTitle', 'editId', 'editTargetUid', 'manualRepository', 'manualTitle', 'manualPath', 'manualType', 'manualNote', 'manualAuthor', 'manualSubject', 'manualAdditionalSubjects', 'manualPublisher', 'manualPrintingPlace', 'manualPrintingYear', 'manualExtraTitles', 'manualAdditionalAuthors', 'manualSerialNumber', 'manualOpenLink', 'closeDialog', 'cancelDialog', 'exportDialog', 'closeExportDialog', 'selectAllRepositories', 'exportRepositoryList', 'exportSelected', 'repositoryDialog', 'closeRepositoryDialog', 'selectAllVisibleRepositories', 'visibleRepositoryList', 'saveRepositoryVisibility', 'columnDialog', 'closeColumnDialog', 'selectAllVisibleColumns', 'visibleColumnList', 'saveColumnVisibility', 'detailsDialog', 'detailsTitle', 'closeDetailsDialog', 'detailsLoading', 'detailsBody', 'authorDialog', 'authorTitle', 'closeAuthorDialog', 'authorMeta', 'authorBookList', 'topicDialog', 'topicTitle', 'closeTopicDialog', 'topicBookList', 'editionDialog', 'editionTitle', 'editionAuthorTitle', 'editionCommonMeta', 'closeEditionDialog', 'editionBookList']) el[id] = document.getElementById(id);
     bindEvents();
@@ -965,6 +972,14 @@
       return;
     }
     registerLifecycleListeners();
+    // Some hosts use the UI entry point for background activation. Resolve
+    // runMode before loading any large preference or opening a second cache.
+    const boot = await pluginBootEvent;
+    if (appRunMode === 'background') {
+      await sdkReadyEvent;
+      await loadRefreshSettings();
+      return runBackgroundRefresh();
+    }
     // Read local records while the SDK preferences are arriving. Applying the
     // exclusions/display mode first avoids preparing 260k default rows and then
     // abandoning them for the actual 254k-book snapshot a moment later.
@@ -987,6 +1002,7 @@
     await Promise.all([loadCachedHostBooks(), startupViewReady, preferencesReady.then(() =>
       appliedSearchQuery.trim() && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false
         ? loadLastSearchResult() : null)]);
+    foregroundStarting = true;
     state.loading = false;
     applySearchMode();
     diagLog('catalogue_startup_inputs_ready', {
@@ -994,7 +1010,7 @@
       hostBooks: state.hostBooks.length, completeSnapshot: hostBooksCacheIsComplete,
       preparedViewLoaded: Boolean(persistedUnfilteredView), runMode: appRunMode
     });
-    if (appRunMode !== 'background') {
+    try {
       // Prefer the last saved combined catalogue for an immediate first paint.
       // A host-only cache is deliberately not painted: wait for the first enabled
       // external provider, then show one unified list rather than a host-only list
@@ -1014,7 +1030,11 @@
       } else {
         setCatalogLoadingStatus(true);
       }
-      if (!state.hostBooks.length && !hostBooksCacheIsComplete) {
+      // Keep automatic refresh in the visible view when the user opted
+      // in but the host cannot start a background instance.
+      const refreshHere = state.refreshSettings.auto && Array.isArray(boot?.permissions) &&
+        !boot.permissions.includes('app.run_on_startup');
+      if ((refreshHere || (!state.hostBooks.length && !hostBooksCacheIsComplete)) && state.refreshSettings.sources.otzaria) {
         const loaded = await loadHostBooks({ deferCommit: true, silent: true });
         if (!loaded) {
           setCatalogLoadingStatus(false);
@@ -1023,10 +1043,17 @@
           return;
         }
       }
-      await startCatalogBackgroundQueue({
-        onlyMissing: !state.refreshSettings.auto,
-        renderFirstAvailable: !hasReadyCachedSource
-      });
+      // Let the startup worker own automatic refresh when available.
+      // A complete snapshot is immediately usable, even if some optional
+      // providers (e.g. a local service) were unavailable at the last refresh.
+      // Older Otzar layouts still need their one-time display migration.
+      const needsLayoutUpgrade = state.refreshSettings.sources.otzar &&
+        catalogProviderStore?.sources.has('otzar') && !providerAlreadyDisplayed('otzar');
+      if (refreshHere || !hostBooksCacheIsComplete || !catalogSummaryReady || needsLayoutUpgrade) {
+        await startCatalogBackgroundQueue({ onlyMissing: !refreshHere, renderFirstAvailable: !hasReadyCachedSource });
+      } else {
+        diagLog('catalogue_startup_cache_only', { hostBookCount: state.hostBooks.length });
+      }
       setCatalogLoadingStatus(false);
       // A no-op queue must leave the in-flight cached render alone. A queue
       // commit (or a user action) may already have requested the current view.
@@ -1053,79 +1080,15 @@
       // it happens only when the user submits a query that actually needs it.
       // Background preparation is independent from library synchronization.
       // No delayed Otzaria rescan is performed after startup.
-      return;
-    }
-
-    // Read the session marker only after the foreground view has already painted.
-    let catalogueLoadedThisAppSession = false;
-    if (appBootSeen && appBootToken) {
-      try {
-        const previousBootValue = unwrap(await sdkCall('storage.get', { key: AUTO_REFRESH_BOOT_KEY }));
-        const previousBoot = clean(previousBootValue?.value ?? previousBootValue);
-        catalogueLoadedThisAppSession = previousBoot === appBootToken;
-      } catch (error) {
-        console.warn('[book-catalog] automatic refresh session marker unavailable', error);
+    } finally {
+      foregroundStarting = false;
+      // A background publication can arrive while IndexedDB or a saved
+      // view is still being read. Check its revision once after first paint.
+      if (sharedStartupUpdate && !pluginSuspended && !catalogRestoreDisposed) {
+        sharedStartupUpdate = false;
+        await reloadSharedCatalogSnapshot();
       }
     }
-
-    // Background instance: no periodic library scans; the foreground instance
-    // performs one post-display synchronization on each activation.
-
-    if (catalogueLoadedThisAppSession && state.hostBooks.length) {
-      hideNotice();
-      if (state.refreshSettings.auto) void startCatalogBackgroundQueue();
-      else void startCatalogBackgroundQueue({ onlyMissing: true });
-      return;
-    }
-
-    // Automatic initial catalog loading follows the same setting as background refresh.
-    // When auto-refresh is disabled, show the cached catalog and wait for an explicit manual refresh.
-    if (!state.refreshSettings.auto) {
-      // Full automatic refresh is opt-in. On opening, the plugin may discover
-      // external repositories that have not yet been displayed, but it does not
-      // reload providers that already have catalogue records unless asked manually.
-      hideNotice();
-      if (!state.hostBooks.length) {
-        const loaded = await loadHostBooks({ deferCommit: true, silent: true });
-        setCatalogLoadingStatus(false);
-        if (loaded && appBootSeen && appBootToken) {
-          try { await sdkCall('storage.set', { key: AUTO_REFRESH_BOOT_KEY, value: appBootToken }); }
-          catch (error) { console.warn('[book-catalog] session marker unavailable', error); }
-        }
-      }
-      await startCatalogBackgroundQueue({ onlyMissing: true });
-      return;
-    }
-
-    void (async () => {
-      // Render the fresh host catalogue as soon as Otzaria has returned it.
-      // Never hold the first useful list hostage to external providers: those
-      // providers continue independently in the background and are committed in
-      // one consolidated render when their refresh work has settled.
-      const loaded = await loadHostBooks({ deferCommit: true, silent: true });
-      state.loading = false;
-      setCatalogLoadingStatus(false);
-      if (!loaded) {
-        rebuildTypeFilter();
-        render();
-        await finishBackgroundStartup();
-        return;
-      }
-
-      // Mark this app session only after the catalogue was actually loaded.
-      if (appBootSeen && appBootToken) {
-        try {
-          await sdkCall('storage.set', { key: AUTO_REFRESH_BOOT_KEY, value: appBootToken });
-        } catch (error) {
-          console.warn('[book-catalog] automatic refresh session marker unavailable', error);
-        }
-      }
-      if (state.hostBooks.length) {
-        showNotice(`מציג ${state.hostBooks.length.toLocaleString('he-IL')} ספרים; ממשיך לטעון מאגרים ברקע גם בעת מעבר למסך אחר…`);
-      }
-      if (state.refreshSettings.auto) await startCatalogBackgroundQueue();
-      else await startCatalogBackgroundQueue({ onlyMissing: true });
-    })();
   }
 
   function setCatalogLoadingStatus(visible) {
@@ -4835,6 +4798,7 @@
   let catalogStoreBooks = null;
   let catalogSnapshotChannel = null;
   let sharedCatalogReadPromise = null;
+  let foregroundStarting = false, sharedStartupUpdate = false;
   const hostBooksDirtyRevisions = new WeakMap();
   const lastCatalogWrites = { hostBooks: null, completeCatalog: null };
   const catalogCacheWriter = BookCatalogRuntime.createLatestWriter(writeCatalogCacheSnapshot);
@@ -5197,7 +5161,11 @@
   function registerCatalogSnapshotUpdates() {
     if (catalogSnapshotChannel || typeof BroadcastChannel !== 'function') return;
     catalogSnapshotChannel = new BroadcastChannel('book-catalog-snapshots-v1');
-    catalogSnapshotChannel.onmessage = () => { if (!pluginSuspended) void reloadSharedCatalogSnapshot(); };
+    catalogSnapshotChannel.onmessage = () => {
+      if (appRunMode === 'background' || pluginSuspended) return;
+      if (state.loading || foregroundStarting) sharedStartupUpdate = true;
+      else void reloadSharedCatalogSnapshot();
+    };
   }
 
   function reloadSharedCatalogSnapshot() {
@@ -5309,6 +5277,8 @@
         const previousBooks = store.sources.get('otzaria')?.books || [];
         if (options.refresh === true) options.refreshResult = unwrap(await sdkCall('library.refreshUserBooks')) || {};
         const books = await fetchLibraryBooks();
+        if (!books.length && previousBooks.length)
+          throw new Error('אוצריא החזירה ספרייה ריקה. העותק הקודם נשמר.');
         // Only a successful fresh SDK read may repair a native source with no
         // common published baseline. Preserve the last known good provider and
         // fill missing metadata first from that committed copy, then from the
@@ -5583,7 +5553,7 @@
   }
 
   async function reloadExternalCatalogues() {
-    if (standaloneMode || state.loading || appRunMode !== 'background') return;
+    if (standaloneMode || state.loading || appRunMode !== 'background' || !state.refreshSettings.auto || backgroundStartupFinished) return;
     // Settings changes must never create a second parallel catalogue load.
     // Re-enter the same strict queue instead.
     if (catalogQueueRunning) return;
@@ -5622,7 +5592,12 @@
         const scannedUpdated = Number(refreshResult.updatedBooks) || 0;
         showNotice(`אוצריא נטען: ${count.toLocaleString('he-IL')} ספרים${added ? ` · ${added.toLocaleString('he-IL')} חדשים` : ''}${scannedAdded ? ` · ${scannedAdded.toLocaleString('he-IL')} קבצים נוספו` : ''}${scannedUpdated ? ` · ${scannedUpdated.toLocaleString('he-IL')} קבצים עודכנו` : ''}.`);
       }
-      if (selected.otzar || selected.responsa || selected.hebrewbooks || selected.printing) { await startCatalogBackgroundQueue(); const failed = [...catalogSourceStatus.values()].filter(item => item.state === 'error'); if (failed.length) showNotice(`הרענון הסתיים עם שגיאה: ${failed.map(item => `${item.label}: ${item.error}`).join(' · ')}`, true); }
+      if (selected.otzaria || selected.otzar || selected.responsa || selected.hebrewbooks || selected.printing) {
+        const result = await startCatalogBackgroundQueue();
+        if (result?.reason === 'cache-commit-failed') throw new Error('שמירת הקטלוג לא הושלמה. העותק הקודם נשמר.');
+        const failed = [...catalogSourceStatus.values()].filter(item => item.state === 'error');
+        if (failed.length) showNotice(`הרענון הסתיים עם שגיאה: ${failed.map(item => `${item.label}: ${item.error}`).join(' · ')}`, true);
+      }
       const refreshedCatalogueCount = combinedBooks().length;
       diagLog('manual_refresh_catalogue_counts', { previousHostBooks: previous.length, refreshedHostBooks: state.hostBooks.length, previousBookCount: previousCatalogueCount, refreshedBookCount: refreshedCatalogueCount });
       const catalogueCountChanged = !sameCatalogSnapshot(previousCatalogueSnapshot, indexSnapshotMetadata(combinedBooks()).snapshot);
@@ -5780,7 +5755,7 @@
       // A partial/legacy startup can load external rows while the native
       // source exists only as an immutable pointer. Rehydrate it from the
       // authoritative host tree once before any cross-source cache commit.
-      if (await nativeProviderNeedsBaselineRecovery()) {
+      if (state.refreshSettings.sources.otzaria && await nativeProviderNeedsBaselineRecovery()) {
         diagLog('catalogue_native_baseline_recovery_start', { generation });
         if (!await loadHostBooks({ silent: true, deferCommit: true, forceSourceReload: true }))
           throw new Error('Could not restore the native library baseline before external refresh');
@@ -6502,51 +6477,127 @@
     } catch (error) { console.warn('[book-catalog] deferred category path enrichment failed', error); }
   }
 
-  async function fetchLibraryBooks() {
-    // Do not request the entire library tree with includeBooks=true at startup.
-    // On large libraries that single response can take close to a minute and
-    // prevents the first books from being displayed. Fetch the lightweight tree
-    // first, then load its branches concurrently and publish each completed one.
-    const root = unwrap(await sdkCall('library.getTree', { path: '/', includeBooks: false }));
-    if (!root || typeof root !== 'object') throw new Error('אוצריא לא החזירה את מבנה הקטגוריות');
-
-    const topCategories = Array.isArray(root.categories) ? root.categories : [];
-    const allBooks = [];
-
-    // Some builds expose root-level books. Fetch those separately only when
-    // there are no category branches, avoiding a full-tree request as fallback.
-    if (!topCategories.length) {
-      const rootWithBooks = unwrap(await sdkCall('library.getTree', { path: '/', includeBooks: true }));
-      const rootBooks = await extractBooks(rootWithBooks);
-      return rootBooks;
+  // The 0.9.98.3 SDK supports path + types, not offset/limit. Each type is
+  // emitted by PluginBookIdentity.typeOf or DocumentFormat.isDocumentBook.
+  // Unknown host versions use unfiltered branches so new formats cannot vanish.
+  const nativeTypeGroups = [
+    ['pdf'], ['text'], ['docx'], ['doc'],
+    ['epub', 'docm', 'dotx', 'dotm', 'dot', 'wbk', 'xml', 'rtf', 'odt', 'html', 'htm', 'xhtml', 'external']
+  ];
+  async function readCatalogPart(method, params) {
+    // Only retry an explicit refusal of a read. A timeout does not prove
+    // that the host stopped constructing its reply.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await sdkCall(method, params);
+        if (response?.success === false && response.error?.code === 'error.rate_limited')
+          throw Object.assign(new Error(response.error.message), { code: response.error.code });
+        return unwrap(response);
+      } catch (error) {
+        if (attempt >= 3 || error?.code !== 'error.rate_limited') throw error;
+        nativeBridgeStats.rateLimitWaits++;
+        await delay(120 * (2 ** attempt));
+      }
     }
+  }
 
-    // Fetch independent top-level branches concurrently. The former sequential
-    // loop paid the SDK round-trip latency once per category, making the initial
-    // catalogue appear frozen for large libraries. A small bounded pool speeds
-    // startup without flooding the host with an unbounded number of requests.
-    const categories = topCategories.filter(category => clean(category?.path));
-    const branchResults = new Array(categories.length);
-    let nextCategory = 0;
-    const workerCount = Math.min(6, categories.length);
-    const worker = async () => {
-      while (true) {
-        const index = nextCategory++;
-        if (index >= categories.length) return;
-        const category = categories[index];
-        const path = clean(category?.path);
-        const payload = unwrap(await sdkCall('library.getTree', { path, includeBooks: true }));
-        const branchBooks = await extractBooks(payload);
-        branchResults[index] = branchBooks;
+  async function readNativeTree(path, includeBooks, types) {
+    const stats = nativeBridgeStats, start = searchDiagNow();
+    stats.treeRequests++;
+    stats.peak = Math.max(stats.peak, ++stats.active);
+    try {
+      const payload = await readCatalogPart('library.getTree', { path, includeBooks, ...(types ? { types } : {}) });
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+          (includeBooks ? !Array.isArray(payload.books) : !Array.isArray(payload.categories))) {
+        throw new Error('אוצריא לא החזירה ענף ספרייה תקין. העותק השמור נשמר.');
       }
-    };
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    let work = 0, deadline = searchDiagNow() + 8;
-    for (const branchBooks of branchResults) {
-      for (const book of branchBooks || []) {
-        allBooks.push(book);
-        if (++work % 768 === 0 && searchDiagNow() >= deadline) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
+      return payload;
+    } finally {
+      stats.active--;
+      stats.slowestTreeMs = Math.max(stats.slowestTreeMs, Math.round(searchDiagNow() - start));
+    }
+  }
+
+  function splitNativeBranch(category, rootOnly) {
+    if (!/^0\.9\.98(?:\.3(?:[+-].*)?|\+99803)$/.test(hostVersion)) return false;
+    if (rootOnly) return true;
+    const title = clean(category.title || category.path?.split('/').pop());
+    if (title === 'ספרים אישיים' || title === 'ספרים אישיים של אוצריא' || title === 'אישי') return true;
+    // User folders can be merged into a regular branch. Count only until
+    // the threshold so this decision does not require a second full walk.
+    const pending = [category];
+    let count = 0;
+    while (pending.length) {
+      for (const child of pending.pop().categories || []) {
+        if (++count >= 64) return true;
+        pending.push(child);
       }
+    }
+    return false;
+  }
+
+  async function fetchLibraryBooks() {
+    const root = await readNativeTree('/', false);
+    const branches = root.categories.length ? root.categories : [root];
+    const allBooks = [];
+    for (const category of branches) {
+      const path = category === root ? '/' : clean(category?.path);
+      if (!path || (path === '/' && category !== root))
+        throw new Error('נתיב קטגוריה חסר. העותק הקודם נשמר.');
+      const groups = splitNativeBranch(category, category === root) ? nativeTypeGroups : [null];
+      // Use the lightweight tree as the skeleton. A category can contain
+      // BOTH books and folders. Leaf-only reads silently lose loose books.
+      // Rejoin by path before resolving attached database names and walking
+      // parent before children, even if the host pruned empty type branches.
+      let tree, nodes;
+      if (groups.length > 1) {
+        nodes = new Map();
+        const build = node => {
+          const key = node === category ? path : node.path;
+          if (!key || nodes.has(key)) throw new Error('מבנה הקטגוריות אינו חד־משמעי. העותק הקודם נשמר.');
+          const copy = { ...node, path: key, books: [] };
+          nodes.set(key, copy);
+          copy.categories = (node.categories || []).map(build);
+          return copy;
+        };
+        tree = build(category);
+      }
+      for (const types of groups) {
+        if (catalogRestoreDisposed) throw BookCatalogRuntime.work.abortError();
+        const payload = await readNativeTree(path, true, types);
+        let count = 0;
+        if (!types) tree = payload;
+        else {
+          const stack = [payload];
+          while (stack.length) {
+            const part = stack.pop(), target = nodes.get(part === payload ? path : part.path);
+            if (!target || !Array.isArray(part.books) || !Array.isArray(part.categories))
+              throw new Error('מבנה הספרייה השתנה במהלך הטעינה. יש לרענן שוב.');
+            for (const book of part.books) {
+              if (!types.includes(book?.type)) throw new Error('אוצריא החזירה סוג ספר שונה מהסוג המבוקש.');
+              target.books.push(book);
+              if ((++count & 1023) === 0) await yieldCatalogThread();
+            }
+            for (const child of part.categories) stack.push(child);
+          }
+          nativeBridgeStats.treeBooks += count;
+          nativeBridgeStats.largestTreeBooks = Math.max(nativeBridgeStats.largestTreeBooks, count);
+        }
+        // One native response at a time. Leave a turn for host input before
+        // the next request, including when a type returned no matches.
+        await yieldCatalogThread();
+      }
+      const books = await extractBooks(tree, true);
+      if (!nodes) {
+        nativeBridgeStats.treeBooks += books.length;
+        nativeBridgeStats.largestTreeBooks = Math.max(nativeBridgeStats.largestTreeBooks, books.length);
+      }
+      for (let i = 0; i < books.length; i++) {
+        allBooks.push(books[i]);
+        if ((i & 4095) === 4095) await yieldCatalogThread();
+      }
+      // Release the normalized branch's raw records before the next SDK call.
+      tree = nodes = null;
     }
     return allBooks;
   }
@@ -6557,7 +6608,7 @@
     return extractBooks(payload);
   }
 
-  async function extractBooks(payload) {
+  async function extractBooks(payload, consume = false) {
     const books = [];
     const attachedDisplayNames = new Map();
     const genericAttachedCategoryNames = new Set(['ספרים אישיים', 'ספרים אישיים של אוצריא', 'אישי']);
@@ -6650,6 +6701,7 @@
         books.push(normalized);
         if (yieldDuringTreeWalk()) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
       }
+      if (consume) category.books = [];
       const children = Array.isArray(category.categories) ? category.categories : [];
       for (const child of children) {
         await walkCategory(child, categorySource, categoryDatabase);
@@ -6684,29 +6736,68 @@
   }
 
   async function enrichCategoryPaths(books) {
-    const candidates = books.filter(book => isOtzariaMetadataBook(book) && !book.path && book.id != null).slice(0, 20000);
-    if (!candidates.length) return [];
     const changed = [];
+    let batch = [];
+    const resolve = async () => {
+      const pending = batch;
+      batch = [];
+      nativeBridgeStats.pathRequests++;
+      nativeBridgeStats.largestPathBatch = Math.max(nativeBridgeStats.largestPathBatch, pending.length);
+      const paths = await readCatalogPart('library.resolveCategoryPaths', { ids: pending.map(book => book.id) });
+      if (!Array.isArray(paths) || paths.length !== pending.length) return false;
+      for (let index = 0; index < pending.length; index++) {
+        const book = pending[index], normalized = normalizePath(paths[index]);
+        if (normalized && !book.path) { book.path = normalized; changed.push(book); }
+      }
+      return true;
+    };
     try {
-      const paths = unwrap(await sdkCall('library.resolveCategoryPaths', { ids: candidates.map(book => book.id) }));
-      if (!Array.isArray(paths)) return [];
-      paths.forEach((path, index) => {
-        const book = candidates[index], normalized = normalizePath(path);
-        if (book && normalized && normalized !== book.path) { book.path = normalized; changed.push(book); }
-      });
+      for (const book of books) {
+        if (!isOtzariaMetadataBook(book) || book.path || book.id == null) continue;
+        batch.push(book);
+        if (batch.length === 512) {
+          if (!await resolve()) return changed;
+          await yieldCatalogThread();
+          if (catalogRestoreDisposed || (state.hostBooks.length && books !== state.hostBooks)) return changed;
+        }
+      }
+      if (batch.length) await resolve();
     } catch (error) { console.warn('[book-catalog] category path resolution failed', error); }
     return changed;
+  }
+
+  function allowStartupMigration(rows) {
+    if (rows.length > 128) return false;
+    // Bound individual fields before encoding, including a single huge note.
+    let units = 0;
+    for (const row of rows) {
+      for (const value of Object.values(row)) {
+        if (typeof value === 'string') units += value.length;
+        if (units > 32768) return false;
+      }
+    }
+    return new TextEncoder().encode(JSON.stringify(rows)).length <= 48 * 1024;
   }
 
   async function loadManualBooks() {
     try {
       const data = unwrap(await sdkCall('storage.get', { key: STORAGE_KEY }));
-      state.manualBooks = normalizeArray(data).map(normalizeManualBook).filter(book => book.title || book.targetHostKey);
+      const records = normalizeArray(data), normalized = [];
+      nativeBridgeStats.manualRecords = records.length;
+      for (let i = 0; i < records.length; i++) {
+        const book = normalizeManualBook(records[i]);
+        if (book.title || book.targetHostKey) normalized.push(book);
+        if ((i & 255) === 255) await yieldCatalogThread();
+      }
+      state.manualBooks = normalized;
       savedManualSnapshot = validCatalogSnapshotMetadata(data?.snapshot) ? Object.freeze({ ...data.snapshot }) : manualCatalogSnapshotMetadata(state.manualBooks);
       manualCatalogSnapshots.set(state.manualBooks, savedManualSnapshot);
       savedManualPayload = state.manualBooks.map(book => ({ ...book }));
-      // One migration write gives legacy manual arrays a stable restart identity.
-      if (!validCatalogSnapshotMetadata(data?.snapshot)) {
+      // Never bounce a large legacy import straight back into callHandler
+      // just to install a revision. Keep its original data until a real edit.
+      if (!validCatalogSnapshotMetadata(data?.snapshot) && !allowStartupMigration(state.manualBooks)) {
+        nativeBridgeStats.deferredMigration = true;
+      } else if (!validCatalogSnapshotMetadata(data?.snapshot) && state.manualBooks.length) {
         try { await persistManualBooks(state.manualBooks); }
         catch (error) { console.warn('[book-catalog] manual snapshot migration deferred', error); }
       }
@@ -9577,7 +9668,7 @@
       savedFolderPayload = Object.fromEntries(Object.entries(personalFolderSettings.folders).map(([path, config]) => [path, { ...config }]));
       folderCatalogSnapshot = validCatalogSnapshotMetadata(value?.snapshot) ? Object.freeze({ ...value.snapshot })
         : Object.keys(savedFolderPayload).length ? newSourceSnapshot() : folderCatalogSnapshot;
-      if (!validCatalogSnapshotMetadata(value?.snapshot)) {
+      if (!validCatalogSnapshotMetadata(value?.snapshot) && allowStartupMigration(Object.entries(savedFolderPayload))) {
         try { await persistPersonalFolderSettings(); }
         catch (error) { console.warn('[book-catalog] folder snapshot migration deferred', error); }
       }
@@ -10295,6 +10386,10 @@
         const loaded = await loadHostBooks(refreshOptions);
         const refreshResult = refreshOptions.refreshResult || {};
         if (!loaded) throw new Error('טעינת ספריית אוצריא נכשלה');
+        // Publish the complete cache without loading unrelated providers
+        // from the single-source settings button.
+        if (!isCompleteCatalogCacheCurrent(state.hostBooks) && !await persistCompleteCatalogCache(state.hostBooks))
+          throw new Error('שמירת הקטלוג לא הושלמה. העותק הקודם נשמר.');
         const { count, added } = nativeRefreshCounts(previous, state.hostBooks);
         showNotice(`אוצריא רועננה: ${count.toLocaleString('he-IL')} ספרים${added ? ` · ${added.toLocaleString('he-IL')} חדשים` : ''}${Number(refreshResult.updatedBooks) ? ` · ${Number(refreshResult.updatedBooks).toLocaleString('he-IL')} קבצים עודכנו` : ''}.`);
       } catch (error) { showNotice(`הרענון של ${label} נכשל: ${clean(error?.message || error)}`, true); }
