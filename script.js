@@ -19,7 +19,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 300;
+  const BUILD_TRACKING_ID = 301;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -834,6 +834,7 @@
   let hostVersion = '';
   let appRunMode = 'foreground';
   let pluginSuspended = false;
+  let pendingStartupScan = null;
   let authorDialogGeneration = 0;
   let authorDialogBooks = [];
   let topicDialogBooks = [];
@@ -900,7 +901,14 @@
     });
     window.Otzaria.on('plugin.resumed', () => {
       pluginSuspended = false; catalogHeavyScheduler.suspend(false);
-      void reloadSharedCatalogSnapshot();
+      // A native WebView may be frozen during a background publication.
+      // Reconcile before rearming a timer whose broadcast was delayed.
+      const waiting = pendingStartupScan;
+      void reloadSharedCatalogSnapshot().then(changed => {
+        if (!waiting || waiting !== pendingStartupScan) return;
+        if (changed) waiting.cancel();
+        else waiting.resume();
+      });
       if (appRunMode !== 'background') {
         scheduleShortSearchWarmup();
         scheduleIndexReleaseMaintenance('plugin-resumed');
@@ -936,12 +944,65 @@
     });
   }
 
+  async function waitForStartupScan(background) {
+    const started = searchDiagNow();
+    const waiting = BookCatalogRuntime.createStartupWait({
+      canStart: () => background || (!document.hidden && !pluginSuspended),
+      probe: async () => {
+        const settings = unwrap(await sdkCall('storage.get', { key: REFRESH_SETTINGS_KEY }));
+        if (background) {
+          state.refreshSettings = normalizeRefreshSettings(settings?.value ?? settings);
+          return state.refreshSettings.auto;
+        }
+        return true;
+      }
+    });
+    pendingStartupScan = waiting;
+    const panel = !background && document.getElementById('startupWait');
+    const now = !background && document.getElementById('startCatalogNow');
+    if (!background) {
+      document.addEventListener('visibilitychange', waiting.resume);
+      now?.addEventListener('click', waiting.now);
+      if (!state.hostBooks.length) {
+        setCatalogLoadingStatus(false);
+        if (el.summary) el.summary.textContent = 'ממתין לטעינת הספרייה';
+        panel?.classList.remove('hidden');
+      }
+    }
+    try {
+      const reason = await waiting.ready;
+      diagLog('catalogue_startup_scan_wait', { reason, elapsedMs: Math.round(searchDiagNow() - started) });
+      if (reason === 'busy' && !background) {
+        showNotice('אוצריא עדיין עמוסה. לטעינה ידנית יש ללחוץ על ״רענון ספריות״.', false, true);
+        if (!state.hostBooks.length) { rebuildTypeFilter(); render(); }
+      }
+      return !catalogRestoreDisposed && (reason === 'responsive' || reason === 'requested');
+    } finally {
+      pendingStartupScan = null;
+      if (!background) {
+        document.removeEventListener('visibilitychange', waiting.resume);
+        now?.removeEventListener('click', waiting.now);
+        panel?.classList.add('hidden');
+      }
+    }
+  }
+
+  function supersedeStartupScan() {
+    pendingStartupScan?.cancel();
+    BookCatalogRuntime.noteForegroundRead();
+  }
+
   // A hidden window publishes host providers only. Manual entries and folder
   // filters belong to the foreground view and are never part of a source write.
   async function runBackgroundRefresh() {
     try {
       if (state.refreshSettings.auto !== true) return;
+      const bootstrap = window.__bookCatalogBackgroundBoot;
+      const startedAt = bootstrap?.startedAt ?? Date.now();
+      if (!bootstrap?.waited && !await waitForStartupScan(true)) return;
+      if (catalogRestoreDisposed || BookCatalogRuntime.foregroundReadSince(startedAt)) return;
       await loadCachedHostBooks();
+      if (catalogRestoreDisposed || BookCatalogRuntime.foregroundReadSince(startedAt)) return;
       state.loading = false;
       if (state.refreshSettings.sources.otzaria &&
           !await loadHostBooks({ deferCommit: true, silent: true })) return;
@@ -1030,11 +1091,21 @@
       } else {
         setCatalogLoadingStatus(true);
       }
-      // Keep automatic refresh in the visible view when the user opted
-      // in but the host cannot start a background instance.
-      const refreshHere = state.refreshSettings.auto && Array.isArray(boot?.permissions) &&
-        !boot.permissions.includes('app.run_on_startup');
+      // A visible restored tab can refresh its saved view before the delayed
+      // app.startup worker arrives. Fresh opens retain normal cache behavior.
+      const restored = ['session', 'crashed'].includes(boot?.restore?.reason);
+      const refreshInView = () => state.refreshSettings.auto && (restored ||
+        (Array.isArray(boot?.permissions) && !boot.permissions.includes('app.run_on_startup')));
+      const needsLayoutUpgrade = state.refreshSettings.sources.otzar &&
+        catalogProviderStore?.sources.has('otzar') && !providerAlreadyDisplayed('otzar');
+      if (restored && (refreshInView() || !hostBooksCacheIsComplete || !catalogSummaryReady || needsLayoutUpgrade)) {
+        if (!await waitForStartupScan(false)) return;
+        if (!state.hostBooks.length) setCatalogLoadingStatus(true);
+      }
+      const refreshHere = refreshInView();
+      if (refreshHere) BookCatalogRuntime.noteForegroundRead();
       if ((refreshHere || (!state.hostBooks.length && !hostBooksCacheIsComplete)) && state.refreshSettings.sources.otzaria) {
+        if (!refreshHere && state.refreshSettings.auto) BookCatalogRuntime.noteForegroundRead();
         const loaded = await loadHostBooks({ deferCommit: true, silent: true });
         if (!loaded) {
           setCatalogLoadingStatus(false);
@@ -1043,12 +1114,9 @@
           return;
         }
       }
-      // Let the startup worker own automatic refresh when available.
       // A complete snapshot is immediately usable, even if some optional
       // providers (e.g. a local service) were unavailable at the last refresh.
       // Older Otzar layouts still need their one-time display migration.
-      const needsLayoutUpgrade = state.refreshSettings.sources.otzar &&
-        catalogProviderStore?.sources.has('otzar') && !providerAlreadyDisplayed('otzar');
       if (refreshHere || !hostBooksCacheIsComplete || !catalogSummaryReady || needsLayoutUpgrade) {
         await startCatalogBackgroundQueue({ onlyMissing: !refreshHere, renderFirstAvailable: !hasReadyCachedSource });
       } else {
@@ -5162,7 +5230,9 @@
     if (catalogSnapshotChannel || typeof BroadcastChannel !== 'function') return;
     catalogSnapshotChannel = new BroadcastChannel('book-catalog-snapshots-v1');
     catalogSnapshotChannel.onmessage = () => {
-      if (appRunMode === 'background' || pluginSuspended) return;
+      if (appRunMode === 'background') return;
+      pendingStartupScan?.cancel();
+      if (pluginSuspended) return; // Read the committed snapshot on resume.
       if (state.loading || foregroundStarting) sharedStartupUpdate = true;
       else void reloadSharedCatalogSnapshot();
     };
@@ -5569,6 +5639,7 @@
 
   async function refreshLibraries() {
     if (el.refreshLibraries.disabled || catalogRefreshInProgress) return;
+    supersedeStartupScan();
     const previous = state.hostBooks;
     const previousCatalogueCount = combinedBooks().length;
     const previousCatalogueSnapshot = indexSnapshotMetadata(combinedBooks()).snapshot;
@@ -6564,7 +6635,9 @@
       }
       for (const types of groups) {
         if (catalogRestoreDisposed) throw BookCatalogRuntime.work.abortError();
+        const requestStart = searchDiagNow();
         const payload = await readNativeTree(path, true, types);
+        const roundTrip = searchDiagNow() - requestStart;
         let count = 0;
         if (!types) tree = payload;
         else {
@@ -6585,7 +6658,8 @@
         }
         // One native response at a time. Leave a turn for host input before
         // the next request, including when a type returned no matches.
-        await yieldCatalogThread();
+        if (roundTrip >= 150) await delay(Math.min(150, Math.round(roundTrip / 5)));
+        else await yieldCatalogThread();
       }
       const books = await extractBooks(tree, true);
       if (!nodes) {
@@ -10149,6 +10223,7 @@
     }
     if (!confirmed) return;
     if (catalogQueueRunning || catalogRefreshInProgress) { showNotice('יש להמתין לסיום הרענון לפני מחיקת המטמון.', true); return; }
+    supersedeStartupScan();
     detailsEnrichmentGeneration += 1;
     await catalogCacheWriter.idle();
     let db;
@@ -10380,6 +10455,7 @@
     if (key === 'searchIndex') { await rebuildSearchIndexManually(); return; }
     if (catalogQueueRunning) { showNotice('כבר מתבצע רענון. נסה שוב לאחר סיום השלב הנוכחי.'); return; }
     if (key === 'otzaria') {
+      supersedeStartupScan();
       try {
         const previous = state.hostBooks;
         const refreshOptions = { refresh: true };
@@ -13574,6 +13650,7 @@
 
   function disposeCatalogUi() {
     catalogRestoreDisposed = true;
+    pendingStartupScan?.cancel();
     disposeCatalogLayout();
     clearVisibleColumnValues();
     catalogUiDisposers.splice(0).forEach(dispose => dispose());

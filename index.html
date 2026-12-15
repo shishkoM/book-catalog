@@ -57,6 +57,10 @@
     </section>
 
     <div id="notice" class="notice hidden" role="status"></div>
+    <div id="startupWait" class="background-status hidden">
+      <span role="status">הספרייה תיטען כשאוצריא תהיה פנויה.</span>
+      <button type="button" class="tonal-button" id="startCatalogNow">טעינה עכשיו</button>
+    </div>
     <div id="catalogHeaderAnchor" class="catalog-header-anchor">
       <div id="catalogHeaderViewport" class="catalog-header-viewport">
         <div id="catalogHeader" class="catalog-header" role="row"></div>
@@ -138,7 +142,7 @@
         <button id="settingsBackFromRefresh" class="settings-back" type="button"><span aria-hidden="true">↑</span><span>חזרה להגדרות</span></button>
         <h3>הגדרות רענון</h3>
         <label class="export-option select-all-option auto-refresh-option"><input id="autoRefreshEnabled" type="checkbox"><span>טעינת מאגרים אוטומטית ברקע (כבוי כברירת מחדל)</span></label>
-        <p class="dialog-hint">כשהאפשרות כבויה, לא נטענים מחדש אוטומטית מאגרים שכבר מוצגים. קטלוג אוצריא הבסיסי ייטען אם עדיין אין מטמון. אפשר לטעון מאגר מסוים ידנית באמצעות כפתור ↻ לידו.</p>
+        <p class="dialog-hint">כשהאפשרות פעילה, הקטלוג השמור מוצג מיד והרענון מתחיל כשאוצריא מגיבה במהירות. כשהיא כבויה, מאגרים שכבר מוצגים לא ייטענו מחדש. קטלוג אוצריא הבסיסי ייטען אם אין מטמון. לרענון מיידי של מאגר לחצו על ↻ לידו.</p>
         <div id="refreshSourceList" class="refresh-source-list"></div>
         <h4 class="refresh-subheading">אינדקסים</h4>
         <label class="export-option select-all-option"><input id="indexesEnabled" type="checkbox" checked><span>הפעלת יצירה ורענון של אינדקסים</span></label>

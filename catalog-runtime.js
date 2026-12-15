@@ -154,7 +154,61 @@
     return unchanged ? previous : incoming;
   }
 
-  const api = { createDiagnosticBuffer, createRequestGate, createLatestWriter, sameStoredValue, reuseUnchangedBooks };
+  // plugin.ready only signals SDK availability. Time two small round trips
+  // through the actual host, not an idle callback inside Chromium alone.
+  function createStartupWait({ probe, canStart = () => true, clock = () => performance.now(),
+      schedule = setTimeout, unschedule = clearTimeout }) {
+    let resolve, timer = null, active = false, settled = false, fast = 0, attempts = 0;
+    const ready = new Promise(done => { resolve = done; });
+    function finish(reason) {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) unschedule(timer);
+      resolve(reason);
+    }
+    function resume() {
+      if (settled || active || timer !== null || !canStart()) return;
+      const delay = fast ? 350 : Math.min(2400, 750 * (1 + attempts));
+      timer = schedule(check, delay);
+    }
+    async function check() {
+      timer = null;
+      if (settled || !canStart()) { fast = 0; return; }
+      active = true;
+      const start = clock();
+      let enabled;
+      try { enabled = await probe(); }
+      catch (_) { enabled = null; }
+      active = false;
+      if (settled) return;
+      if (enabled === false) return finish('cancelled');
+      if (!canStart()) { fast = 0; return; }
+      attempts++;
+      fast = enabled === true && clock() - start < 150 ? fast + 1 : 0;
+      if (fast >= 2) return finish('responsive');
+      // No permanent polling, and never force a heavy read into a busy host.
+      if (attempts >= 8) return finish('busy');
+      resume();
+    }
+    resume();
+    return { ready, resume, now: () => finish('requested'), cancel: () => finish('cancelled') };
+  }
+
+  // A foreground action may precede the startup worker by several seconds.
+  // Store just a timestamp, never a book, path, query or other user content.
+  const foregroundReadKey = 'book-catalog:foreground-read-v1';
+  function noteForegroundRead() {
+    try { localStorage.setItem(foregroundReadKey, String(Date.now())); } catch (_) {}
+  }
+  function foregroundReadSince(started) {
+    try {
+      const at = Number(localStorage.getItem(foregroundReadKey));
+      return at > 0 && at >= started - 15_000 && at <= Date.now();
+    } catch (_) { return false; }
+  }
+
+  const api = { createDiagnosticBuffer, createRequestGate, createLatestWriter, sameStoredValue, reuseUnchangedBooks,
+    createStartupWait, noteForegroundRead, foregroundReadSince };
   // Node regression harnesses load the same modules as the classic-script HTML.
   if (typeof module === 'object' && module.exports && typeof require === 'function') {
     for (const [key, file] of [['work', './catalog-work.js'], ['store', './catalog-store.js'], ['pages', './catalog-source-pages.js']]) {

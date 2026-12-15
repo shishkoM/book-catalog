@@ -8,7 +8,7 @@ function backgroundRuntime({ fail = false, auto = false, cached = true } = {}) {
     extraExports: 'init, render, finishBackgroundStartup, getTrace() { return trace; },',
     setup: `
       const trace = [];
-      window.__bookCatalogBackgroundBoot = {};
+      window.__bookCatalogBackgroundBoot = { waited: true };
       window.Otzaria = {};
       sdkReady = true; appRunMode = 'background';
       resolvePluginBoot({ app: { runMode: 'background' } }); resolveSdkReady();

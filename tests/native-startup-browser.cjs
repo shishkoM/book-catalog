@@ -5,15 +5,21 @@ const { createServer, launch, openCatalogue } = require('./helpers/browser-runti
 // Match the shape of library.getTree on Otzaria 0.9.98.3. The type mix is
 // synthetic. Count bytes on the mock side only, never in the shipped plugin.
 function installNativeFixture() {
+  const flags = new URLSearchParams(location.search);
+  if (flags.has('auto')) sessionStorage.setItem('auto','worker');
+  if (flags.has('pdf')) sessionStorage.setItem('pdf-only','yes');
   Object.defineProperty(window, 'Otzaria', { configurable: true, set(sdk) {
     const allPdf = sessionStorage.getItem('pdf-only') === 'yes';
     const stats = window.__bridgeStats = { calls: 0, inflight: 0, peak: 0, largestBytes: 0,
       largestRecords: 0, records: 0, providerCalls: 0 };
+    stats.preferenceReads = 0;
     const call = sdk.call.bind(sdk), on = sdk.on.bind(sdk);
     sdk.on = (name, cb) => on(name, data => {
       if (name === 'plugin.boot') {
         data.app.version = '0.9.98.3';
         delete data.sessionId;
+        if (flags.has('session')) data.restore = {reason:'session',state:data.restore?.state};
+        if (location.pathname.endsWith('background.html')) data.app.runMode='background';
         data.permissions = sessionStorage.getItem('auto') === 'no-worker' ? [] : ['app.run_on_startup'];
       }
       cb(data);
@@ -22,6 +28,8 @@ function installNativeFixture() {
       if (method === 'library.refreshUserBooks') return { success: true, data: {} };
       if (method === 'storage.get' && args.key === 'manual_books_v1') return { success: true, data: [] };
       if (method === 'storage.get' && args.key === 'refresh_settings_v1') {
+        if (++stats.preferenceReads === 2 && flags.has('busy'))
+          await new Promise(done=>setTimeout(done,320));
         const settings = await call(method, args);
         settings.auto = !!sessionStorage.getItem('auto');
         settings.sources.hebrewbooks = sessionStorage.getItem('missing-optional') === 'yes';
@@ -29,6 +37,7 @@ function installNativeFixture() {
       }
       if (/^(database\.|network\.|settings.getMany)/.test(method)) stats.providerCalls++;
       if (method !== 'library.getTree') return call(method,args);
+      if (!stats.calls) stats.firstRequestMs = performance.now() - window.__host.bootAt;
       const folders = ['ספרים אישיים','א','ב','ג','ד','ה','ו'];
       const make = (title,parent='') => ({ title, path:parent+'/'+title, categories:[], ...(args.includeBooks ? {books:[]} : {}) });
       const root = make('');
@@ -143,7 +152,8 @@ async function trial(browser, ref) {
   } finally { await session?.context.close(); await server.close(); }
 }
 
-(async()=>{
+module.exports = {installNativeFixture};
+if (require.main === module) (async()=>{
   const browser=await launch();
   try {
     const before=process.argv[2]?await trial(browser,process.argv[2]):null;
