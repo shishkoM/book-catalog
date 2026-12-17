@@ -208,6 +208,8 @@ function mockSdkScript({ grouped = false } = {}) {
       on(name, callback) { if (!handlers.has(name)) handlers.set(name, new Set()); handlers.get(name).add(callback); if (name === 'plugin.boot') queueMicrotask(() => callback(boot)); if (name === 'plugin.ready') queueMicrotask(() => callback({})); },
       async call(method, args = {}) {
         host.calls[method] = (host.calls[method] || 0) + 1;
+        if (method === 'storage.list') return Object.keys(persisted);
+        if (method === 'storage.remove') { delete persisted[args.key]; localStorage.setItem('mock-sdk-storage', JSON.stringify(persisted)); return true; }
         if (method === 'storage.get') return args.key in persisted ? persisted[args.key] : defaults[args.key] ?? null;
         if (method === 'storage.set') { if (host.failStorage) throw new DOMException('Injected quota failure', 'QuotaExceededError'); persisted[args.key] = args.value; localStorage.setItem('mock-sdk-storage', JSON.stringify(persisted)); return true; }
         if (method === 'library.getBooksPage') return { success: false, error: { code: 'error.unknown_method' } };

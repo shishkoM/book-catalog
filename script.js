@@ -19,7 +19,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 302;
+  const BUILD_TRACKING_ID = 303;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -36,6 +36,7 @@
   let catalogRevisionSequence = 0;
   let folderCatalogSnapshot = { version: 1, revision: 'empty-folders-v1', orderRevision: 'empty-folders-v1' };
   let savedFolderPayload = {};
+  let manualBaseline = null, manualReadReady = false, manualSaving = false;
   let savedManualPayload = [], savedManualSnapshot = null;
   let manualCatalogWriteQueue = Promise.resolve();
   let folderCatalogWriteQueue = Promise.resolve();
@@ -86,7 +87,7 @@
   function currentCatalogSnapshot() {
     const host = hostCatalogSnapshotMetadata(), manual = manualCatalogSnapshotMetadata();
     return { version: 1, catalogRevision: host.revision, catalogOrderRevision: host.orderRevision,
-      overlayRevision: manual.revision, overlayOrderRevision: manual.orderRevision, exclusionRevision: folderCatalogSnapshot.revision };
+      overlayRevision: manual.revision, overlayOrderRevision: manual.orderRevision, exclusionRevision: folderCatalogSnapshot.revision === 'empty-folders-v1' ? folderCatalogSnapshot.revision : 'personal-v2:' + folderCatalogSnapshot.revision };
   }
   function sameCatalogSnapshot(left, right) {
     return Boolean(left && right && left.version === 1 && right.version === 1 &&
@@ -1054,16 +1055,15 @@
       void detectHebrewBooksPlugin();
       await loadStartupPreferences();
     })();
-    const startupViewReady = pluginBootEvent.then(() => {
-      if (parseAdvancedQuery(catalogRestorePending?.query || '').clauses.length) {
-        startupViewReadDeferred = true;
-        return;
-      }
-      return loadPersistedUnfilteredView();
-    });
-    await Promise.all([loadCachedHostBooks(), startupViewReady, preferencesReady.then(() =>
-      appliedSearchQuery.trim() && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false
-        ? loadLastSearchResult() : null)]);
+    // The validated boot state already tells us which IndexedDB record to
+    // prefetch. Its snapshot, view and query are checked again before use.
+    const restoringSearch = !!parseAdvancedQuery(catalogRestorePending?.query || '').clauses.length;
+    startupViewReadDeferred = restoringSearch;
+    await Promise.all([loadCachedHostBooks(), preferencesReady,
+      restoringSearch ? loadLastSearchResult() : loadPersistedUnfilteredView()]);
+    if (!appliedSearchQuery.trim() || !state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.search === false) {
+      lastSearchRecord = null;
+    }
     foregroundStarting = true;
     state.loading = false;
     applySearchMode();
@@ -1417,7 +1417,7 @@
     listenCatalogUi(el.exportExcel, 'click', openExportDialog);
     listenCatalogUi(el.exportSearchExcel, 'click', () => {
       if (holdingSearchView || committedCatalogueView?.partial || !el.query.value.trim() || !renderedBooks.length || committedCatalogueView?.query !== appliedSearchQuery) return;
-      void exportExcel([...renderedBooks], 'תוצאות החיפוש.xlsx');
+      void exportExcel([...renderedBooks], 'תוצאות החיפוש.xlsx', parseAdvancedQuery(appliedSearchQuery));
     });
     listenCatalogUi(el.closeExportDialog, 'click', closeExportDialog);
     listenCatalogUi(el.exportDialog, 'click', event => { if (event.target === el.exportDialog) closeExportDialog(); });
@@ -1467,7 +1467,8 @@
     listenCatalogUi(el.cancelDialog, 'click', closeEditor);
     listenCatalogUi(el.bookForm, 'submit', saveManualBook);
     listenCatalogUi(el.bookForm, 'input', markEditorDirty);
-    listenCatalogUi(el.bookDialog, 'click', (event) => { if (event.target === el.bookDialog) closeEditor(); });
+    listenCatalogUi(el.bookDialog, 'cancel', event => { if (manualSaving) event.preventDefault(); });
+    listenCatalogUi(el.bookDialog, 'click', (event) => { if (!manualSaving && event.target === el.bookDialog) closeEditor(); });
     listenCatalogUi(el.catalogScroll, 'scroll', () => {
       markCatalogInteraction();
       syncCatalogHeader();
@@ -3660,17 +3661,18 @@
         continue;
       }
       if (clause.kind !== 'text' && clause.kind !== 'field') continue;
-      if (clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '')) continue;
+      const yearQuery = clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '') ? { clauses: [clause] } : null;
       if (clause.kind === 'field' && state.refreshSettings.indexes?.fieldSearch === false) continue;
       const field = clause.kind === 'text' ? '*' : clause.field;
       const values = largeSearchMasks.fields.get(field);
-      if (!values) continue;
+      if (!values || (yearQuery && values instanceof Uint32Array)) continue;
       const mask = largeCharacterMask(clause.value);
       if (!(values instanceof Uint32Array)) {
         const accepted = new Uint8Array(values.values.length);
         let hits = 0;
         for (let i = 0; i < accepted.length; i++) {
-          if (values.values[i].includes(clause.value)) { accepted[i] = 1; hits++; }
+          if (yearQuery ? matchesAdvancedQuery({ printingYear: values.values[i] }, yearQuery)
+              : values.values[i].includes(clause.value)) { accepted[i] = 1; hits++; }
           if ((i & 2047) === 2047) yield;
         }
         proved.add(clause);
@@ -3846,7 +3848,7 @@
       largeSearchMasks.source === books && largeSearchMasks.fields.size &&
       numericQueryViewCache?.source === books && numericQueryViewCache.viewKey === key;
     const previousSearchReady = committedCatalogueView?.source === books && committedCatalogueView.key === key && committedCatalogueView.query;
-    return ready || previousSearchReady ? 8 : 80;
+    return ready || previousSearchReady ? 4 : 45;
   }
 
   function* directCompactSearchRows(books, query, viewKey, useIndexes) {
@@ -3870,10 +3872,10 @@
       return usable.length === 1 ? yield* directCompactSearchRows(books, { clauses: usable }, viewKey, useIndexes) : null;
     }
     const strict = clause.kind === 'field' && ['repository', 'type'].includes(clause.field);
-    if (clause.kind === 'field' && (state.refreshSettings.indexes?.fieldSearch === false ||
-        clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) return null;
+    if (clause.kind === 'field' && state.refreshSettings.indexes?.fieldSearch === false) return null;
+    const yearRange = clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || '');
     const column = largeSearchMasks.fields.get(clause.kind === 'text' ? '*' : clause.field);
-    if (!column) return null;
+    if (!column || (yearRange && column instanceof Uint32Array)) return null;
     const mask = clause.value.length === 1 ? largeCharacterMask(clause.value) : 0;
     let codes, accepted, all = false;
     if (column instanceof Uint32Array) {
@@ -3882,7 +3884,8 @@
       codes = column.codes; accepted = new Uint8Array(column.values.length);
       let count = 0;
       for (let i = 0; i < accepted.length; i++) {
-        if (column.values[i].includes(clause.value)) { accepted[i] = 1; count++; }
+        if (yearRange ? matchesAdvancedQuery({ printingYear: column.values[i] }, query)
+            : column.values[i].includes(clause.value)) { accepted[i] = 1; count++; }
         if ((i & 2047) === 2047) yield;
       }
       if (!count) { return { rows: [], grouped: true, prioritized: true, candidateCount: 0, matchCount: 0, membership: 'direct-compact' }; }
@@ -3978,13 +3981,19 @@
       for (const offset of offsets) if ((~signatures[start + offset] & mask[offset]) !== 0) return true;
       return false;
     };
+    // String dictionaries and per-field masks already support exact word
+    // verification. Negate that same result instead of rebuilding documents.
+    const verify = yield* largeExactWordVerifier(books, clause.value);
+    const exact = { clauses: [clause] };
+    if (verify) return (book, position) => absent(position) ||
+      (book.author === 0 || book.additionalAuthors === 0 || book.repository === 0 || book.type === 0
+        ? matchesAdvancedQuery(book, exact) : !verify(book, position));
     // Skip this extra per-book work when common terms fill every required bit.
     let hits = 0;
     for (let i = 0; i < 32; i++) {
       const p = Math.floor(i * candidateCount / 32);
       if (absent(candidates ? candidates[p] : p)) hits++;
     }
-    const exact = { clauses: [clause] };
     if (hits < 4) {
       // Common words can instead be proven present in a normalized field.
       // A missing dictionary hit says nothing about the other fields.
@@ -5378,7 +5387,7 @@
         // passes, two identity maps or two full array copies.
         let enriched = await mergeCachedHostMetadata(books, persistedNativeBooks);
         if (previousBooks !== persistedNativeBooks) enriched = await mergeCachedHostMetadata(enriched, previousBooks);
-        const incoming = await deduplicateBooksAsync(enriched);
+        const incoming = uniqueNativePages.has(enriched) ? enriched : await deduplicateBooksAsync(enriched);
         const changed = await store.compareAndReplace('otzaria', incoming, { complete: true });
         const adopted = (changed || restoredBaseline) && adoptProviderBooks(store);
         state.loading = false;
@@ -5401,12 +5410,20 @@
     const cachedByIdentity = new Map();
     let deadline = searchDiagNow() + 8, work = 0;
     const fields = ['author', 'additionalAuthors', 'topics', 'printingPlace', 'printingYear', 'generation', 'era', 'publisher', 'extraTitles'];
-    for (const book of cachedBooks) {
+    // A refresh usually returns the same sequence. Prove the alignment
+    // before skipping the identity map. All other layouts use the full map.
+    let aligned = uniqueNativePages.has(freshBooks) && freshBooks.length === cachedBooks.length;
+    if (aligned) for (let i = 0; i < freshBooks.length; i++) {
+      if (freshBooks[i].bookUid !== cachedBooks[i].bookUid) { aligned = false; break; }
+      if ((i & 4095) === 4095 && searchDiagNow() >= deadline) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
+    }
+    if (!aligned) for (const book of cachedBooks) {
       cachedByIdentity.set(hostIdentityKey(book), book);
       if (++work % 128 === 0 && searchDiagNow() >= deadline) { await yieldCatalogThread(); deadline = searchDiagNow() + 8; }
     }
-    for (const book of freshBooks) {
-      const cached = cachedByIdentity.get(hostIdentityKey(book));
+    for (let i = 0; i < freshBooks.length; i++) {
+      const book = freshBooks[i];
+      const cached = aligned ? cachedBooks[i] : cachedByIdentity.get(hostIdentityKey(book));
       if (cached) {
         for (const field of fields) if (!clean(book[field]) && clean(cached[field])) book[field] = cached[field];
         if (clean(cached._detailsFetchedAt)) book._detailsFetchedAt = clean(cached._detailsFetchedAt);
@@ -6509,11 +6526,15 @@
     if (Array.isArray(value)) return value.map(item => clean(item?.name || item?.title || item)).filter(Boolean);
     const text = clean(value);
     if (!text) return [];
-    try {
-      const parsed = JSON.parse(text);
-      if (Array.isArray(parsed)) return parsed.map(item => clean(item?.name || item?.title || item)).filter(Boolean);
-    } catch (_) { /* catalogue values may be plain text */ }
-    return text.split(/[,;|]+/).map(clean).filter(Boolean);
+    // Plain author names and subjects are common. Avoid a thrown JSON
+    // parse error for every unquoted value in a large provider page.
+    if (text[0] === '[') {
+      try {
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) return parsed.map(item => clean(item?.name || item?.title || item)).filter(Boolean);
+      } catch (_) { /* malformed arrays retain the plain-text fallback */ }
+    }
+    return /[,;|]/.test(text) ? text.split(/[,;|]+/).map(clean).filter(Boolean) : [text];
   }
 
   function hebrewBooksRowToBook(row) {
@@ -6666,7 +6687,10 @@
     }
   }
 
+  const uniqueNativePages = new WeakSet();
   async function fetchNativePages(checkCurrent) {
+    const paths = new Map(), identities = new Set();
+    let unique = true, nextYield = searchDiagNow() + 7;
     const stats = nativeBridgeStats, limit = 500;
     const books = [], seen = new Set();
     let cursor = null, attachedNames;
@@ -6701,7 +6725,17 @@
         if (!row || typeof row.title !== 'string' || !row.bookUid ||
             typeof row.categoryPath !== 'string' || !row.categoryPath || !row.source)
           throw new Error('אוצריא החזירה פרטי ספר חלקיים. העותק הקודם נשמר.');
-        const book = normalizeHostBook(row);
+        const rawPath = row.categoryPath;
+        let normalized = paths.get(rawPath);
+        if (normalized === undefined) {
+          normalized = normalizePath(rawPath);
+          if (paths.size < 8192 && rawPath.length <= 1024) paths.set(rawPath, normalized);
+        }
+        const book = normalizeHostBook(row, [], '', normalized);
+        if (unique) {
+          if (!book.bookUid || identities.has(book.bookUid)) unique = false;
+          else identities.add(book.bookUid);
+        }
         if (book.source === 'attached' && !book.attachedDatabase?.displayName) {
           // Unlike getTree, a flat page has no parent category titles.
           attachedNames ??= await readAttachedNames();
@@ -6716,8 +6750,12 @@
         books.push(book);
       }
       cursor = next;
-      if (cursor !== null) await yieldCatalogThread();
+      if (cursor !== null && searchDiagNow() >= nextYield) {
+        await yieldCatalogThread();
+        nextYield = searchDiagNow() + 7;
+      }
     } while (cursor !== null);
+    if (unique) uniqueNativePages.add(books);
     return books;
   }
 
@@ -6981,29 +7019,61 @@
     return new TextEncoder().encode(JSON.stringify(rows)).length <= 48 * 1024;
   }
 
+  // A broken response is never equivalent to a new, empty catalogue.
+  async function readManualSource() {
+    const raw = unwrap(await sdkCall('storage.get', { key: STORAGE_KEY }));
+    const rows = raw === null ? [] : Array.isArray(raw) ? raw :
+      raw && (raw.version == null || raw.version === 1 || raw.version === 2)
+        ? raw.books ?? raw.items ?? raw.results ?? raw.matches : null;
+    if (!Array.isArray(rows)) throw manualProblem('לא ניתן לקרוא את רשימת הספרים הידניים. לא בוצעה החלפה.');
+    return { raw, rows };
+  }
+
+  function manualProblem(message) {
+    return Object.assign(new Error(message), { manualMessage: message });
+  }
+
+  async function normalizedManualRows(records) {
+    const result = [];
+    for (let i = 0; i < records.length; i++) {
+      const row = records[i];
+      if (!row || typeof row !== 'object' || Array.isArray(row) ||
+          (!clean(row.title) && !clean(row.targetHostKey))) {
+        throw manualProblem('נמצאה רשומה ידנית לא תקינה. הרשימה המקורית נשמרה.');
+      }
+      result.push(normalizeManualBook(row));
+      if ((i & 255) === 255) await yieldCatalogThread();
+    }
+    return result;
+  }
+
   async function loadManualBooks() {
     try {
-      const data = unwrap(await sdkCall('storage.get', { key: STORAGE_KEY }));
-      const records = normalizeArray(data), normalized = [];
+      const { raw: data, rows: records } = await readManualSource();
       nativeBridgeStats.manualRecords = records.length;
-      for (let i = 0; i < records.length; i++) {
-        const book = normalizeManualBook(records[i]);
-        if (book.title || book.targetHostKey) normalized.push(book);
-        if ((i & 255) === 255) await yieldCatalogThread();
-      }
+      const normalized = await normalizedManualRows(records);
       state.manualBooks = normalized;
       savedManualSnapshot = validCatalogSnapshotMetadata(data?.snapshot) ? Object.freeze({ ...data.snapshot }) : manualCatalogSnapshotMetadata(state.manualBooks);
       manualCatalogSnapshots.set(state.manualBooks, savedManualSnapshot);
-      savedManualPayload = state.manualBooks.map(book => ({ ...book }));
-      // Never bounce a large legacy import straight back into callHandler
-      // just to install a revision. Keep its original data until a real edit.
+      // Keep a single independent baseline when the stored format already
+      // matches the normalised records. Legacy rows may need generated IDs.
+      savedManualPayload = data?.version === 2 && validCatalogSnapshotMetadata(data.snapshot)
+        ? records : normalized.map(book => ({ ...book }));
+      manualBaseline = data;
+      manualReadReady = true;
       if (!validCatalogSnapshotMetadata(data?.snapshot) && !allowStartupMigration(state.manualBooks)) {
         nativeBridgeStats.deferredMigration = true;
       } else if (!validCatalogSnapshotMetadata(data?.snapshot) && state.manualBooks.length) {
         try { await persistManualBooks(state.manualBooks); }
         catch (error) { console.warn('[book-catalog] manual snapshot migration deferred', error); }
       }
-    } catch (error) { console.warn('[book-catalog] manual storage read failed', error); state.manualBooks = []; }
+      return true;
+    } catch (error) {
+      manualReadReady = false;
+      console.warn('[book-catalog] manual storage read failed', error);
+      showNotice('קריאת הספרים הידניים נכשלה. בשמירה הבאה ננסה לקרוא אותם שוב לפני כתיבה.', true);
+      return false;
+    }
   }
 
   async function loadRepositoryVisibility() {
@@ -7159,29 +7229,108 @@
     catch (error) { console.warn('[book-catalog] sort preference save failed', error); }
   }
 
+  // Claims are shared by isolated WebViews. A challenger never writes the
+  // records until it can observe its own key as the sole active writer.
+  async function withManualWriter(persist) {
+    if (standaloneMode) {
+      if (!navigator.locks?.request) throw manualProblem('נדרשת תמיכה בנעילת האחסון כדי לשמור בבטחה.');
+      return navigator.locks.request(STORAGE_KEY, () => persist(() => {}));
+    }
+    const prefix = STORAGE_KEY + ':writer:';
+    const busy = () => manualProblem('שמירה נוספת מתבצעת כעת. הטיוטה נשמרה במסך. נסו שוב.');
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const start = Date.now();
+      const key = prefix + start + ':' + makeId() + '-' + makeId();
+      const check = () => { if (Date.now() < start || Date.now() - start > 30000) throw busy(); };
+      try {
+        if (unwrap(await sdkCall('storage.set', { key, value: true })) !== true) throw busy();
+        for (let spin = 0; spin < 4; spin++) {
+          const keys = unwrap(await sdkCall('storage.list', {}));
+          if (!Array.isArray(keys) || !keys.includes(key)) throw busy();
+          const writers = keys.filter(k => typeof k === 'string' && k.startsWith(prefix)).sort();
+          check();
+          if (writers.length === 1) return await persist(check);
+          for (const other of writers) {
+            const stamp = /^(\d{13}):[a-z0-9-]+$/.exec(other.slice(prefix.length));
+            if (stamp && Date.now() - Number(stamp[1]) > 120000) await sdkCall('storage.remove', { key: other });
+          }
+          if (writers[0] !== key) break;
+          await delay(20);
+        }
+      } finally {
+        try { await sdkCall('storage.remove', { key }); } catch { /* expires after a crash */ }
+      }
+      await delay(35 * (attempt + 1));
+    }
+    throw busy();
+  }
+
   function persistManualBooks(books = state.manualBooks) {
+    const base = savedManualPayload, baseline = manualBaseline;
     const payload = books.map(book => ({ ...book }));
-    const write = async () => {
-      // Audit timestamps can be refreshed without changing a searchable field.
-      const unchanged = savedManualPayload.length === payload.length && savedManualPayload.every((book, i) =>
-        ['uid', 'targetHostKey', 'targetBookUid', ...editableFields].every(key => BookCatalogRuntime.sameStoredValue(book[key], payload[i]?.[key])));
-      const orderChanged = savedManualPayload.length !== payload.length || savedManualPayload.some((book, i) => book.uid !== payload[i]?.uid || book.targetHostKey !== payload[i]?.targetHostKey);
+    const changed = (rows = []) => {
+      const error = manualProblem('הרשימה השתנתה בחלון אחר. השינויים לא נדרסו. פתחו את הקטלוג מחדש לפני שמירה.');
+      const id = el.editId?.value, target = el.editTargetUid?.value;
+      if (id || target) {
+        const match = row => row && ((id && row.uid === id) || (target && row.targetHostKey === target));
+        const draft = payload.find(match), stored = rows.find(match);
+        if (draft && stored) {
+          const labels = new Map(columnDefinitions().map(field => [field.key, field.label]));
+          labels.set('topics', 'נושאים').set('path', 'נתיב').set('openLink', 'קישור').set('serialNumber', 'מספר סידורי');
+          error.differences = editableFields.filter(field => clean(draft[field]) !== clean(stored[field])).map(field =>
+            (labels.get(field) || field) + ' — בחלון האחר ״' + (clean(stored[field]) || 'ריק') + '״, בטיוטה ״' + (clean(draft[field]) || 'ריק') + '״');
+        }
+      }
+      return error;
+    };
+    const write = async () => withManualWriter(async check => {
+      if (!manualReadReady || base !== savedManualPayload) throw changed();
+      const latest = await readManualSource();
+      let staged = payload;
+      if (!BookCatalogRuntime.sameStoredValue(baseline, latest.raw)) {
+        // Only an append can be replayed safely. Never revive a removed row,
+        // replace a concurrent edit, or attach two overlays to one host.
+        if (payload.length <= base.length || !base.every((row, i) => BookCatalogRuntime.sameStoredValue(row, payload[i]))) throw changed(latest.rows);
+        const additions = payload.slice(base.length);
+        const current = await normalizedManualRows(latest.rows);
+        const ids = new Set(current.map(row => row.uid));
+        const targets = new Set(current.map(row => row.targetHostKey).filter(Boolean));
+        for (const row of additions) {
+          if (!row.uid || ids.has(row.uid) || (row.targetHostKey && targets.has(row.targetHostKey))) throw changed(latest.rows);
+          ids.add(row.uid);
+          if (row.targetHostKey) targets.add(row.targetHostKey);
+        }
+        staged = current.concat(additions);
+      }
+      const unchanged = base.length === staged.length && base.every((book, i) =>
+        ['uid', 'targetHostKey', 'targetBookUid', ...editableFields].every(key => BookCatalogRuntime.sameStoredValue(book[key], staged[i]?.[key])));
+      const orderChanged = base.length !== staged.length || base.some((book, i) => book.uid !== staged[i]?.uid || book.targetHostKey !== staged[i]?.targetHostKey);
       const snapshot = unchanged && savedManualSnapshot ? savedManualSnapshot : newSourceSnapshot(savedManualSnapshot, orderChanged);
-      const response = await sdkCall('storage.set', { key: STORAGE_KEY, value: { version: 2, snapshot, books: payload } });
-      if (response?.success === false) throw new Error(response?.error?.message || 'storage.set failed');
-      savedManualPayload = payload; savedManualSnapshot = snapshot;
+      const value = { version: 2, snapshot, books: staged };
+      check();
+      const response = await sdkCall('storage.set', { key: STORAGE_KEY, value });
+      if (unwrap(response) !== true && response?.success !== true) throw manualProblem('השמירה לא אושרה. נסו שוב.');
+      const verified = await readManualSource();
+      if (!BookCatalogRuntime.sameStoredValue(value, verified.raw)) throw manualProblem('לא ניתן לאמת את השמירה. הטיוטה נשארה פתוחה.');
+      // Publish only after verification. Callers install the staged array.
+      if (staged !== payload) {
+        books.length = 0;
+        for (const row of staged) books.push({ ...row });
+      }
+      manualBaseline = value;
+      savedManualPayload = staged; savedManualSnapshot = snapshot;
       manualCatalogSnapshots.set(books, snapshot);
       if (books === state.manualBooks) invalidateCatalogDerivedData();
       return snapshot;
-    };
+    });
     const pending = manualCatalogWriteQueue.then(write);
     manualCatalogWriteQueue = pending.catch(() => {});
     return pending;
   }
 
-  function normalizeHostBook(book, inheritedPath = [], categoryPath = '') {
+  function normalizeHostBook(book, inheritedPath = [], categoryPath = '', normalizedPath) {
     const rawPath = book?.categoryPath || categoryPath || book?.categories || book?.bookPath || book?.path || book?.filePath || '';
-    const path = normalizePath(rawPath);
+    const path = normalizedPath ?? normalizePath(rawPath);
     const title = clean(book?.title || book?.name || book?.bookId) || 'ללא שם';
     const type = inferBookType(book, path);
     const id = numericId(book?.id ?? book?.bookNumericId);
@@ -7747,7 +7896,11 @@
         if (cleaned) cleanedViewBooks += 1;
         if (cleaned === 2) restoredPhysicalTitles += 1;
       }
-      const excluded = selectedFolders.length ? resolveFolder(host.path || host.categoryPath) : null;
+      // Keep all sources in the physical cache. Only personal books are
+      // subject to folder rules, even if an attached shelf has the same name.
+      const excluded = selectedFolders.length && (host.source === 'user' || host.source === 'u' ||
+        (!host.source && host.isUserBook !== false && !host.external && !host.attachedDatabase))
+        ? resolveFolder(host.path || host.categoryPath) : null;
       if (excluded) {
         const { folder, config, groupPath } = excluded;
         if (config.showFolder === true) {
@@ -11020,7 +11173,7 @@
     return session;
   }
 
-  async function exportExcel(books, filename) {
+  async function exportExcel(books, filename, search = null) {
     if (!books.length) { showNotice('אין ספרים לייצוא בבחירה זו.', true); return; }
     const operation = beginExcelOperation('export');
     if (!operation) return;
@@ -11028,7 +11181,7 @@
     try {
       const total = books.length;
       showNotice(`מכין קובץ Excel אחד: ${total.toLocaleString('he-IL')} ספרים… הייצוא עובד ברקע ואפשר להמשיך לגלול ולחפש.`);
-      const blob = await buildExportWorkbookBlob(books, 'קטלוג ספרים', operation);
+      const blob = await buildExportWorkbookBlob(books, 'קטלוג ספרים', operation, search);
       books = null;
       setExcelCommitting(operation);
       showNotice(`קובץ Excel מוכן (${Math.round(blob.size / 1024 / 1024)}MB); שומר קובץ אחד…`);
@@ -11045,7 +11198,7 @@
     }
   }
 
-  async function buildExportWorkbookBlob(books, sheetName, operation) {
+  async function buildExportWorkbookBlob(books, sheetName, operation, search = null) {
     const headers = exportHeaders();
     const session = await createExcelWorkerSession(operation);
     const signal = operation.controller.signal;
@@ -11053,6 +11206,7 @@
     try {
       await session.request('start', { headers, sheetName, linkColumn: headers.indexOf('קישור לפתיחה'),
         maxOutputBytes: typeof standaloneMode !== 'undefined' && !standaloneMode && window.Otzaria ? 100 * 1024 * 1024 : 512 * 1024 * 1024 });
+      let member = 0;
       for (let start = 0; start < total;) {
         checkExcelAbort(signal);
         // Bound preparation as well as the worker queue: at most 1,000 rows and
@@ -11062,12 +11216,22 @@
         const started = performance.now();
         let end = start;
         while (end < total && rows.length < 1000) {
-          const row = bookToExportArray(books[end++]);
+          const visible = books[end];
+          // Search groups keep nonmatching editions available for browsing.
+          // Stream only matching physical editions, even across worker chunks.
+          const group = search && visible._editionGroup?.length ? visible._editionGroup : null;
+          const book = group ? group[member++] : visible;
+          if (!group || member === group.length) { end++; member = 0; }
+          if (group && !matchesAdvancedQuery(book, search)) {
+            if ((member & 127) === 0 && performance.now() - started >= 8) break;
+            continue;
+          }
+          const row = bookToExportArray(book);
           rows.push(row);
           for (const value of row) chunkBytes += typeof value === 'string' ? value.length * 2 : 8;
           if (chunkBytes >= 1024 * 1024 || (rows.length % 32 === 0 && performance.now() - started >= 8)) break;
         }
-        await session.request('rows', { rows }); // ACK before allocating the next chunk.
+        if (rows.length) await session.request('rows', { rows }); // ACK before allocating the next chunk.
         if (end === total || Math.floor(end / 10000) !== Math.floor(start / 10000)) {
           showNotice(`מייצא Excel ברקע… ${end.toLocaleString('he-IL')}/${total.toLocaleString('he-IL')} ספרים`);
         }
@@ -13014,11 +13178,12 @@
     if (!confirmed || manualWriteBlockedByExcel()) return;
     const next = state.manualBooks.filter(book => !ids.has(book.uid));
     try { await persistManualBooks(next); state.manualBooks = next; invalidateCatalogDerivedData(); state.selectedManualIds.clear(); rebuildTypeFilter(); resetAndRender(); showNotice(`${ids.size.toLocaleString('he-IL')} רשומות נמחקו.`); }
-    catch (error) { showNotice('מחיקת הרשומות נכשלה.', true); }
+    catch (error) { showNotice(error.manualMessage || 'מחיקת הרשומות נכשלה.', true); }
   }
 
   async function activateBook(book, row, canTryOpen, customLink = safeHttpUrl(book.openLink)) {
     const rawProvider = clean(book?.external?.provider).toLowerCase();
+    if (rawProvider !== 'hebrewbooks' && !book.repository && !sourceLink) return '';
     const repository = normalizeText(book?.repository).replace(/[\s_-]/g, '');
     const sourceLink = safeHttpUrl(book?.openLink);
     const hebrewBooksId = clean(book?.external?.id || book?.serialNumber)
@@ -13165,6 +13330,7 @@
   }
 
   function openEditor(book) {
+    el.bookForm?.querySelector?.('[data-save-error]')?.remove();
     const isHost = book && book.catalogSource !== 'manual';
     el.dialogTitle.textContent = isHost ? 'הוספת מידע אישי לספר אוצריא' : (book ? 'עריכת ספר ידני' : 'הוספת ספר ידני');
     el.editId.value = isHost ? (book._overlayUid || '') : (book?.uid || '');
@@ -13336,6 +13502,11 @@
 
   function openEditionDialog(book) {
     editionDialogBooks = [...(book?._editionGroup || [book])];
+    if (appliedSearchQuery && editionDialogBooks.length > 1) {
+      const query = parseAdvancedQuery(appliedSearchQuery), hits = [], rest = [];
+      for (const edition of editionDialogBooks) (matchesAdvancedQuery(edition, query) ? hits : rest).push(edition);
+      editionDialogBooks = hits.concat(rest);
+    }
     const countLabel = book?._editionKind === 'author-title-set' ? 'ספרים' : 'מהדורות';
     el.editionTitle.textContent = `${bookDisplayTitle(book) || 'מהדורות הספר'} — ${editionDialogBooks.length.toLocaleString('he-IL')} ${countLabel}`;
     const authorTitle = editionAuthorValue(editionDialogBooks);
@@ -14259,8 +14430,51 @@
   async function saveManualBook(event) {
     event.preventDefault();
     if (manualWriteBlockedByExcel()) return;
+    if (manualSaving) return;
+    manualSaving = true;
+    const submit = el.bookForm?.querySelector?.('[type="submit"]');
+    if (submit) submit.disabled = true;
+    if (el.bookForm) el.bookForm.inert = true;
+    try {
+      if (!manualReadReady) {
+        if (!await loadManualBooks()) throw manualProblem('לא ניתן לקרוא את הספרים הידניים. הטיוטה פתוחה. לחצו שוב על שמירה כדי לנסות מחדש.');
+        invalidateCatalogDerivedData();
+        if (el.editId.value || el.editTargetUid.value) throw manualProblem('הספרים הידניים נטענו מחדש. יש לפתוח את הספר מחדש לפני עריכה.');
+      }
+      await saveManualDraft();
+    } catch (error) {
+      const message = error.manualMessage || 'שמירת הספר הידני נכשלה. הטיוטה פתוחה. נסו שוב.';
+      showNotice(error.manualMessage || 'שמירת הספר הידני נכשלה.', true);
+      if (el.bookForm?.querySelector) {
+        let alert = el.bookForm.querySelector('[data-save-error]');
+        if (!alert) {
+          alert = document.createElement('div');
+          alert.dataset.saveError = 'true';
+          alert.setAttribute('role', 'alert');
+          el.bookForm.prepend(alert);
+        }
+        alert.textContent = message;
+        for (const text of error.differences || []) {
+          const line = document.createElement('div');
+          line.textContent = text;
+          alert.append(line);
+        }
+        alert.scrollTop = 0;
+      }
+      console.error('[book-catalog] save failed', error?.manualMessage || error?.message);
+    } finally {
+      if (submit) submit.disabled = false;
+      if (el.bookForm) el.bookForm.inert = false;
+      manualSaving = false;
+    }
+  }
+
+  async function saveManualDraft() {
     const previousRecord = state.manualBooks.find(book => book.uid === el.editId.value);
     const targetHostKey = clean(el.editTargetUid.value);
+    if (targetHostKey && !previousRecord && state.manualBooks.some(row => row.targetHostKey === targetHostKey)) {
+      throw manualProblem('כבר קיימת עריכה אישית לספר זה. פתחו את הספר מחדש להשוואה.');
+    }
     const entered = { title: el.manualTitle.value, path: el.manualPath.value, type: el.manualType.value, note: el.manualNote.value, author: el.manualAuthor.value, topics: [el.manualSubject.value, el.manualAdditionalSubjects.value].map(clean).filter(Boolean).join(', '), repository: el.manualRepository.value, publisher: el.manualPublisher.value, printingPlace: el.manualPrintingPlace.value, printingYear: el.manualPrintingYear.value, extraTitles: el.manualExtraTitles.value, additionalAuthors: el.manualAdditionalAuthors.value, serialNumber: el.manualSerialNumber.value, openLink: el.manualOpenLink.value };
     let values = entered;
     if (targetHostKey) {
@@ -14273,11 +14487,15 @@
     }
     const record = normalizeManualBook({ ...previousRecord, ...values, uid: el.editId.value || makeId(), targetHostKey, targetBookUid: state.hostBooks.find(book => hostIdentityKey(book) === targetHostKey)?.bookUid || '', updatedAt: new Date().toISOString() });
     if (!targetHostKey && (!record.title || !record.type)) return;
+    // A timeout after a successful write must not insert a second copy on retry.
+    el.editId.value = record.uid;
     const existing = state.manualBooks.findIndex(book => book.uid === record.uid);
     const next = state.manualBooks.slice();
     if (existing >= 0) next[existing] = record; else next.push(record);
-    try { await persistManualBooks(next); state.manualBooks = next; invalidateCatalogDerivedData(); closeEditor(); rebuildTypeFilter(); resetAndRender(); }
-    catch (error) { console.error('[book-catalog] save failed', error); showNotice('שמירת הספר הידני נכשלה.', true); }
+    await persistManualBooks(next);
+    state.manualBooks = next;
+    invalidateCatalogDerivedData();
+    closeEditor(); rebuildTypeFilter(); resetAndRender();
   }
 
   async function deleteManualBook(book) {
@@ -14290,7 +14508,7 @@
     if (!confirmed || manualWriteBlockedByExcel()) return;
     const next = state.manualBooks.filter(item => item.uid !== book.uid);
     try { await persistManualBooks(next); state.manualBooks = next; invalidateCatalogDerivedData(); rebuildTypeFilter(); resetAndRender(); }
-    catch (error) { console.error('[book-catalog] delete failed', error); showNotice('מחיקת הספר נכשלה.', true); }
+    catch (error) { console.error('[book-catalog] delete failed', error); showNotice(error.manualMessage || 'מחיקת הספר נכשלה.', true); }
   }
 
   function getSelectedBookTypes() {
@@ -15176,6 +15394,9 @@
     return text.replace(/^[\s\u200e\u200f\u202a-\u202e]*[0-9]+\s*[-_.:–—]?\s*/u, '').trim() || text;
   }
   function inferBookType(book, path = '') {
+    if ((book?.type === 'pdf' || book?.type === 'text' || book?.type === 'epub') &&
+        book.bookType == null && book.format == null && book.extension == null &&
+        book.fileType == null && book.contentType == null && book.mimeType == null) return book.type;
     const candidates = [book?.bookType, book?.format, book?.extension, book?.fileType, book?.contentType, book?.mimeType, book?.type];
     for (const candidate of candidates) {
       const value = clean(candidate).toLowerCase().replace(/^\./, '');
@@ -15630,7 +15851,7 @@
   }
   function normalizeBookSource(book) {
     const raw = clean(book?.source).toLowerCase();
-    if (raw === 'u' || raw === 'user') return 'user';
+    if (raw === 'u' || raw === 'user' || (!raw && book?.isUserBook === true)) return 'user';
     if (raw === 'o') return 'library';
     if (raw.startsWith('d:')) return 'attached';
     if (raw === 'manual' || raw === 'external' || raw === 'attached') return raw;
@@ -15788,6 +16009,7 @@
     return 'אוצריא';
   }
   function normalizePath(value) {
+    if (typeof value === 'string' && !/[\\/]/.test(value)) return value.trim();
     if (Array.isArray(value)) return value.map(part => clean(part?.title || part?.name || part?.label || part)).filter(Boolean).join(' / ');
     if (value && typeof value === 'object') return normalizePath(value.path || value.parts || value.categories || value.title || value.name);
     return clean(value).split(/[\\/]+/).map(clean).filter(Boolean).join(' / ');

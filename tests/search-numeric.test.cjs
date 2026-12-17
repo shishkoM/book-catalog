@@ -342,7 +342,8 @@ test('direct compact results preserve sorted rows, edition groups, visibility an
   const c=loadSearchRuntime({extraExports:'ensureLargeSearchMasks, directCompactSearchRows, prepareExactSearchResults, catalogHeavyScheduler, liveSearchDelay,'});
   c.state.refreshSettings.indexesEnabled=true;
   const fixture=generateFixture({count:1500,seed:1122});
-  const queries=['א','ש','3','מחבר:רבי','נושא:ת','שם:ש','מאגר:אוצר','מאגר:בדיקה א','מאגר:בדיקה א,בא','מאגר:בדיקה א,בד','מאגר:בדיקה א,בדיקה','מאגר:בדיקה א,בדיקה א','סוג:pdf,pdf','סוג:pdf','הלכה','שערי הלכה'];
+  ['','תשסו 1950','1870/1960','1901','1999','2000','980'].forEach((printingYear,i)=>fixture[i].printingYear=printingYear);
+  const queries=['שנה:1900-1999','שנה:980–1901','שנה:1970—1900','שנה:1900-1999,מאגר:בדיקה א','לא:נדירה','לא:א','לא:בדיקה','א','ש','3','מחבר:רבי','נושא:ת','שם:ש','מאגר:אוצר','מאגר:בדיקה א','מאגר:בדיקה א,בא','מאגר:בדיקה א,בד','מאגר:בדיקה א,בדיקה','מאגר:בדיקה א,בדיקה א','סוג:pdf,pdf','סוג:pdf','הלכה','שערי הלכה'];
   for(const grouped of [false,true]) {
     c.state.refreshSettings.showEditions=grouped;
     let books=c.setBooks(fixture.map(b=>({...b})));
@@ -355,9 +356,9 @@ test('direct compact results preserve sorted rows, edition groups, visibility an
     books=c.setBooks(fixture.map(b=>({...b})));
     c.setBase(books,c.filteredBooks(books,''));
     c.state.refreshSettings.indexesEnabled=true;
-    assert.equal(c.liveSearchDelay(),80);
+    assert.equal(c.liveSearchDelay(),45);
     await c.ensureLargeSearchMasks(books,0);
-    assert.equal(c.liveSearchDelay(),8);
+    assert.equal(c.liveSearchDelay(),4);
     const direct=Q.runSync(c.directCompactSearchRows(books,c.parseAdvancedQuery('א'),c.unfilteredViewKey(),true));
     assert.equal(direct.membership,'direct-compact');
     assert.equal(JSON.stringify(direct.rows),expected.get('א'));

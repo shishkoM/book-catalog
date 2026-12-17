@@ -12,7 +12,7 @@ const storeModule = require('../catalog-store.js');
 function storageHarness(t, memory = createMemoryStore()) {
   const c = loadSearchRuntime({ file: path.join(sourceRoot, 'script.js'), extraExports: `
     persistHostBooksCache, persistCompleteCatalogCache, markHostBooksDirty, isCompleteCatalogCacheCurrent,
-    loadCachedHostBooks, loadHostBooks, nativeProviderNeedsBaselineRecovery, withCatalogSourceRefresh, alignExternalProviderBaselines, adoptProviderBooks,
+    persistPersonalFolderSettings, loadPersonalFolderSettings, loadCachedHostBooks, loadHostBooks, nativeProviderNeedsBaselineRecovery, withCatalogSourceRefresh, alignExternalProviderBaselines, adoptProviderBooks,
     prepareCatalogProviderSources, persistRefreshedCatalogSource, providerAlreadyDisplayed, mergeExternalProviderBooks,
     mockNativeLibraryFetch(rows) { fetchLibraryBooks = async () => rows; },
     installSdk(call) { sdkCall = call; },
@@ -568,4 +568,37 @@ test('source lock does not allow an old Otzar descriptor to skip the requested m
   });
   assert.equal(loaded, 1);
   assert.equal(other.c.providerAlreadyDisplayed('otzar'), true);
+});
+
+test('personal exclusions survive restart without evicting books or masking other sources on the same path', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  let pageReads = 0, settings = null;
+  const sdk = async (method, args) => {
+    if (method==='storage.get') return structuredClone(settings);
+    if (method==='storage.set') { settings=structuredClone(args.value); return true; }
+    assert.equal(method, 'library.getBooksPage');
+    pageReads++;
+    return {nextCursor:null,books:['user','library','attached','user'].map((source,i)=>({
+      id:i+1,source,bookUid:'uid'+i,type:'pdf',title:'ספר '+i,attachedDatabase:source==='attached'?{displayName:'מאגר'}:null,
+      categoryPath: i===3?'/אישי/גלוי':'/אישי/מוחרג/פנימי'
+    }))};
+  };
+  const hide = {'אישי / מוחרג':{selected:true,ignore:true,showFolder:false}};
+  first.c.installSdk(sdk);
+  await first.c.persistPersonalFolderSettings(hide);
+  assert.equal(await first.c.loadHostBooks({silent:true,deferCommit:true,forceSourceReload:true}), true);
+  const ids = rows=>Array.from(rows,b=>b.bookUid);
+  const all = ['uid0','uid1','uid2','uid3'];
+  assert.deepEqual(ids((await first.read({source:'otzaria'})).books),all);
+  assert.deepEqual(ids(first.c.combinedBooks()),all.slice(1));
+  await first.c.persistCompleteCatalogCache(first.c.state.hostBooks);
+  const next = storageHarness(t, memory);
+  next.c.installSdk(sdk);
+  await next.c.loadCachedHostBooks();
+  await next.c.loadPersonalFolderSettings();
+  assert.deepEqual(ids(next.c.combinedBooks()),all.slice(1));
+  await next.c.persistPersonalFolderSettings({});
+  assert.deepEqual(ids(next.c.combinedBooks()),all);
+  assert.equal(pageReads,1);
+  assert.deepEqual(ids((await next.read()).books),all);
 });

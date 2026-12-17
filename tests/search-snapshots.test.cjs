@@ -11,7 +11,17 @@ function runtime(options = {}) {
       persistPersonalFolderSettings, normalizeManualBook,
       installHost(books, metadata) { state.hostBooks = books; adoptHostCatalogSnapshot(books, metadata); invalidateCatalogDerivedData(); return combinedBooks(); },
       installManual(books) { state.manualBooks = books; invalidateCatalogDerivedData(); },
-      setStorage(read, write) { sdkCall = async (method, args) => method === 'storage.get' ? read(args.key) : write(args.key, args.value); },
+      setStorage(read, write) {
+        const stored = new Map();
+        sdkCall = async (method, args) => {
+          if (method === 'storage.get') return stored.has(args.key) ? stored.get(args.key) : read(args.key);
+          if (method === 'storage.list') return [...stored.keys()];
+          if (method === 'storage.remove') return stored.delete(args.key);
+          const result = args.key.startsWith('manual_books_v1:writer:') ? true : await write(args.key, args.value);
+          stored.set(args.key, args.value);
+          return result;
+        };
+      },
       folderSettings() { return personalFolderSettings.folders; },`,
     ...options,
   });
@@ -164,4 +174,85 @@ test('folder root shortcut preserves normalized slash, whitespace and object pat
     { id: 'g', path: ' / ' }
   ]);
   assert.deepEqual(Array.from(rows, row => row.id), ['e','f','g']);
+});
+
+function manualWindow(shared) {
+  const c = loadSearchRuntime({ extraExports: `
+    loadManualBooks, persistManualBooks, normalizeManualBook,
+    install(call) { sdkCall = call; },
+  ` });
+  c.install(async (method, {key, value}) => {
+    const manual = key === 'manual_books_v1';
+    if (method === 'storage.list') return [...shared.keys()];
+    if (method === 'storage.remove') return shared.delete(key);
+    if (method === 'storage.get') {
+      if (manual && shared.fail) throw new Error('offline');
+      return structuredClone(shared.get(key) ?? null);
+    }
+    assert.equal(method, 'storage.set');
+    if (!manual || !shared.drop) shared.set(key, structuredClone(value));
+    return true;
+  });
+  return c;
+}
+
+test('failed, malformed and future manual reads cannot turn into destructive edits or imports', async () => {
+  for (const data of [[{uid:'a',title:'קיים'}], {books:[null]}, {version:99,books:[]}, {error:'bad'}]) {
+    const s = new Map([['manual_books_v1',data]]);
+    s.fail = Array.isArray(data);
+    const c = manualWindow(s);
+    assert.equal(await c.loadManualBooks(), false);
+    await assert.rejects(c.persistManualBooks([]));
+    assert.deepEqual(s.get('manual_books_v1'), data);
+    if (s.fail) {
+      s.fail = false;
+      assert.equal(await c.loadManualBooks(), true);
+      const next = [...c.state.manualBooks, c.normalizeManualBook({uid:'b',title:'חדש'})];
+      await c.persistManualBooks(next);
+      assert.deepEqual(s.get('manual_books_v1').books.map(row=>row.uid), ['a','b']);
+    }
+  }
+});
+
+test('simultaneous manual appends merge, stale edits show differences and unverified writes never publish', async () => {
+  const key = 'manual_books_v1', s = new Map([[key,[{uid:'x',title:'מקור',note:'הערה'}]]]);
+  const a = manualWindow(s), b = manualWindow(s);
+  await a.loadManualBooks(); await b.loadManualBooks();
+  const add = (c, uid) => c.persistManualBooks([...c.state.manualBooks,c.normalizeManualBook({uid,title:uid,type:'pdf'})]);
+  await Promise.all([add(a,'A'),add(b,'B')]);
+  assert.deepEqual(s.get(key).books.map(r=>r.uid).sort(), ['A','B','x']);
+  assert.deepEqual([...s.keys()], [key]);
+  await a.loadManualBooks(); await b.loadManualBooks();
+  const edit = (c, note) => c.persistManualBooks(c.state.manualBooks.map(r=>r.uid==='x'?{...r,note}:r));
+  await edit(a,'ראשון');
+  b.el.editId = {value:'x'};
+  await assert.rejects(edit(b,'שני'), e=>e.differences.some(d=>d.includes('ראשון') && d.includes('שני')));
+  await assert.rejects(b.persistManualBooks([]));
+  assert.equal(s.get(key).books[0].note,'ראשון');
+  await b.loadManualBooks(); s.drop = true;
+  await assert.rejects(edit(b,'שני'), /לאמת/);
+  assert.equal(b.state.manualBooks[0].note,'ראשון');
+  assert.deepEqual([...s.keys()], [key]);
+});
+
+test('Excel search export streams matching physical editions only and preserves the ordinary export', async () => {
+  const rows = [];
+  const c = loadSearchRuntime({extraExports:`buildExportWorkbookBlob,
+    mock(session) { createExcelWorkerSession=async()=>session; showNotice=()=>{}; },`});
+  c.mock({dispose(){}, async request(action,data) {
+    if (action==='rows') { assert.ok(data.rows.length<=1000); rows.push(...data.rows); }
+    return {buffer:new ArrayBuffer(0)};
+  }});
+  const base = {title:'שם זהה',author:'מחבר',type:'text',source:'library',catalogSource:'otzaria'};
+  const other = {...base,id:1,printingYear:'1850',printingPlace:'וילנה'};
+  const match = {...base,id:2,printingYear:'1950',printingPlace:'ירושלים'};
+  const group = {...other,_editionGroup:[other,...Array.from({length:1001},(_,i)=>({...match,id:i+2}))]};
+  const exportRows = q=>c.buildExportWorkbookBlob([group],'ספרים',{controller:new AbortController()},q);
+  await exportRows(c.parseAdvancedQuery('שנה:1950'));
+  assert.equal(rows.length,1001);
+  assert.ok(rows.every(row=>row[6]==='ירושלים' && row[7]==='1950'));
+  rows.length=0;
+  await exportRows(null);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0][6],'וילנה');
 });
