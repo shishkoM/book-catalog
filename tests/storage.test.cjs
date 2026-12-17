@@ -15,6 +15,7 @@ function storageHarness(t, memory = createMemoryStore()) {
     loadCachedHostBooks, loadHostBooks, nativeProviderNeedsBaselineRecovery, withCatalogSourceRefresh, alignExternalProviderBaselines, adoptProviderBooks,
     prepareCatalogProviderSources, persistRefreshedCatalogSource, providerAlreadyDisplayed, mergeExternalProviderBooks,
     mockNativeLibraryFetch(rows) { fetchLibraryBooks = async () => rows; },
+    installSdk(call) { sdkCall = call; },
     setupStore(backend, module) { BookCatalogRuntime.store = module; setCatalogStorageBackendForTests(backend); },
     providerStore() { return catalogStorageServices().store; },
     closeStore() { catalogSourceCoordinator?.dispose(); },
@@ -407,6 +408,28 @@ test('diagnostic: native Otzaria source without baseline restores after fresh SD
   assert.equal(await second.c.persistCompleteCatalogCache(second.c.state.hostBooks), true);
 });
 
+test('a failed second native page never replaces a saved catalogue with the first page', async t => {
+  const memory = createMemoryStore(), first = storageHarness(t, memory);
+  const previous = [host(1, 'שמור'), external(2, 'otzar')];
+  first.c.state.hostBooks = previous;
+  assert.equal(await first.c.persistCompleteCatalogCache(previous), true);
+  const h = storageHarness(t, memory);
+  await h.c.loadCachedHostBooks();
+  const manifest = structuredClone(h.records.get('completeCatalog'));
+  let requests = 0;
+  h.c.installSdk(async (method, args) => {
+    assert.equal(method, 'library.getBooksPage');
+    requests++;
+    if (args.cursor) return { success: false, error: { code: 'error.timeout' } };
+    return { books: [{ ...host(5), bookUid: 'id:5', type: 'text', categoryPath: '/הלכה' }], nextCursor: 'next' };
+  });
+  assert.equal(await h.c.loadHostBooks({ silent: true, deferCommit: true, forceSourceReload: true }), false);
+  assert.equal(requests, 2);
+  assert.deepEqual(h.records.get('completeCatalog'), manifest);
+  assert.deepEqual((await h.read()).books, previous);
+  assert.deepEqual(Array.from(h.c.state.hostBooks, b => b.title), previous.map(b => b.title));
+});
+
 test('native recovery rejects empty SDK result and leaves published books intact', async t => {
   const memory = createMemoryStore(), first = storageHarness(t, memory);
   first.c.state.hostBooks = [host(1, 'שמור')];
@@ -486,7 +509,8 @@ test('native merge skips empty baselines and cooperative dedupe preserves first 
 
 test('large branch assembly does not spread a catalogue into function arguments', async () => {
   const c=loadSearchRuntime({extraExports:'fetchLibraryBooks,',
-    setup:`sdkCall=async (method,args)=> args.includeBooks ? {books:[]} : {categories:[{path:'/big'}]};
+    setup:`sdkCall=async (method,args)=> method === 'library.getBooksPage' ?
+      {success:false,error:{code:'error.unknown_method'}} : args.includeBooks ? {books:[]} : {categories:[{path:'/big'}]};
       extractBooks=async () => Array.from({length:140000},(_,i)=>({bookUid:String(i)}));`});
   const rows=await c.fetchLibraryBooks();
   assert.equal(rows.length,140000); assert.equal(rows[0].bookUid,'0'); assert.equal(rows.at(-1).bookUid,'139999');

@@ -9,7 +9,10 @@ function runtime(call, version = '0.9.98.3') {
     install(sdk, version) { sdkCall = sdk; hostVersion = version; },
     dispose() { catalogRestoreDisposed = true; }
   ` });
-  c.install(call, version);
+  // These fixtures model older SDKs, including vendors with a newer version string.
+  c.install((method, args) => method === 'library.getBooksPage'
+    ? { success: false, error: { code: 'error.unknown_method' } }
+    : call(method, args), version);
   return c;
 }
 function category(title, books, categories = [], parent = '') {

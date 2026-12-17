@@ -19,7 +19,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 301;
+  const BUILD_TRACKING_ID = 302;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -791,6 +791,7 @@
   // Numeric counters only. Avoid serializing library content a second time
   // just for diagnostics, or storing paths and titles in the startup report.
   const nativeBridgeStats = { treeRequests: 0, treeBooks: 0, largestTreeBooks: 0,
+    pageRequests: 0, pageBooks: 0, largestPageBooks: 0, slowestPageMs: 0, pageRestarts: 0,
     active: 0, peak: 0, slowestTreeMs: 0, pathRequests: 0, largestPathBatch: 0,
     manualRecords: 0, deferredMigration: false, rateLimitWaits: 0 };
   const metadataRequestGate = BookCatalogRuntime.createRequestGate({ name: 'פרטי ספרים', limit: 12, timeoutMs: 12000 });
@@ -5211,7 +5212,7 @@
         if ([metadataRequestGate, databaseRequestGate, responsaRequestGate].some(gate => gate.stats().timedOutActive > 0))
           throw Object.assign(new Error('הבקשה הקודמת עדיין פעילה במארח'), { requestPending: true, code: 'catalog_request_pending' });
       }
-      if (result === false || result?.cancelled) return result;
+      if (result === false || result?.cancelled || result?.skipped) return result;
       await fence.assert();
       const savedSource = store.sources.get(source);
       if (savedSource && !savedSource.complete) store.replace(source, savedSource.books, { complete: true });
@@ -5797,6 +5798,12 @@
       try {
         const outcome = await withCatalogSourceRefresh(key, loader, { forceRefresh: !onlyMissing });
         if (!isCurrent() || outcome?.cancelled) { sourceStatus = 'cancelled'; return { ok: false, cancelled: true }; }
+        if (outcome?.skipped) {
+          sourceStatus = 'skipped';
+          catalogSourceStatus.delete(key);
+          updateBackgroundStatusNotice();
+          return { ok: false, skipped: true };
+        }
         if (outcome === false) {
           const error = new Error(`${label}: השלב לא הושלם`);
           error.code = 'source_incomplete';
@@ -5850,8 +5857,10 @@
         await mergeExternalProviderBooks('hebrewbooks', books, { renderNow: false, persist: false });
       });
       planSource('otzar', 'אוצר החכמה', async () => {
-        const books = await loadConfiguredExternalBooks(['otzar']);
+        const upgradeOnly = onlyMissing && catalogProviderStore?.sources.get('otzar')?.descriptor?.complete === true;
+        const books = await loadConfiguredExternalBooks(['otzar'], { upgradeOnly });
         if (!isCurrent()) return { cancelled: true };
+        if (upgradeOnly && books === null) return { skipped: true };
         if (!books.length) throw new Error('לא הוחזרו רשומות מאוצר החכמה. בדוק שהמאגר החיצוני זמין והגדרתו מופעלת.');
         await mergeExternalProviderBooks('otzar', books, { renderNow: false, persist: false, formatRevision: books.otzarDisplayRevision || null });
       });
@@ -6313,7 +6322,26 @@
   // schema requirements, paging, or merge path for Otzar HaChochma / HebrewBooks
   // unless the user explicitly requests a change whose purpose is to change how
   // those providers load. Bug fixes must preserve their established loading flow.
-  async function loadConfiguredExternalBooks(providerFilter = null) {
+  // describeSource reports the permission policy, even when the installed
+  // SQLite database predates the volume column. Check one value before a
+  // full read. A NULL value is valid. Other failures must keep the old cache.
+  async function otzarHasVolume(columns) {
+    if (!columns?.has('volume')) return false;
+    try {
+      const probe = await readCatalogPart('database.query', {
+        sourceId: 'external_catalog', from: { table: 'otzar_hahochma', alias: 'b' },
+        select: [{ expr: 'b.volume', as: 'volume' }], limit: 1, rowFormat: 'object'
+      });
+      if (!Array.isArray(probe?.rows) || !probe.rows.length || !Object.hasOwn(probe.rows[0] || {}, 'volume'))
+        throw new Error('לא ניתן לאמת את עמודת הכרך של אוצר החכמה. העותק הקודם נשמר.');
+      return true;
+    } catch (error) {
+      if (/\bno such column:\s*["\x60\[]?(?:(?:b|otzar_hahochma)["\x60\]]?\s*\.\s*["\x60\[]?)?volume\b/i.test(error?.message)) return false;
+      throw error;
+    }
+  }
+
+  async function loadConfiguredExternalBooks(providerFilter = null, { upgradeOnly = false } = {}) {
     let showHebrewBooks = false;
     let showOtzar = false;
     try {
@@ -6344,8 +6372,11 @@
       const description = unwrap(await sdkCall('database.describeSource', { sourceId: 'external_catalog' }));
       const hebrewBooksColumns = catalogueTableColumns(description, 'hebrew_books');
       const otzarColumns = catalogueTableColumns(description, 'otzar_hahochma');
-      if (showOtzar && otzarColumns && !otzarColumns.has('volume')) {
-        console.warn('[book-catalog] Otzar HaChochma schema does not expose the volume column yet');
+      if (showOtzar && otzarColumns && !await otzarHasVolume(otzarColumns)) {
+        otzarColumns.delete('volume');
+        // A complete pre-volume snapshot needs no new scan on an old host.
+        // Leave its revision unset so the next supported host upgrades it.
+        if (upgradeOnly) return null;
       }
       // MAINTENANCE RULE: Preserve HebrewBooks and Otzar HaChochma loading logic,
       // settings checks, paging, and merge behavior unless the user explicitly asks
@@ -6561,8 +6592,8 @@
     for (let attempt = 0; ; attempt++) {
       try {
         const response = await sdkCall(method, params);
-        if (response?.success === false && response.error?.code === 'error.rate_limited')
-          throw Object.assign(new Error(response.error.message), { code: response.error.code });
+        if (response?.success === false && response.error?.code)
+          throw Object.assign(new Error(response.error.message || response.error.code), { code: response.error.code });
         return unwrap(response);
       } catch (error) {
         if (attempt >= 3 || error?.code !== 'error.rate_limited') throw error;
@@ -6607,7 +6638,104 @@
     return false;
   }
 
+  // Development builds and older releases may report the same version. Probe
+  // the actual method once. An interrupted page must never trigger a full tree.
+  let nativePagingUnavailable = false;
   async function fetchLibraryBooks() {
+    if (standaloneMode || nativePagingUnavailable) return fetchLibraryTreeBooks();
+    const generation = catalogQueueGeneration;
+    const checkCurrent = () => {
+      if (catalogRestoreDisposed || generation !== catalogQueueGeneration)
+        throw BookCatalogRuntime.work.abortError();
+    };
+    for (let attempt = 0; ; attempt++) {
+      checkCurrent();
+      try {
+        const books = await fetchNativePages(checkCurrent);
+        checkCurrent();
+        if (books !== null) return books;
+        nativePagingUnavailable = true;
+        return fetchLibraryTreeBooks();
+      } catch (error) {
+        // A catalogue replacement invalidates even a pending first page.
+        // Discard every row from the old snapshot and restart only once.
+        if (error?.code !== 'error.invalid_params' || attempt) throw error;
+        nativeBridgeStats.pageRestarts++;
+        await yieldCatalogThread();
+      }
+    }
+  }
+
+  async function fetchNativePages(checkCurrent) {
+    const stats = nativeBridgeStats, limit = 500;
+    const books = [], seen = new Set();
+    let cursor = null, attachedNames;
+    // The native source includes official, personal and attached books. One
+    // unfiltered cursor also covers personal PDFs on otherwise official shelves.
+    do {
+      checkCurrent();
+      const start = searchDiagNow();
+      stats.pageRequests++;
+      stats.peak = Math.max(stats.peak, ++stats.active);
+      let page;
+      try {
+        page = await readCatalogPart('library.getBooksPage', { limit, cursor });
+      } catch (error) {
+        if (cursor === null && error?.code === 'error.unknown_method') return null;
+        throw error;
+      } finally {
+        stats.active--;
+        stats.slowestPageMs = Math.max(stats.slowestPageMs, Math.round(searchDiagNow() - start));
+      }
+      checkCurrent();
+      const rows = page?.books, next = page?.nextCursor;
+      if (!Array.isArray(rows) || rows.length > limit ||
+          (!rows.length && (cursor !== null || next !== null)) ||
+          (next !== null && (typeof next !== 'string' || !next.trim() || seen.has(next)))) {
+        throw new Error('אוצריא החזירה מנה לא תקינה של ספרים. העותק הקודם נשמר.');
+      }
+      if (next !== null) seen.add(next);
+      stats.pageBooks += rows.length;
+      stats.largestPageBooks = Math.max(stats.largestPageBooks, rows.length);
+      for (const row of rows) {
+        if (!row || typeof row.title !== 'string' || !row.bookUid ||
+            typeof row.categoryPath !== 'string' || !row.categoryPath || !row.source)
+          throw new Error('אוצריא החזירה פרטי ספר חלקיים. העותק הקודם נשמר.');
+        const book = normalizeHostBook(row);
+        if (book.source === 'attached' && !book.attachedDatabase?.displayName) {
+          // Unlike getTree, a flat page has no parent category titles.
+          attachedNames ??= await readAttachedNames();
+          checkCurrent();
+          const slug = book.attachedDatabase?.slug;
+          const displayName = attachedNames.get(slug);
+          if (displayName) {
+            book.attachedDatabase = { ...book.attachedDatabase, displayName, name: displayName };
+            book.repository = displayName;
+          }
+        }
+        books.push(book);
+      }
+      cursor = next;
+      if (cursor !== null) await yieldCatalogThread();
+    } while (cursor !== null);
+    return books;
+  }
+
+  async function readAttachedNames() {
+    const names = new Map();
+    try {
+      const databases = await readCatalogPart('library.listAttachedDatabases');
+      if (Array.isArray(databases)) for (const db of databases) {
+        const slug = clean(db?.slug), label = clean(db?.displayName);
+        if (slug && label) names.set(slug, label);
+      }
+    } catch (error) {
+      if (error?.code !== 'error.unknown_method') throw error;
+    }
+    return names;
+  }
+
+  async function fetchLibraryTreeBooks() {
     const root = await readNativeTree('/', false);
     const branches = root.categories.length ? root.categories : [root];
     const allBooks = [];

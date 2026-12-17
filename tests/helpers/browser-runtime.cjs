@@ -210,6 +210,7 @@ function mockSdkScript({ grouped = false } = {}) {
         host.calls[method] = (host.calls[method] || 0) + 1;
         if (method === 'storage.get') return args.key in persisted ? persisted[args.key] : defaults[args.key] ?? null;
         if (method === 'storage.set') { if (host.failStorage) throw new DOMException('Injected quota failure', 'QuotaExceededError'); persisted[args.key] = args.value; localStorage.setItem('mock-sdk-storage', JSON.stringify(persisted)); return true; }
+        if (method === 'library.getBooksPage') return { success: false, error: { code: 'error.unknown_method' } };
         if (method === 'library.getTree') return { title: 'קטלוג בדיקה', categories: [], books: args.includeBooks ? window.__catalogFixture : [] };
         if (method === 'library.resolveCategoryPaths') return [];
         if (method === 'plugin.listInstalled') return [];
