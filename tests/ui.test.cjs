@@ -13,7 +13,7 @@ function loadUi(overrides = {}) {
   let source = fs.readFileSync(filename, 'utf8');
   source = source.replace(/\}\)\(\);\s*$/, `
     globalThis.ui = {
-      state, el, splitTopics, groupCatalogEditions, groupCatalogEditionsAsync,
+      state, el, activateBook, splitTopics, groupCatalogEditions, groupCatalogEditionsAsync,
       toggleSearchDiagnostics, updateSearchDiagnosticsPanel, diagLog, applyTheme, typeFilterPopupPlacement,
       startupPhases() { return catalogueStartupMetrics.phases.slice(); },
       setDiagnosticMetrics(values) { Object.assign(searchDiagnostics, values); updateSearchDiagnosticsPanel(); },
@@ -726,4 +726,17 @@ test('search result count is vertically centered on the input and button row, no
   assert.match(rule, /display: flex/);
   assert.match(rule, /align-items: center/);
   assert.match(css, /\.hidden\s*\{\s*display: none !important/);
+});
+
+test('restored books without a repository can open a safe link or a canonical host ID', async () => {
+  const ui = loadUi(), calls = [];
+  ui.setRestoreSender(async (method, args) => { calls.push({ method, args }); return true; });
+  const row = { dataset: {} };
+  const url = 'https://example.org/catalogue/42';
+  await ui.activateBook(book(1, { repository: '', openLink: url }), row, false);
+  await ui.activateBook(book(2, { repository: '', openLink: 'file:///unsupported', bookUid: 'saved-2' }), row, true);
+  assert.deepEqual(plain(calls), [
+    { method: 'app.openUrl', args: { url } },
+    { method: 'reader.openBook', args: { bookUid: 'saved-2', index: 0 } }
+  ]);
 });
