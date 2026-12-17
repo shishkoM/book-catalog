@@ -41,6 +41,12 @@ These are mandatory behavior rules, not technical enforcement. A statement that 
 
 ---
 
+## Mandatory Otzaria store design-tag compatibility — 2026-12-17
+
+- Preserve eligibility for the plugin store's **"מראה תואם לאוצריא" (Otzaria-compatible appearance)** tag in every change. This means theme-relative, semantic colors and compliance with the current official design rules, **not** reproducing Otzaria's layout or making the plugin visually identical. Keep the approved product-specific layout, features and design identity within those rules.
+- Derive UI backgrounds, foregrounds, accents, borders and all interaction states (hover, focus, selected, disabled, etc.) from the host's active theme roles and surfaces, using supported theme tokens such as `--color-*` and `--surface-*` and matching foreground/background pairs. Do not hardcode a separate UI palette or absolute brand color. Maintain contrast and respond to runtime theme changes in light, dark and other themes; preserve compatibility with the approved minimum host version.
+- Consult the [official design guide](https://github.com/Otzaria/otzaria/blob/dev/docs/plugin-sdk/DESIGN_GUIDE.md) and [official plugin validator](https://github.com/Otzaria/otzaria-plugin-validator). Follow their current requirements, including typography, spacing, radius and other applicable design tokens; the layout and content remain free within them. For UI changes and approved builds/releases, verify the packaged files with the relevant design compliance check and visual/theme checks, and report failures or unverified cases. Do not bypass validation or claim that a local check guarantees the store's tag. If a required change conflicts with an approved decision, explain the conflict to the user first. This rule does not itself authorize unsolicited redesign, dependencies/CI changes, builds, version changes or publication.
+
 ## Existing project and contributor instructions
 
 **The user directing the AI has final authority over project decisions.** If the user's request conflicts with project documentation, including an earlier decision or a rule marked mandatory, pause the affected action. Explain what the documentation says and what the user requested, ask the user how to proceed, and wait for their answer. Follow their decision and record it.
