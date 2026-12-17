@@ -19,7 +19,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 303;
+  const BUILD_TRACKING_ID = 304;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -1070,7 +1070,8 @@
     diagLog('catalogue_startup_inputs_ready', {
       elapsedMs: +(searchDiagNow() - startupStartedAt).toFixed(3),
       hostBooks: state.hostBooks.length, completeSnapshot: hostBooksCacheIsComplete,
-      preparedViewLoaded: Boolean(persistedUnfilteredView), runMode: appRunMode
+      preparedViewLoaded: Boolean(persistedUnfilteredView), runMode: appRunMode,
+      savedSearchRequested: restoringSearch, savedSearchLoaded: Boolean(lastSearchRecord)
     });
     try {
       // Prefer the last saved combined catalogue for an immediate first paint.
@@ -3851,6 +3852,19 @@
     return ready || previousSearchReady ? 4 : 45;
   }
 
+  function filteredEditionRow(row, selected, labels) {
+    const first = selected[0];
+    // Usually the physical edition already supplies every display field.
+    // Avoid copying and overwriting an entire record a second time. Preserve
+    // synthetic group titles, mixed schemas and any other group-only fields.
+    for (const key in row) {
+      if (key !== '_editionGroup' && key !== '_repositoryLabels' && !Object.hasOwn(first, key)) {
+        return { ...row, ...first, _editionGroup: selected, _repositoryLabels: labels };
+      }
+    }
+    return { ...first, _editionGroup: selected, _repositoryLabels: labels };
+  }
+
   function* directCompactSearchRows(books, query, viewKey, useIndexes) {
     // The warm prepared view already supplies the final sorted row order.
     // Exact single-clause signatures need neither physical postings, a copied
@@ -3941,7 +3955,7 @@
               }
               if ((++work & 1023) === 0) yield;
             }
-            rows.push({ ...base[i], ...selected[0], _editionGroup: selected, _repositoryLabels: [...labels] });
+            rows.push(filteredEditionRow(base[i], selected, [...labels]));
             newRowBytes += 768 + selected.length * 8 + labels.size * 8;
             continue;
           }
@@ -4074,6 +4088,17 @@
         if (verifier) negatives.set(clause, verifier);
       }
     }
+    // A normalized single word cannot straddle the spaces between fields.
+    // Use the same exact field checks as a positive scan if the compact
+    // index is cold. Phrases and alternatives keep the full query semantics.
+    if (count >= 20000 && residual.clauses.length === 1 && !negatives.size) {
+      const clause = residual.clauses[0];
+      const matcher = clause.kind === 'not' && !clause.alternatives && compileRawWordMatcher(clause.value);
+      if (matcher) {
+        const present = createBroadWordVerifier(matcher, clause.value);
+        negatives.set(clause, book => !present(book));
+      }
+    }
     const checkNegatives = [...negatives.values()];
     const remaining = repoClauses.length || negatives.size
       ? { clauses: residual.clauses.filter(clause => !repoClauses.includes(clause) && !negatives.has(clause)) } : residual;
@@ -4189,7 +4214,7 @@
               }
               if (++work % 768 === 0) yield;
             }
-            if (selected.length) { rows.push({ ...row, ...selected[0], _editionGroup: selected, _repositoryLabels: [...labels] }); newRowBytes += 768 + selected.length * 8 + labels.size * 8; }
+            if (selected.length) { rows.push(filteredEditionRow(row, selected, [...labels])); newRowBytes += 768 + selected.length * 8 + labels.size * 8; }
           }
         }
         if (++work % 768 === 0 || (work % 32 === 0 && searchDiagNow() >= deadline)) { yield; deadline = searchDiagNow() + 8; }
@@ -4441,7 +4466,7 @@
           diagLog('search_saved_result_persisted', { resultRows: result.rows.length, catalogueBooks: result.source.length });
         } finally { try { db?.close(); } catch (_) {} }
       }, { optional: true, priority: 100, memoryPins: ['query:exact'], isCurrent: current }).catch(() => {});
-    }, 1200);
+    }, 450);
   }
   function useSavedSearchColumns(record, books) {
     const defined = new Set(columnDefinitions().map(column => column.key));
@@ -4475,14 +4500,16 @@
     const query = parseAdvancedQuery(queryText);
     const options = { pause: () => catalogTaskCheckpoint(task, false), isCurrent: stillCurrent };
     if (lastSearchRecord) {
-      const record = lastSearchRecord; lastSearchRecord = null;
+      const record = lastSearchRecord, restoreStarted = searchDiagNow();
+      lastSearchRecord = null;
       const signature = physicalQuerySignature(query);
       const saved = useIndexes && state.refreshSettings.indexesEnabled && state.refreshSettings.indexes?.search !== false ? await BookCatalogQuery.run(restoreLastSearchRows(record, books, viewKey, signature,
         (rows, total) => { if (stillCurrent()) showStartupWindow(rows, total, record, books, viewKey, queryText); }), options) : null;
       if (saved && stillCurrent()) {
         exactSearchResultCache = { source: books, query: queryText, signature, viewKey, rows: saved };
         useSavedSearchColumns(record, books);
-        diagLog('search_saved_result_restored', { resultRows: saved.length, catalogueBooks: books.length });
+        diagLog('search_saved_result_restored', { resultRows: saved.length, catalogueBooks: books.length,
+          elapsedMs: +(searchDiagNow() - restoreStarted).toFixed(3) });
         return saved;
       }
     }
@@ -6689,7 +6716,7 @@
 
   const uniqueNativePages = new WeakSet();
   async function fetchNativePages(checkCurrent) {
-    const paths = new Map(), identities = new Set();
+    const paths = new Map(), identities = new Set(), providerNames = new Map();
     let unique = true, nextYield = searchDiagNow() + 7;
     const stats = nativeBridgeStats, limit = 500;
     const books = [], seen = new Set();
@@ -6731,7 +6758,7 @@
           normalized = normalizePath(rawPath);
           if (paths.size < 8192 && rawPath.length <= 1024) paths.set(rawPath, normalized);
         }
-        const book = normalizeHostBook(row, [], '', normalized);
+        const book = normalizeHostBook(row, [], '', normalized, providerNames);
         if (unique) {
           if (!book.bookUid || identities.has(book.bookUid)) unique = false;
           else identities.add(book.bookUid);
@@ -6850,7 +6877,8 @@
 
   async function extractBooks(payload, consume = false) {
     const books = [];
-    const attachedDisplayNames = new Map();
+    const attachedDisplayNames = new Map(), providerNames = new Map();
+    const repeatedPath = {};
     const genericAttachedCategoryNames = new Set(['ספרים אישיים', 'ספרים אישיים של אוצריא', 'אישי']);
     let workSinceYield = 0, deadline = searchDiagNow() + 8;
     // Time-bound slices rather than a clamped timer every 400 cheap rows.
@@ -6922,7 +6950,7 @@
           ...(inheritSource ? { source: categorySource } : {}),
           ...(inheritDatabase ? { _database: categoryDatabase } : {}), ...book
         } : book;
-        const normalized = normalizeHostBook(input, [], inheritPath ? categoryPath : '');
+        const normalized = normalizeHostBook(input, [], inheritPath ? categoryPath : '', undefined, providerNames, repeatedPath);
         if (normalized.source === 'attached') {
           const slug = extractAttachedSlug(normalized) || clean(normalized.attachedDatabase?.slug);
           const officialDisplayName = clean(
@@ -7328,9 +7356,19 @@
     return pending;
   }
 
-  function normalizeHostBook(book, inheritedPath = [], categoryPath = '', normalizedPath) {
+  function normalizeHostBook(book, inheritedPath = [], categoryPath = '', normalizedPath, providerNames, repeatedPath) {
     const rawPath = book?.categoryPath || categoryPath || book?.categories || book?.bookPath || book?.path || book?.filePath || '';
-    const path = normalizedPath ?? normalizePath(rawPath);
+    // Neighbouring editions often have the very same shelf path. Never
+    // reuse an array/object path by identity, since it can change in place.
+    let path = normalizedPath;
+    if (path == null && repeatedPath && typeof rawPath === 'string' && rawPath.length <= 1024) {
+      if (rawPath !== repeatedPath.raw) {
+        repeatedPath.raw = rawPath;
+        repeatedPath.value = normalizePath(rawPath);
+      }
+      path = repeatedPath.value;
+    }
+    path ??= normalizePath(rawPath);
     const title = clean(book?.title || book?.name || book?.bookId) || 'ללא שם';
     const type = inferBookType(book, path);
     const id = numericId(book?.id ?? book?.bookNumericId);
@@ -7362,7 +7400,7 @@
       ,printingYear: clean(book?.printingYear || book?.publicationYear || book?.year)
       ,extraTitles: clean(book?.extraTitles || book?.alternativeTitles)
       ,additionalAuthors: clean(book?.additionalAuthors || book?.extraAuthors)
-      ,openLink: hebrewBooksOpenLinkForRecord(book, link) || link
+      ,openLink: hebrewBooksOpenLinkForRecord(book, link, providerNames) || link
       ,_detailsFetchedAt: clean(book?._detailsFetchedAt)
     };
   }
@@ -8001,7 +8039,8 @@
     numericQueryViewCache = null;
     incrementalTextMatches = null;
     authorTitleSetCache.clear();
-    authorTitlePathMemo.clear();
+    authorTitlePathMemo.clear(); lastOrdinaryPath = null;
+    manualRepositoryNames.clear(); libraryRepositoryNames.clear();
     editionGroupKeyCache.clear();
     scheduleCatalogMemorySync();
   }
@@ -11246,7 +11285,28 @@
     }
   }
 
-  function repositoryKey(book) { return clean(repositoryLabel(book)) || 'ללא מאגר'; }
+  function repositoryKey(book) { return clean(physicalRepositoryLabel(book)) || 'ללא מאגר'; }
+
+  const manualRepositoryNames = new Map(), libraryRepositoryNames = new Map();
+  function hasPlainRepository(book) {
+    return !book._database && !book.database && !book.attachedDatabase && !book.sourceDatabase &&
+      !book.repositoryMetadata && !book.databaseName && !book.database_name && !book.databaseFile &&
+      !book.database_file && !book.libraryName && !book.library_name && !clean(book.bookUid).startsWith('db:');
+  }
+  function physicalRepositoryLabel(book) {
+    // Only these plain sources have a label determined by the raw name
+    // alone. Preserve the actual empty label for text searches. Never
+    // retain records, paths to books, or provider-specific metadata here.
+    const source = book?.source, name = book?.repository;
+    const names = source === 'manual' ? manualRepositoryNames :
+      source === 'library' || source === 'o' ? libraryRepositoryNames : null;
+    if (!names || typeof name !== 'string' || name.length > 256 || !hasPlainRepository(book)) return repositoryLabel(book);
+    const known = names.get(name);
+    if (known !== undefined) return known;
+    const label = repositoryLabel(book);
+    if (names.size < 128) names.set(name, label);
+    return label;
+  }
   function ensureHiddenRepositoriesSet(value = state.hiddenRepositories) {
     if (value instanceof Set) return value;
     let normalized;
@@ -12117,39 +12177,93 @@
         const book = books[i];
         const title = catalogSortTitle(book);
         const row = decorated[i] = decorateCatalogSortRow(book, i, key, title, repositoryMemo, true);
-        if (primaryDictionary && !primaryDictionary.has(row.primary)) {
-          primaryDictionary.set(row.primary, { primary: row.primary, primaryBucket: row.primaryBucket, rank: 0 });
-          if (primaryDictionary.size > dictionaryLimit) primaryDictionary = null;
+        if (primaryDictionary) {
+          let entry = primaryDictionary.get(row.primary);
+          if (!entry) {
+            entry = { primary: row.primary, primaryBucket: row.primaryBucket, rank: 0, count: 0 };
+            primaryDictionary.set(row.primary, entry);
+            if (primaryDictionary.size > dictionaryLimit) primaryDictionary = null;
+          }
+          entry.count++;
         }
       }
       if (key === 'title' && start === 0 && primaryDictionary?.size > (end - start) * 0.75) primaryDictionary = null;
       if (end < books.length) await catalogTaskCheckpoint(task, false);
       if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
     }
+    // A large title bucket can repeat the same few locale comparisons
+    // thousands of times. Rank the bounded pool once for this sort only.
+    if (books.length >= 4096 && repositoryMemo.size > 1) {
+      const labels = [...repositoryMemo.values()].sort(compareRepositorySortInfo);
+      let order = 0;
+      for (let i = 0; i < labels.length; i++) {
+        if (i && compareRepositorySortInfo(labels[i - 1], labels[i]) !== 0) order++;
+        labels[i].sortOrder = order;
+      }
+    }
     let compare = (a, b) => compareDecoratedCatalogRows(a, b, factor);
+    let byTitle = null;
     if (primaryDictionary && primaryDictionary.size < books.length / 2) {
       const entries = [...primaryDictionary.values()];
       const distinct = key === 'title' ? await sortDistinctPrimaryEntries(entries, compareSortPrimary, current, task) : entries.sort(compareSortPrimary);
       if (!distinct || !current()) return null;
       let rank = 0;
+      let counts = key === 'title' ? new Uint32Array(distinct.length) : null;
       for (let i = 0; i < distinct.length; i++) {
         if (i && compareSortPrimary(distinct[i - 1], distinct[i]) !== 0) rank++;
         distinct[i].rank = rank;
+        // Never enter a long synchronous secondary sort for a very common title.
+        if (counts && (counts[rank] += distinct[i].count) > 512) counts = null;
+        if ((i & 4095) === 4095) { await catalogTaskCheckpoint(task, false); if (!current()) return null; }
+      }
+      // Equal collation values (including spellings such as 2 and 02) share
+      // one bucket. Direction affects only the order between buckets.
+      if (counts) {
+        byTitle = new Array(decorated.length);
+        let offset = 0;
+        for (let i = 0; i <= rank; i++) {
+          const r = factor === 1 ? i : rank - i, size = counts[r];
+          counts[r] = offset; offset += size;
+        }
       }
       for (let start = 0; start < decorated.length; start += CATALOG_PREPARE_CHUNK * 4) {
         const end = Math.min(start + CATALOG_PREPARE_CHUNK * 4, decorated.length);
-        for (let i = start; i < end; i++) decorated[i].primaryRank = primaryDictionary.get(decorated[i].primary).rank;
+        for (let i = start; i < end; i++) {
+          const row = decorated[i], r = primaryDictionary.get(row.primary).rank;
+          if (counts) byTitle[counts[r]++] = row;
+          else row.primaryRank = r;
+        }
         if (end < decorated.length) await catalogTaskCheckpoint(task, false);
         if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
       }
-      compare = (a, b) => factor * (a.primaryRank - b.primaryRank) || compareSortSecondary(a, b);
       primaryDictionary = null;
+      if (counts) {
+        let start = 0, work = 0;
+        for (let i = 0; i <= rank; i++) {
+          const end = counts[factor === 1 ? i : rank - i];
+          if (end - start <= 12) {
+            for (let j = start + 1; j < end; j++) {
+              const row = byTitle[j];
+              let k = j;
+              while (k > start && compareSortSecondary(byTitle[k - 1], row) > 0) {
+                byTitle[k] = byTitle[k - 1]; k--;
+              }
+              byTitle[k] = row;
+            }
+          } else {
+            const run = byTitle.slice(start, end).sort(compareSortSecondary);
+            for (let j = 0; j < run.length; j++) byTitle[start + j] = run[j];
+          }
+          work += end - start; start = end;
+          if (work >= 1024) { work = 0; await catalogTaskCheckpoint(task, false); if (!current()) return null; }
+        }
+      } else compare = (a, b) => factor * (a.primaryRank - b.primaryRank) || compareSortSecondary(a, b);
     }
     // Bottom-up stable merge sort, yielding after a bounded number of comparisons
     // rather than after an entire O(n) merge pass. This is the key to avoiding
     // multi-second UI stalls on large catalogues.
     const initialRun = 1536;
-    for (let start = 0; start < decorated.length; start += initialRun) {
+    for (let start = 0; !byTitle && start < decorated.length; start += initialRun) {
       const run = decorated.slice(start, start + initialRun).sort(compare);
       for (let i = 0; i < run.length; i++) decorated[start + i] = run[i];
       if (start + initialRun < decorated.length) {
@@ -12157,8 +12271,8 @@
         if ((generation != null && generation !== renderGeneration) || !isCurrent()) return null;
       }
     }
-    let source = decorated, target = new Array(decorated.length);
-    for (let width = initialRun; width < source.length; width *= 2) {
+    let source = byTitle || decorated, target = byTitle ? null : new Array(decorated.length);
+    for (let width = initialRun; !byTitle && width < source.length; width *= 2) {
       let work = 0;
       for (let left = 0; left < source.length; left += width * 2) {
         const mid = Math.min(left + width, source.length);
@@ -12211,7 +12325,7 @@
       secondarySortOrder = { source: books, repositoryOrder: state.repositoryOrder, positions: titleOrder, secondary: false };
       scheduleCatalogMemorySync();
     }
-    diagLog('catalogue_sort_complete', { key, direction, books: books.length, path: 'cooperative-merge', elapsedMs: +(searchDiagNow() - sortStartedAt).toFixed(3) });
+    diagLog('catalogue_sort_complete', { key, direction, books: books.length, path: byTitle ? 'title-buckets' : 'cooperative-merge', elapsedMs: +(searchDiagNow() - sortStartedAt).toFixed(3) });
     return ordered;
   }
 
@@ -12344,6 +12458,7 @@
       }
       if (ordinary && stillCurrent()) return sorted.slice();
     }
+    const groupingStart = searchDiagNow();
     const result = [], groups = new Map(), owned = new WeakSet(), previous = {};
     for (let i = 0; i < sorted.length; i++) {
       appendCatalogGroup(sorted[i], groupedMode, result, groups, owned, null, previous);
@@ -12352,6 +12467,7 @@
         if (!stillCurrent()) return null;
       }
     }
+    const groupsReady = searchDiagNow();
     for (let start = 0; start < result.length; start += CATALOG_PREPARE_CHUNK) {
       const end = Math.min(start + CATALOG_PREPARE_CHUNK, result.length);
       for (let i = start; i < end; i++) result[i] = finalizeCatalogGroup(result[i], owned);
@@ -12361,6 +12477,8 @@
       if (end < result.length) await catalogTaskCheckpoint(task, false);
       if (!stillCurrent()) return null;
     }
+    diagLog('catalogue_group_complete', { sourceBooks: sorted.length, rows: result.length,
+      groupingMs: +(groupsReady - groupingStart).toFixed(3), labelsMs: +(searchDiagNow() - groupsReady).toFixed(3) });
     return result;
   }
 
@@ -14198,12 +14316,21 @@
     return provider === 'hebrewbooks' || /(?:hebrewbooks|היברובוקס|הברובוקס)/i.test(repository) || /hebrewbooks\.org/i.test(link);
   }
 
-  function hebrewBooksOpenLinkForRecord(book, sourceLink = safeHttpUrl(book?.openLink)) {
+  function hebrewBooksOpenLinkForRecord(book, sourceLink = safeHttpUrl(book?.openLink), providerNames) {
     if (!book || typeof book !== 'object') return '';
     const rawProvider = clean(book?.external?.provider).toLowerCase();
-    const repository = normalizeText(book?.repository).replace(/[\s_-]/g, '');
-    const isHebrewBooks = rawProvider === 'hebrewbooks' || /(?:hebrewbooks|היברובוקס|הברובוקס)/i.test(repository) || /hebrewbooks\.org/i.test(sourceLink);
-    if (!isHebrewBooks) return '';
+    if (rawProvider !== 'hebrewbooks' && !/hebrewbooks\.org/i.test(sourceLink)) {
+      // Only the name predicate is shared within a single import. Links,
+      // external providers and identifiers are always resolved per record.
+      const name = book.repository;
+      let recognized = providerNames?.get(name);
+      if (recognized === undefined) {
+        recognized = /(?:hebrewbooks|היברובוקס|הברובוקס)/i.test(normalizeText(name).replace(/[\s_-]/g, ''));
+        if (providerNames && providerNames.size < 128 && typeof name === 'string' && name.length <= 256)
+          providerNames.set(name, recognized);
+      }
+      if (!recognized) return '';
+    }
     const id = clean(book?.external?.id || book?.serialNumber || book?.id)
       || (sourceLink.match(/hebrewbooks\.org\/(?:reader\/reader\.aspx\?sfid=|pdfpager\.aspx\?req=)(\d+)/i) || [])[1]
       || (sourceLink.match(/hebrewbooks\.org\/(\d+)/i) || [])[1]
@@ -14876,10 +15003,13 @@
     return title;
   }
   const authorTitlePathMemo = new Map();
+  let lastOrdinaryPath = null;
   function authorTitleSetGroup(book) {
     if (!book || typeof book !== 'object') return null;
-    if (authorTitleSetCache.has(book)) return authorTitleSetCache.get(book);
     const rawPath = clean(book.path || book.categoryPath || '');
+    // Adjacent editions often share a path even after the bounded path
+    // dictionary is full. Only the negative folder predicate is reusable.
+    if (rawPath === lastOrdinaryPath) return null;
     // For NFKD-stable ASCII/unpointed Hebrew, a required word cannot be
     // introduced by normalization. Memoize the path predicate once for shared
     // folders, never per ordinary book. Unusual Unicode follows the exact path.
@@ -14889,7 +15019,11 @@
         normalizeText(rawPath).includes(UNOFFICIAL_LETTER_PATH);
       if (authorTitlePathMemo.size < 4096 && rawPath.length <= 512) authorTitlePathMemo.set(rawPath, matchesPath);
     }
-    if (!matchesPath) return null;
+    if (!matchesPath) {
+      if (rawPath.length <= 512) lastOrdinaryPath = rawPath;
+      return null;
+    }
+    if (authorTitleSetCache.has(book)) return authorTitleSetCache.get(book);
     const result = computeAuthorTitleSetGroup(book, true);
     if (result) authorTitleSetCache.set(book, result);
     return result;
@@ -15251,10 +15385,10 @@
       const source = book.source, raw = book.repository || '', provider = book.external?.provider || '';
       if ((source === 'external' || source === 'manual' || source === 'library' || source === 'o' || source === 'user' || source === 'u') &&
           typeof raw === 'string' && typeof provider === 'string' && raw.length <= 256 && provider.length <= 64 &&
-          !book._database && !book.database && !book.attachedDatabase && !book.sourceDatabase && !book.repositoryMetadata &&
-          !book.databaseName && !book.database_name && !book.databaseFile && !book.database_file &&
-          !book.libraryName && !book.library_name && !clean(book.bookUid).startsWith('db:')) {
-        const key = JSON.stringify([source, raw, provider]);
+          hasPlainRepository(book)) {
+        // Only external rows consult the provider. All admitted sources are
+        // fixed tokens, so the first separator forms an unambiguous key.
+        const key = source === 'external' ? JSON.stringify([source, raw, provider]) : source + '\u0000' + raw;
         const cached = simple.get(key);
         if (cached !== undefined) return cached;
         const value = advancedFieldValue(book, 'repository'), matched = clauses.every(clause => value.includes(clause.value));
@@ -15299,38 +15433,38 @@
       const raw = value == null ? '' : String(value);
       return matcher.test(raw) || (/[^\x00-\x7f\u05d0-\u05ea]/.test(raw) && normalizeText(raw).includes(word));
     };
-    const repeated = new Map(), manualLabels = new Map(); let units = 0;
+    // Test consecutive identical editions once without retaining a title
+    // or path dictionary. Keep the Unicode fallback for pointed text.
+    const lastValue = () => {
+      let previous, matched;
+      return value => {
+        if (typeof value !== 'string' || value.length > 1024) return test(value);
+        if (value !== previous) { previous = value; matched = test(value); }
+        return matched;
+      };
+    };
+    const titleMatches = lastValue(), pathMatches = lastValue();
+    const checkDocuments = coldQueryDocBytes > 0 || searchCache.stats().entries > 0;
+    const repeated = new Map(); let units = 0;
     const memo = value => {
       if (value == null || value === '') return false;
       const raw = String(value);
-      if (repeated.has(raw)) return repeated.get(raw);
+      const cached = repeated.get(raw);
+      if (cached !== undefined) return cached;
       const matched = test(raw);
       if (repeated.size < 512 && units + raw.length <= 8192) { repeated.set(raw, matched); units += raw.length; }
       return matched;
     };
-    const labelMatches = book => {
-      // A plain manual row has no attached metadata: its canonical label
-      // depends only on repository. Cache that exact computation locally.
-      if (book.source === 'manual' && !book._database && !book.database && !book.attachedDatabase &&
-          !book.sourceDatabase && !book.repositoryMetadata && !book.databaseName && !book.database_name &&
-          !book.databaseFile && !book.database_file && !book.libraryName && !book.library_name &&
-          !clean(book.bookUid).startsWith('db:')) {
-        const key = book.repository || '';
-        if (manualLabels.has(key)) return manualLabels.get(key);
-        const result = memo(repositoryLabel(book));
-        if (manualLabels.size < 64 && typeof key === 'string' && key.length <= 128) manualLabels.set(key, result);
-        return result;
-      }
-      return memo(repositoryLabel(book));
-    };
     return book => {
-      const cached = coldQueryDocs.get(book) ?? searchCache.get(book);
-      if (cached !== undefined) return cached.includes(word);
+      if (checkDocuments) {
+        const cached = coldQueryDocs.get(book) ?? searchCache.get(book);
+        if (cached !== undefined) return cached.includes(word);
+      }
       return memo(book.repository) || memo(book.topics) || memo(book.author) ||
-        test(bookDisplayTitle(book)) || memo(book.additionalAuthors) || memo(book.note) ||
-        test(book.path) || memo(book.publisher) || memo(book.printingPlace) ||
+        titleMatches(bookDisplayTitle(book)) || memo(book.additionalAuthors) || memo(book.note) ||
+        pathMatches(book.path) || memo(book.publisher) || memo(book.printingPlace) ||
         memo(book.extraTitles) || memo(book.printingYear) || test(book.serialNumber) ||
-        memo(book.type) || memo(displayFileType(book.type)) || labelMatches(book);
+        memo(book.type) || memo(displayFileType(book.type)) || memo(physicalRepositoryLabel(book));
     };
   }
   const advancedVerificationCache = new WeakMap();
@@ -15545,7 +15679,9 @@
     return compareSortSecondary(a, b);
   }
   function compareSortSecondary(a, b) {
-    const repository = compareRepositorySortInfo(a.repositorySort, b.repositorySort);
+    const left = a.repositorySort, right = b.repositorySort;
+    const repository = left === right ? 0 : left.sortOrder !== undefined && right.sortOrder !== undefined
+      ? left.sortOrder - right.sortOrder : compareRepositorySortInfo(left, right);
     if (repository) return repository;
     return a.titleBucket - b.titleBucket || (a.title === b.title ? 0 : naturalCollator.compare(a.title, b.title)) ||
       a.identityBucket - b.identityBucket || (a.identity === b.identity ? 0 : naturalCollator.compare(a.identity, b.identity)) || a.index - b.index;

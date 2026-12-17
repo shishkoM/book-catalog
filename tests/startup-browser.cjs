@@ -33,6 +33,17 @@ async function readResult(page, query) {
   return result;
 }
 
+// A Promise returned by a polling predicate may itself be treated as truthy.
+// Check the resolved IndexedDB result before reloading for a saved-view trial.
+async function waitForRecord(page, key) {
+  const deadline = Date.now() + 90000;
+  do {
+    if (await page.evaluate(name => __catalogTest.startupRecordReady(name), key)) return;
+    await page.waitForTimeout(250);
+  } while (Date.now() < deadline);
+  throw new Error('Timed out waiting for the committed catalogue record ' + key);
+}
+
 async function trial(browser, count, grouped, ref) {
   const server = await createServer({ count, grouped, ref });
   let session;
@@ -41,7 +52,7 @@ async function trial(browser, count, grouped, ref) {
     const { page } = session;
     const cold = await readResult(page, '');
     await page.evaluate(() => __catalogTest.idle());
-    await page.waitForFunction(() => __catalogTest.startupRecordReady('unfilteredView'), null, { polling: 500, timeout: 90000 });
+    await waitForRecord(page, 'unfilteredView');
     await page.evaluate(() => sessionStorage.removeItem('mock-restore'));
     await page.reload();
     const warm = await readResult(page, '');
@@ -53,16 +64,29 @@ async function trial(browser, count, grouped, ref) {
       await __catalogTest.saveRestore();
       return __catalogTest.resultDigest();
     }, query);
-    await page.waitForFunction(() => __catalogTest.startupRecordReady('lastExactSearch'), null, { polling: 500, timeout: 90000 });
+    await waitForRecord(page, 'lastExactSearch');
     await page.reload();
     const search = await readResult(page, query);
     assert.equal(search.digest, expected);
+    if (!ref) assert.equal(await page.evaluate(() => __catalogTest.restoredSearch()), true, 'saved search was rescanned');
     if (!ref && count === 24000) {
+      // Simulate closing before the next result has been committed. A matching
+      // catalogue revision alone must never admit rows from an older query.
+      const next = 'תורה';
+      const nextDigest = await page.evaluate(async text => {
+        await __catalogTest.query(text);
+        await __catalogTest.saveRestore();
+        return __catalogTest.resultDigest();
+      }, next);
+      await page.reload();
+      const reopened = await readResult(page, next);
+      assert.equal(reopened.digest, nextDigest);
+      assert.notEqual(reopened.digest, expected);
       // Exercise a deliberately slow restore from the top of a settled catalogue.
       // A previous reload may legitimately leave an in-progress host restore
       // state or a nonzero scroll position, both of which preclude this window.
       await page.evaluate(() => __catalogTest.idle());
-      await page.waitForFunction(() => __catalogTest.startupRecordReady('unfilteredView'));
+      await waitForRecord(page, 'unfilteredView');
       await page.evaluate(() => sessionStorage.setItem('hold-startup-window', 'yes'));
       await page.reload();
       await page.waitForFunction(() => window.__firstFrame);

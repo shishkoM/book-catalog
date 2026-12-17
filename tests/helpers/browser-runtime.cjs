@@ -58,6 +58,7 @@ function instrument(source) {
     }
     globalThis.__catalogTest = {
       state, el, snapshot: testSnapshot, testPaint,
+      restoredSearch() { return typeof diagTypeCounts !== 'undefined' && diagTypeCounts.search_saved_result_restored > 0; },
       fullViewReady() { return committedCatalogueView && !committedCatalogueView.partial && !el.bookList.inert && !state.loading && !searchInProgress; },
       async startupRecordReady(key) {
         const { backend } = catalogStorageServices();
