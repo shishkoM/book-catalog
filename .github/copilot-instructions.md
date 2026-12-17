@@ -1,0 +1,3 @@
+# Agent instructions
+
+Before any work, read the complete repository [AGENTS.md](https://github.com/shishkoM/book-catalog/blob/main/AGENTS.md), [DEVELOPMENT.md](https://github.com/shishkoM/book-catalog/blob/main/docs/DEVELOPMENT.md), current [AGENT-CHANGES.md](https://github.com/shishkoM/book-catalog/blob/main/docs/AGENT-CHANGES.md) and the local AGENTS.md and log in the working branch. Report every change, including failed or local attempts. **Never open or create an Issue or PR (including drafts or reopening) in any public repository without the user's explicit request or approval for that specific action and target.** Do not treat this file alone as the full preflight.
