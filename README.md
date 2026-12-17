@@ -81,3 +81,7 @@ python3 scripts/build_plugin.py
 בדיקות הדפדפן נמצאות ב־`tests/excel-browser.cjs` וב־`tests/ui-browser.cjs`, ורצות ב־GitHub. הן דורשות Playwright ו־Chromium ומשתמשות בחוזה SDK מדומה. [תיעוד הבדיקות והמדידות](docs/browser-validation.md) מפרט מה נבדק ואת ההבדל מהתקנה בתוך WebView של אוצריא.
 
 ראו [רישיונות צד שלישי](THIRD_PARTY_LICENSES.txt) לגבי הרכיבים הכלולים.
+
+## תיעוד הפיתוח
+
+[החלטות, גרסאות ומשימות להמשך](docs/DEVELOPMENT.md) · [יומן שינויים של האייג׳נטים](docs/AGENT-CHANGES.md) · [חובת הדיווח](AGENTS.md)
