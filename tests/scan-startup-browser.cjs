@@ -29,7 +29,66 @@ async function scenario(browser,server,mode) {
       await bg.waitForFunction(()=>window.__host?.calls['plugin.backgroundDone']===1);
       return bg;
     };
-    if (['cached','off','background','suspended-worker','concurrent'].includes(mode)) {
+    if(mode==='paused-restore') {
+      await ui.goto(server.url);
+      await ready();
+      const digest=await ui.evaluate(()=>__catalogTest.resultDigest());
+      await ui.evaluate(async()=>{
+        // Put an unrelated record inside the first range. The reader must
+        // fall back to the exact manifest keys without decoding the intruder.
+        const keys=(await __catalogTest.storage.inspect()).chunkKeys.sort();
+        if(keys.length<8)throw Error('expected multiple provider chunks');
+        await new Promise((resolve,reject)=>{
+          const open=indexedDB.open('book_catalog_cache_v1');
+          open.onerror=()=>reject(open.error);
+          open.onsuccess=()=>{
+            const db=open.result,tx=db.transaction('catalogs','readwrite');
+            tx.objectStore('catalogs').put({key:keys[0]+':interleaved',version:2,json:'invalid'});
+            tx.oncomplete=()=>{db.close();resolve();};
+            tx.onabort=()=>reject(tx.error);
+          };
+        });
+      });
+      await ui.addInitScript(()=>{
+        const proto=IDBObjectStore.prototype,one=proto.get,many=proto.getAll;
+        window.__chunkReads={ranges:0,singles:0,max:0};
+        proto.get=function(key){
+          if(String(key).startsWith('catalogChunk:'))__chunkReads.singles++;
+          return one.apply(this,arguments);
+        };
+        proto.getAll=function(range,limit){
+          if(String(range?.lower).startsWith('catalogChunk:')){
+            __chunkReads.ranges++;
+            __chunkReads.max=Math.max(__chunkReads.max,limit);
+          }
+          return many.apply(this,arguments);
+        };
+      });
+      await ui.route('**/mock-sdk.js',async route=>{
+        const response=await route.fetch();
+        await route.fulfill({response,body:await response.text()+`
+          { const on=Otzaria.on;
+            Otzaria.on=(event,cb)=>on(event,payload=>{
+              cb(payload);
+              if(event==='plugin.boot')__host.emit('plugin.suspended');
+            });
+          }`});
+      });
+      await ui.goto(server.url+'?session');
+      await ui.waitForTimeout(400);
+      assert.equal(await ui.evaluate(()=>__catalogTest.state.hostBooks.length),0);
+      assert.deepEqual(await ui.evaluate(()=>__chunkReads),{ranges:0,singles:0,max:0});
+      await ui.evaluate(()=>__host.emit('plugin.resumed'));
+      await ready();
+      const reads=await ui.evaluate(()=>__chunkReads);
+      assert.ok(reads.ranges>1 && reads.max<=8,JSON.stringify(reads));
+      assert.ok(reads.singles>=8 && reads.singles<16,JSON.stringify(reads));
+      assert.equal(await ui.evaluate(()=>__catalogTest.resultDigest()),digest);
+      assert.equal((await stats(ui)).calls,0);
+      const found=await ui.evaluate(()=>__catalogTest.query('ספר לבדיקה 00042'));
+      assert.equal(found.rows,1);
+      assert.ok(await ui.evaluate(()=>__catalogTest.displayedTitlesMatch()));
+    } else if (['cached','off','background','suspended-worker','concurrent'].includes(mode)) {
       await ui.goto(server.url);
       await ready();
       await ui.goto(server.url+'?session'+(['cached','suspended-worker','concurrent'].includes(mode)?'&auto&pdf':''));
@@ -96,7 +155,7 @@ async function scenario(browser,server,mode) {
 (async()=>{
   const server=await createServer({count:10}),browser=await launch();
   try{
-    const modes=['fast','busy','now','manual','suspend','cached','off','background','concurrent','suspended-worker'];
+    const modes=['paused-restore','fast','busy','now','manual','suspend','cached','off','background','concurrent','suspended-worker'];
     for(const mode of (process.argv.length>2?process.argv.slice(2):modes))
       await scenario(browser,server,mode);
     assert.deepEqual(server.failures,[]);

@@ -116,7 +116,13 @@
     if (Array.isArray(left) !== Array.isArray(right)) return false;
     const keys = Object.keys(left);
     if (keys.length !== Object.keys(right).length) return false;
-    return keys.every(key => Object.prototype.hasOwnProperty.call(right, key) && sameStoredValue(left[key], right[key]));
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
+      const a = left[key], b = right[key];
+      if (a !== b && !sameStoredValue(a, b)) return false;
+    }
+    return true;
   }
 
   async function reuseUnchangedBooks(previous, incoming, yieldToUi = () => Promise.resolve(), getIdentity = null) {
@@ -157,7 +163,10 @@
   // plugin.ready only signals SDK availability. Time two small round trips
   // through the actual host, not an idle callback inside Chromium alone.
   function createStartupWait({ probe, canStart = () => true, clock = () => performance.now(),
-      schedule = setTimeout, unschedule = clearTimeout }) {
+      schedule = setTimeout, unschedule = clearTimeout, elapsedMs = 0 }) {
+    // The foreground may have already spent part of the grace period
+    // reading a saved catalogue. Never skip either probe or shorten retries.
+    let credit = canStart() && Number.isFinite(elapsedMs) ? Math.max(0, Math.min(750, elapsedMs)) : 0;
     let resolve, timer = null, active = false, settled = false, fast = 0, attempts = 0;
     const ready = new Promise(done => { resolve = done; });
     function finish(reason) {
@@ -169,7 +178,8 @@
     function resume() {
       if (settled || active || timer !== null || !canStart()) return;
       const delay = fast ? 350 : Math.min(2400, 750 * (1 + attempts));
-      timer = schedule(check, delay);
+      timer = schedule(check, delay - credit);
+      credit = 0;
     }
     async function check() {
       timer = null;

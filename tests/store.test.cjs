@@ -342,3 +342,55 @@ test('a corrupt final compact chunk aborts a read without publishing partial pro
   assert.equal(fresh.books().length, 0);
   assert.equal((await a.books()).length, 3);
 });
+
+test('aligned refresh avoids an identity map even for sparse metadata changes', async () => {
+  let identities = 0, yields = 0;
+  const store = makeStore(createMemoryStore(), 'fast', {
+    identity(book) { identities++; return book.id; },
+    async checkpoint() { yields++; }
+  });
+  const original = Array.from({ length: 2048 }, (_, i) => row(i));
+  store.ingest(original);
+  const same = structuredClone(original);
+  assert.equal(await store.compareAndReplace('otzaria', same), false);
+  assert.equal(identities, 0);
+  assert.equal(yields, 4);
+  assert.ok(same.every((book, i) => book === original[i]));
+  const edited = structuredClone(original);
+  edited[1]._detailsFetchedAt = 'new';
+  assert.equal(await store.compareAndReplace('otzaria', edited), true);
+  assert.equal(identities, 2);
+  assert.equal(edited[1]._detailsFetchedAt, 'new');
+  assert.equal(edited[2], original[2]);
+  const reordered = structuredClone(edited);
+  [reordered[2], reordered[7]] = [reordered[7], reordered[2]];
+  assert.equal(await store.compareAndReplace('otzaria', reordered), true);
+  assert.equal(reordered[2], edited[7]);
+  assert.equal(reordered[7], edited[2]);
+  assert.equal(yields, 14);
+});
+
+test('an intervening edit while building the reorder map fences the whole refresh', async () => {
+  const original = Array.from({ length: 1200 }, (_, i) => row(i));
+  const store = makeStore(createMemoryStore(), 'race', {
+    async checkpoint() { store.dirty(original[0]); }
+  });
+  store.ingest(original);
+  await assert.rejects(store.compareAndReplace('otzaria', [...original].reverse()), { code: 'catalog_snapshot_conflict' });
+  assert.equal(store.source('otzaria').books[0], original[0]);
+});
+
+test('compact normalized rows keep exact identifiers and display titles on restart', async () => {
+  const store = makeStore(createMemoryStore(), 'titles', { sourceKey: () => 'otzaria' });
+  const keys = ('id bookId bookUid title volume displayTitle author topics type source attachedDatabase external ' +
+    'repository serialNumber catalogSource path filePath ref index note publisher printingPlace printingYear ' +
+    'extraTitles additionalAuthors openLink _detailsFetchedAt').split(' ');
+  const books = [['ספר', 'ספר'], ['uid-2', 'ספר ב'], ['', ''], ['ספר', 'סֵפֶר']].map(([bookId, displayTitle], i) => ({
+    ...Object.fromEntries(keys.map(key => [key, ''])), id: String(i), bookId, bookUid: 'u' + i, title: 'ספר', displayTitle
+  }));
+  store.ingest(books);
+  await save(store);
+  const record = await store.read();
+  assert.equal(record.normalizedChunksOnly, true);
+  assert.deepEqual(record.books, books);
+});

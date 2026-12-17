@@ -2,11 +2,11 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const { createStartupWait } = require('../catalog-runtime.js');
-function simulate() {
+function simulate(elapsedMs = 0) {
   let blocked=false, now=0, ticket=0, latency=4, calls=0;
   const queue=new Map();
   const wait=createStartupWait({
-    canStart:()=>!blocked, clock:()=>now,
+    elapsedMs, canStart:()=>!blocked, clock:()=>now,
     schedule(fn,ms){ queue.set(++ticket, {fn,ms}); return ticket; },
     unschedule(id){queue.delete(id);},
     async probe(){calls++; now+=latency; return true;}
@@ -63,4 +63,19 @@ test('immediate load or cancellation wins even during a late SDK callback',async
     finish(true); await inFlight;
     assert.equal(await wait.ready,manual?'requested':'cancelled');
   }
+});
+
+test('a restored catalogue consumes only the first grace period, never either probe or a retry',async()=>{
+  for(const [elapsed,expected] of [[420,688],[1200,358],[-3,1108],[NaN,1108]]) {
+    const x=simulate(elapsed);
+    await x.next();
+    assert.equal(x.queue.size,1);
+    await x.next();
+    assert.equal(await x.wait.ready,'responsive');
+    assert.deepEqual(x.stats(),{calls:2,now:expected});
+  }
+  const slow=simulate(900);
+  await slow.next(250); await slow.next(); await slow.next();
+  assert.equal(await slow.wait.ready,'responsive');
+  assert.deepEqual(slow.stats(),{calls:3,now:2108});
 });

@@ -19,7 +19,7 @@
   const PAGE_ZOOM_KEY = 'page_zoom_v1';
   const CATALOG_CACHE_DB = 'book_catalog_cache_v1';
   const INDEX_SIZE_META_KEY = 'book_catalog_index_sizes_v7';
-  const BUILD_TRACKING_ID = 304;
+  const BUILD_TRACKING_ID = 305;
   // Store release version; packaging checks it against manifest.json. Internal
   // diagnostic builds do not invalidate persisted index records.
   const PLUGIN_RELEASE_VERSION = '0.1.0';
@@ -836,6 +836,8 @@
   let hostVersion = '';
   let appRunMode = 'foreground';
   let pluginSuspended = false;
+  let restoredSearchWarmupPending = false;
+  let resumeRestoredStartup = null;
   let pendingStartupScan = null;
   let authorDialogGeneration = 0;
   let authorDialogBooks = [];
@@ -903,6 +905,8 @@
     });
     window.Otzaria.on('plugin.resumed', () => {
       pluginSuspended = false; catalogHeavyScheduler.suspend(false);
+      // The first read will already see the latest committed snapshot.
+      if (resumeRestoredStartup) { resumeRestoredStartup(); return; }
       // A native WebView may be frozen during a background publication.
       // Reconcile before rearming a timer whose broadcast was delayed.
       const waiting = pendingStartupScan;
@@ -946,9 +950,10 @@
     });
   }
 
-  async function waitForStartupScan(background) {
+  async function waitForStartupScan(background, elapsedMs = 0) {
     const started = searchDiagNow();
     const waiting = BookCatalogRuntime.createStartupWait({
+      elapsedMs,
       canStart: () => background || (!document.hidden && !pluginSuspended),
       probe: async () => {
         const settings = unwrap(await sdkCall('storage.get', { key: REFRESH_SETTINGS_KEY }));
@@ -1043,11 +1048,24 @@
       await loadRefreshSettings();
       return runBackgroundRefresh();
     }
+    const restored = ['session', 'crashed'].includes(boot?.restore?.reason);
+    // Restoring a tab is not a search request. Defer speculative index work
+    // until the reader actually enters search. Exact results, on-demand
+    // indexes, release checks and explicit refreshes still run normally.
+    restoredSearchWarmupPending = restored;
+    // A session can restore a WebView already suspended by the host.
+    // Do not materialize its entire catalogue behind the active tab.
+    while (restored && pluginSuspended && !catalogRestoreDisposed) {
+      await new Promise(resolve => { resumeRestoredStartup = resolve; });
+      resumeRestoredStartup = null;
+    }
+    if (catalogRestoreDisposed) return;
     // Read local records while the SDK preferences are arriving. Applying the
     // exclusions/display mode first avoids preparing 260k default rows and then
     // abandoning them for the actual 254k-book snapshot a moment later.
     const startupStartedAt = searchDiagNow();
     setCatalogLoadingStatus(true);
+    const cachedBooksReady = loadCachedHostBooks();
     const preferencesReady = (async () => {
       const lifecycleStartedAt = searchDiagNow();
       await Promise.all([pluginBootEvent, sdkReadyEvent]);
@@ -1059,7 +1077,7 @@
     // prefetch. Its snapshot, view and query are checked again before use.
     const restoringSearch = !!parseAdvancedQuery(catalogRestorePending?.query || '').clauses.length;
     startupViewReadDeferred = restoringSearch;
-    await Promise.all([loadCachedHostBooks(), preferencesReady,
+    await Promise.all([cachedBooksReady, preferencesReady,
       restoringSearch ? loadLastSearchResult() : loadPersistedUnfilteredView()]);
     if (!appliedSearchQuery.trim() || !state.refreshSettings.indexesEnabled || state.refreshSettings.indexes?.search === false) {
       lastSearchRecord = null;
@@ -1095,13 +1113,12 @@
       }
       // A visible restored tab can refresh its saved view before the delayed
       // app.startup worker arrives. Fresh opens retain normal cache behavior.
-      const restored = ['session', 'crashed'].includes(boot?.restore?.reason);
       const refreshInView = () => state.refreshSettings.auto && (restored ||
         (Array.isArray(boot?.permissions) && !boot.permissions.includes('app.run_on_startup')));
       const needsLayoutUpgrade = state.refreshSettings.sources.otzar &&
         catalogProviderStore?.sources.has('otzar') && !providerAlreadyDisplayed('otzar');
       if (restored && (refreshInView() || !hostBooksCacheIsComplete || !catalogSummaryReady || needsLayoutUpgrade)) {
-        if (!await waitForStartupScan(false)) return;
+        if (!await waitForStartupScan(false, searchDiagNow() - startupStartedAt)) return;
         if (!state.hostBooks.length) setCatalogLoadingStatus(true);
       }
       const refreshHere = refreshInView();
@@ -1271,7 +1288,9 @@
     if (el.runSearch) {
       el.runSearch.onclick = submitSearch;
     }
+    listenCatalogUi(el.query, 'focus', activateRestoredSearch);
     listenCatalogUi(el.query, 'input', () => {
+      activateRestoredSearch();
       liveInputStartedAt = searchDiagNow();
       lastQueryInputValue = el.query.value;
       // Hide the lazy-render notice as soon as the user starts typing, before
@@ -1624,6 +1643,7 @@
   }
 
   function runPendingSearch(queryText = el.query.value.trim()) {
+    if (queryText && queryText !== appliedSearchQuery) activateRestoredSearch();
     clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
     liveInputStartedAt = null;
@@ -2171,12 +2191,17 @@
     if (typeof requestIdleCallback === 'function') requestIdleCallback(() => { void run(); }, { timeout: 3500 });
     else setTimeout(() => { void run(); }, 1800);
   }
+  function activateRestoredSearch() {
+    if (!restoredSearchWarmupPending) return;
+    restoredSearchWarmupPending = false;
+    scheduleShortSearchWarmup();
+  }
   function scheduleShortSearchWarmup() {
-    if (pluginSuspended || shortSearchWarmupScheduled || standaloneMode) return;
+    if (restoredSearchWarmupPending || pluginSuspended || shortSearchWarmupScheduled || standaloneMode) return;
     shortSearchWarmupScheduled = true;
     const warm = async () => {
       shortSearchWarmupScheduled = false;
-      if (pluginSuspended || shortSearchWarmupRunning) return;
+      if (restoredSearchWarmupPending || pluginSuspended || shortSearchWarmupRunning) return;
       const books = combinedBooks();
       if (!books.length || catalogRefreshInProgress || searchInProgress || catalogExportRunning || warmedSearchCatalogueSources.has(books)) return;
       shortSearchWarmupRunning = true;
@@ -4703,7 +4728,7 @@
     // Subsequent searches use the numeric index as soon as it is ready.
     if (lastSearchRecord || cachedBooks.length >= LARGE_SEARCH_THRESHOLD) {
       const completed = await runExactSearch(generation, { useIndexes: true });
-      if (cachedBooks === combinedBooks() && !pluginSuspended) void ensureLargeSearchMasks(cachedBooks).catch(error =>
+      if (!restoredSearchWarmupPending && cachedBooks === combinedBooks() && !pluginSuspended) void ensureLargeSearchMasks(cachedBooks).catch(error =>
         diagLog('large_search_masks_failed', { message: String(error?.message || error) }));
       return completed;
     }
@@ -5792,7 +5817,10 @@
     const generation = ++catalogQueueGeneration;
     const startedAt = searchDiagNow();
     const initialHostBooks = state.hostBooks;
-    const initialSnapshot = combinedBooks();
+    // A headless publisher needs the physical sources, never an additional
+    // display array, folder overlays, or manual rows for the foreground.
+    const queueSnapshot = () => appRunMode === 'background' ? state.hostBooks : combinedBooks();
+    const initialSnapshot = queueSnapshot();
     const initialComplete = isCompleteCatalogCacheCurrent(initialHostBooks);
     const renderFirstAvailable = options.renderFirstAvailable === true;
     const result = {
@@ -5930,7 +5958,7 @@
         }
       }
       if (!isCurrent()) return cancel('after-providers');
-      const currentSnapshot = combinedBooks();
+      const currentSnapshot = queueSnapshot();
       const needsCommit = !catalogSummaryReady || !isCompleteCatalogCacheCurrent(state.hostBooks);
       const snapshotChanged = currentSnapshot !== initialSnapshot;
       const commitReason = state.hostBooks !== initialHostBooks ? 'provider-snapshot-changed' : 'complete-cache-missing-or-stale';
@@ -5995,14 +6023,14 @@
       if (!isCurrent() && result.status !== 'failed') cancel('superseded');
       if (isCurrent()) {
         catalogQueueRunning = false;
-        result.snapshot = combinedBooks();
+        result.snapshot = queueSnapshot();
         result.snapshotChanged = result.snapshot !== initialSnapshot;
         result.cacheCurrent = isCompleteCatalogCacheCurrent(state.hostBooks);
         result.currentViewKey = unfilteredViewKey();
         result.currentRenderGeneration = renderGeneration;
       } else {
         result.snapshot = null;
-        result.snapshotChanged = state.hostBooks !== initialHostBooks || catalogDerivedCache.books !== initialSnapshot;
+        result.snapshotChanged = state.hostBooks !== initialHostBooks || (appRunMode !== 'background' && catalogDerivedCache.books !== initialSnapshot);
         result.cacheCurrent = isCompleteCatalogCacheCurrent(state.hostBooks);
         result.currentViewKey = null;
         result.currentRenderGeneration = renderGeneration;
@@ -11609,8 +11637,9 @@
         });
       if (!stillCurrent()) return abort(staleReason());
       const restored = new Array(rowCount);
-      for (let start = 0; start < rowCount; start += CATALOG_PREPARE_CHUNK) {
-        const end = Math.min(start + CATALOG_PREPARE_CHUNK, rowCount);
+      for (let start = 0; start < rowCount;) {
+        const count = early && start === 0 ? STARTUP_WINDOW_ROWS : CATALOG_PREPARE_CHUNK;
+        const end = Math.min(start + count, rowCount);
         for (let i = start; i < end; i += 1) {
           if (packed) {
             const row = restorePackedViewRow(packed, i, sourceBooks);
@@ -11626,6 +11655,7 @@
           showStartupWindow(restored.slice(0, STARTUP_WINDOW_ROWS), rowCount, record, sourceBooks, viewKey, appliedSearchQuery);
         }
         processedRows = end;
+        start = end;
         if (end < rowCount) await yieldSlice();
         if (!stillCurrent()) return abort(staleReason());
       }
@@ -14067,6 +14097,7 @@
 
   function disposeCatalogUi() {
     catalogRestoreDisposed = true;
+    resumeRestoredStartup?.();
     pendingStartupScan?.cancel();
     disposeCatalogLayout();
     clearVisibleColumnValues();

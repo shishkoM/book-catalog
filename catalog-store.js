@@ -20,7 +20,19 @@
   // the engine's optimized JSON parser. Never silently coerce non-JSON values.
   const normalizedBookKeys = ["id", "bookId", "bookUid", "title", "volume", "displayTitle", "author", "topics", "type", "source", "attachedDatabase", "external", "repository", "serialNumber", "catalogSource", "path", "filePath", "ref", "index", "note", "publisher", "printingPlace", "printingYear", "extraTitles", "additionalAuthors", "openLink", "_detailsFetchedAt"];
   const sameKeys = (a, b) => a.length === b.length && a.every((key, i) => key === b[i]);
-  function normalizedBookFromValues(r) { return { id: r[0], bookId: r[1], bookUid: r[2], title: r[3], volume: r[4], displayTitle: r[5], author: r[6], topics: r[7], type: r[8], source: r[9], attachedDatabase: r[10], external: r[11], repository: r[12], serialNumber: r[13], catalogSource: r[14], path: r[15], filePath: r[16], ref: r[17], index: r[18], note: r[19], publisher: r[20], printingPlace: r[21], printingYear: r[22], extraTitles: r[23], additionalAuthors: r[24], openLink: r[25], _detailsFetchedAt: r[26] }; }
+  // JSON can allocate up to three copies of the same title per book.
+  // Reuse a matching value only within this record. Distinct IDs and
+  // display titles (including empty ones) must round-trip unchanged.
+  function normalizedBookFromValues(r) {
+    return {
+      id: r[0], bookId: r[1] === r[3] ? r[3] : r[1], bookUid: r[2], title: r[3],
+      volume: r[4], displayTitle: r[5] === r[3] ? r[3] : r[5], author: r[6], topics: r[7],
+      type: r[8], source: r[9], attachedDatabase: r[10], external: r[11], repository: r[12],
+      serialNumber: r[13], catalogSource: r[14], path: r[15], filePath: r[16], ref: r[17],
+      index: r[18], note: r[19], publisher: r[20], printingPlace: r[21], printingYear: r[22],
+      extraTitles: r[23], additionalAuthors: r[24], openLink: r[25], _detailsFetchedAt: r[26]
+    };
+  }
   function encodeBooks(books) {
     const seen = new Set();
     function safe(value) {
@@ -91,7 +103,7 @@
             const tx = db.transaction('catalogs', write ? 'readwrite' : 'readonly'), store = tx.objectStore('catalogs');
             const values = new Map(), requested = new Set(); let pending = 0, result, failure = null, applied = false;
             const fail = error => { failure = error; try { tx.abort(); } catch (_) { reject(error); } };
-            const request = names => {
+            const singles = names => {
               for (const key of names) {
                 if (requested.has(key)) continue;
                 requested.add(key); pending++;
@@ -104,6 +116,39 @@
                   if (!pending) apply();
                 };
                 read.onerror = () => fail(read.error || new Error('Catalogue record read failed'));
+              }
+            };
+            // Contiguous chunks of one committed revision usually occupy
+            // adjacent IDB keys. Read a small bounded group per round trip.
+            // A concurrent writer or retained old chunk may interleave keys.
+            // On any mismatch use the original exact gets in this transaction.
+            const request = names => {
+              if (!readValue || names.length < 4 || typeof store.getAll !== 'function' ||
+                  typeof IDBKeyRange === 'undefined') return singles(names);
+              const sorted = [...new Set(names)].filter(key => !requested.has(key)).sort();
+              for (let i = 0; i < sorted.length;) {
+                const start = i++;
+                const revision = /^catalogChunk:\d+:([^:]+):\d+$/.exec(sorted[start])?.[1];
+                if (revision) while (i < sorted.length && i - start < 8 &&
+                    /^catalogChunk:\d+:([^:]+):\d+$/.exec(sorted[i])?.[1] === revision) i++;
+                const batch = sorted.slice(start, i);
+                if (batch.length < 4) { singles(batch); continue; }
+                const read = store.getAll(IDBKeyRange.bound(batch[0], batch[batch.length - 1]), batch.length);
+                pending++;
+                read.onsuccess = () => {
+                  if (failure) return;
+                  try {
+                    const records = read.result;
+                    if (records.length !== batch.length || !records.every((record, j) => record.key === batch[j])) {
+                      singles(batch);
+                    } else for (let j = 0; j < batch.length; j++) {
+                      requested.add(batch[j]);
+                      values.set(batch[j], readValue(batch[j], records[j]));
+                    }
+                  } catch (error) { fail(error); return; }
+                  if (!--pending) apply();
+                };
+                read.onerror = () => fail(read.error || new Error('Catalogue chunk read failed'));
               }
             };
             const apply = () => {
@@ -283,11 +328,30 @@
         return false;
       }
       const previousGeneration = previous.generation;
-      const prior = new Map(previous.books.map(book => [identity(book), book]));
+      // The common restart refresh returns the same records in the same
+      // order. Compare aligned rows directly. Only a changed sequence needs
+      // an identity map, built in slices without a temporary array of pairs.
+      let prior = null;
       let unchanged = incoming.length === previous.books.length;
       for (let i = 0; i < incoming.length; i++) {
-        const old = prior.get(identity(incoming[i]));
-        if (old && (old === incoming[i] || equals(old, incoming[i]))) incoming[i] = old; else unchanged = false;
+        const next = incoming[i], aligned = previous.books[i];
+        if (!prior && aligned && (aligned === next || equals(aligned, next))) {
+          incoming[i] = aligned;
+        } else if (!prior && aligned && identity(aligned) === identity(next)) {
+          unchanged = false;
+        } else {
+          if (!prior) {
+            prior = new Map();
+            for (let j = 0; j < previous.books.length; j++) {
+              const book = previous.books[j];
+              prior.set(identity(book), book);
+              if ((j + 1) % 1024 === 0) await checkpoint();
+            }
+          }
+          const old = prior.get(identity(next));
+          if (old && (old === next || equals(old, next))) incoming[i] = old;
+          else unchanged = false;
+        }
         if (unchanged && incoming[i] !== previous.books[i]) unchanged = false;
         if ((i + 1) % 512 === 0) await checkpoint();
       }
