@@ -4086,7 +4086,7 @@
     // postings for clauses already proved by it; intersect only new constraints.
     const narrowed = Boolean(!history.exact && history.record);
     const pending = narrowed ? { clauses: query.clauses.filter(clause =>
-      !history.record.clauses.some(previous => clauseImplies(previous, clause))) } : query;
+      !history.record.clauses.some(previous => clauseImplies(clause, previous))) } : query;
     const compact = !history.exact && useIndexes && state.refreshSettings.indexesEnabled &&
       state.refreshSettings.indexes?.search !== false ? yield* largeMaskCandidates(books, pending, scratch, narrowed ? history.record.positions : null) : null;
     let candidates = history.exact ? history.record.positions : compact ? compact.positions : yield* numericSearchCandidatePositions(books, pending, scratch, useIndexes);
@@ -4109,7 +4109,7 @@
       !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
     const residual = { clauses: query.clauses.filter(clause => {
       if (compact?.proved.has(clause)) return false;
-      if (narrowed && history.record.clauses.some(previous => clauseImplies(previous, clause))) return false;
+      if (narrowed && history.record.clauses.some(previous => clauseImplies(clause, previous))) return false;
       if (indexedCandidates && useIndexes && state.refreshSettings.indexesEnabled &&
           state.refreshSettings.indexes?.fieldSearch !== false && clause.kind === 'field' &&
           !(clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) {
