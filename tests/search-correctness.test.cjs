@@ -524,3 +524,35 @@ for (const mode of ['cold', 'one column', 'columns', 'full', 'compact']) {
     } finally { c.catalogHeavyScheduler.dispose(); }
   });
 }
+
+test('Hebrew search tolerates small spelling errors and full/defective spelling with exact indexes', async () => {
+  const c = loadSearchRuntime();
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks([
+    { id: 'exact', title: 'בראשית ברא' },
+    { id: 'vav', title: 'ספר יעקב' },
+    { id: 'typo', title: 'הלכות שבת' },
+    { id: 'other', title: 'מסכת ברכות' }
+  ]);
+  const index = await c.build(books);
+  c.setIndex(books, index);
+  assert.deepEqual(ids(c.filteredBooks(books, 'בראשית ברא')), ['exact']);
+  assert.deepEqual(ids(c.filteredBooks(books, 'בראשית בראא')), ['exact'], 'one adjacent/extra letter is tolerated');
+  assert.deepEqual(ids(c.filteredBooks(books, 'בראשית ברא')), ['exact']);
+  assert.deepEqual(ids(c.filteredBooks(books, 'יעקוב')), ['vav'], 'full/defective spelling variation');
+  assert.deepEqual(ids(c.filteredBooks(books, 'הלכות שבתת')), ['typo'], 'one-letter typo');
+  assert.deepEqual(ids(c.filteredBooks(books, 'בראשיתברא')), ['exact'], 'missing space between words');
+  assert.deepEqual(ids(c.filteredBooks(books, 'מסכת ברכותת')), ['other']);
+});
+
+test('short words and advanced negative/missing clauses remain strict', () => {
+  const c = loadSearchRuntime();
+  c.state.refreshSettings.showEditions = false;
+  const books = c.setBooks([
+    { id: 'a', title: 'אב גאון', author: 'רבי יעקב' },
+    { id: 'b', title: 'אם גאון', author: 'רבי יעקב' }
+  ]);
+  assert.deepEqual(ids(c.filteredBooks(books, 'אב')), ['a'], 'short words do not become fuzzy');
+  assert.deepEqual(ids(c.filteredBooks(books, 'לא:יעקב')), [], 'negative clauses remain exact');
+  assert.deepEqual(ids(c.filteredBooks(books, 'מחבר:יעקוב')), ['a', 'b'], 'field search accepts a small typo');
+});
