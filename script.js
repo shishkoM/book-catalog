@@ -3292,7 +3292,13 @@
         if (joined !== next) scratch.release(next);
         positions = joined;
       }
-      if (!positions.length) return positions;
+      if (!positions.length) {
+        const canUseFuzzyFallback = query.clauses.some(clause =>
+          (clause.kind === 'text' || clause.kind === 'field') &&
+          normalizeText(clause.value).split(' ').some(word => fuzzyWordLimit(word) > 0));
+        if (canUseFuzzyFallback) { scratch.release(positions); return null; }
+        return positions;
+      }
     }
     return positions;
   }
@@ -15365,7 +15371,8 @@
         return words.every(word => {
           for (const field of MIXED_TEXT_SEARCH_FIELDS) {
             if (stats) stats.fieldChecks += 1;
-            if (advancedFieldValue(book, field).includes(word)) return true;
+            const value = advancedFieldValue(book, field);
+            if (value.includes(word) || fuzzyTextContains(value, word)) return true;
           }
           return false;
         });
@@ -15377,7 +15384,7 @@
           const [start, end] = clause.rawValue.split(/\s*[-–—]\s*/).map(Number);
           return (clean(value).match(/\d{3,4}/g) || []).some(year => Number(year) >= start && Number(year) <= end);
         }
-        return value.includes(clause.value);
+        return value.includes(clause.value) || fuzzyTextContains(value, clause.value);
       }
       return matchesAdvancedQuery(book, { clauses: [clause] });
     });
@@ -15516,6 +15523,52 @@
         memo(book.type) || memo(displayFileType(book.type)) || memo(physicalRepositoryLabel(book));
     };
   }
+  function fuzzyEditDistanceWithin(left, right, limit) {
+    const a = Array.from(left), b = Array.from(right);
+    if (Math.abs(a.length - b.length) > limit) return false;
+    let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      const current = new Array(b.length + 1); current[0] = i;
+      let rowMinimum = i;
+      for (let j = 1; j <= b.length; j++) {
+        current[j] = Math.min(previous[j] + 1, current[j - 1] + 1,
+          previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        rowMinimum = Math.min(rowMinimum, current[j]);
+      }
+      if (rowMinimum > limit) return false;
+      previous = current;
+    }
+    return previous[b.length] <= limit;
+  }
+  function fuzzyWordLimit(word) {
+    const length = Array.from(word).length;
+    return length >= 8 ? 2 : length >= 4 ? 1 : 0;
+  }
+  function fuzzyTextContains(haystack, queryValue) {
+    if (haystack.includes(queryValue)) return true;
+    const queryWords = normalizeText(queryValue).split(' ').filter(Boolean);
+    if (!queryWords.length || queryWords.some(word => !fuzzyWordLimit(word))) return false;
+    const words = haystack.split(' ').filter(Boolean);
+    if (queryWords.length === 1) {
+      const queryWord = queryWords[0], limit = fuzzyWordLimit(queryWord);
+      // A missing space is tolerated only when adjacent catalogue words form
+      // one near-exact token. This does not merge unrelated phrase clauses.
+      for (let start = 0; start < words.length; start++) {
+        let candidate = '';
+        for (let width = 1; width <= Math.min(4, words.length - start); width++) {
+          candidate += words[start + width - 1];
+          if (fuzzyEditDistanceWithin(candidate, queryWord, limit)) return true;
+          if (candidate.length > queryWord.length + limit) break;
+        }
+      }
+      return false;
+    }
+    return queryWords.every(queryWord => {
+      const limit = fuzzyWordLimit(queryWord);
+      return words.some(word => fuzzyEditDistanceWithin(word, queryWord, limit));
+    });
+  }
+
   const advancedVerificationCache = new WeakMap();
   function matchesAdvancedQuery(book, parsedQuery) {
     if (!parsedQuery?.clauses?.length) return true;
@@ -15563,7 +15616,7 @@
             const year = Number(fieldValue);
             if (year < range[0] || year > range[1]) return false;
           } else if (!(fieldValue.match(/\d{3,4}/g) || []).some(year => Number(year) >= range[0] && Number(year) <= range[1])) return false;
-        } else if (!fieldValue.includes(clause.value)) return false;
+        } else if (!fieldValue.includes(clause.value) && !fuzzyTextContains(fieldValue, clause.value)) return false;
       }
     }
     return true;
