@@ -15556,10 +15556,10 @@
   }
   function fuzzyTokenMatches(candidate, queryWord) {
     const length = Array.from(queryWord).length;
-    // Four-letter queries only tolerate one insertion/deletion, not
-    // substitutions. This catches a duplicated/missing character while
-    // avoiding broad fuzzy matches on short Hebrew words.
-    if (length === 4 && Math.abs(Array.from(candidate).length - length) !== 1) return false;
+    // Four-letter queries only tolerate an extra character in the query
+    // (candidate is exactly one character shorter). Do not accept a longer
+    // candidate: that makes "למשה" falsely match "למעשה".
+    if (length === 4 && Array.from(candidate).length !== length - 1) return false;
     return fuzzyEditDistanceWithin(candidate, queryWord, fuzzyWordLimit(queryWord));
   }
   function fuzzyTextContains(haystack, queryValue) {
