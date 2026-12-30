@@ -15545,11 +15545,13 @@
     // years and ranges must retain their exact/range semantics.
     if (!/[a-z\u05d0-\u05ea]/i.test(word)) return 0;
     const length = Array.from(word).length;
-    return length >= 8 ? 2 : length >= 4 ? 1 : 0;
+    return length >= 8 ? 2 : length >= 5 ? 1 : 0;
   }
   function fuzzyTextContains(haystack, queryValue) {
     if (haystack.includes(queryValue)) return true;
-    const queryWords = normalizeText(queryValue).split(' ').filter(Boolean);
+    // Callers pass already-normalized clause tokens; do not renormalize
+    // the same query once per candidate book during a cold scan.
+    const queryWords = String(queryValue).split(' ').filter(Boolean);
     if (!queryWords.length || queryWords.some(word => !fuzzyWordLimit(word))) return false;
     const words = haystack.split(' ').filter(Boolean);
     if (queryWords.length === 1) {
