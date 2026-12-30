@@ -543,6 +543,7 @@ test('Hebrew search tolerates bounded spelling errors without losing indexed can
   assert.deepEqual(ids(c.filteredBooks(books, 'הלכות שבתת')), ['typo'], 'one-letter typo');
   assert.deepEqual(ids(c.filteredBooks(books, 'בראשיתברא')), ['exact'], 'missing space');
   assert.deepEqual(ids(c.filteredBooks(books, 'מסכת ברכותת')), ['other']);
+  assert.deepEqual(ids(c.filteredBooks(books, 'הדפסה:1900-1950')), [], 'numeric ranges never use fuzzy matching');
 });
 
 test('short words and negative clauses stay exact while field typo fallback works', async () => {
