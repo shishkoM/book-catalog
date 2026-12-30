@@ -3211,10 +3211,15 @@
         return lists ? yield* BookCatalogQuery.intersect(lists, scratch) : null;
       }
       const tokenLists = grams.map(gram => byGram.get(gram) || EMPTY_SEARCH_POSITIONS);
-      const tokens = yield* BookCatalogQuery.intersect(tokenLists, scratch);
+      const typoLimit = fuzzyWordLimit(word);
+      // Keep the exact, selective gram intersection for ordinary queries.
+      // Only typo-tolerant lexical queries need a wider candidate superset.
+      const tokens = typoLimit
+        ? yield* BookCatalogQuery.union(tokenLists, index.tokenDictionary.length, scratch)
+        : yield* BookCatalogQuery.intersect(tokenLists, scratch);
       for (let i = 0; i < tokens.length; i++) {
         const token = index.tokenDictionary[tokens[i]];
-        if (token?.includes(word)) {
+        if (token && (token.includes(word) || (typoLimit && fuzzyTextContains(token, word)))) {
           const posting = map.get(token);
           if (posting?.length) postingLists.push(posting);
         }
@@ -3292,7 +3297,13 @@
         if (joined !== next) scratch.release(next);
         positions = joined;
       }
-      if (!positions.length) return positions;
+      if (!positions.length) {
+        const canUseFuzzyFallback = query.clauses.some(clause =>
+          (clause.kind === 'text' || clause.kind === 'field') &&
+          normalizeText(clause.value).split(' ').some(word => fuzzyWordLimit(word) > 0));
+        if (canUseFuzzyFallback) { scratch.release(positions); return null; }
+        return positions;
+      }
     }
     return positions;
   }
@@ -4103,7 +4114,9 @@
       !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
     const residual = { clauses: query.clauses.filter(clause => {
       if (compact?.proved.has(clause)) return false;
-      if (narrowed && history.record.clauses.some(previous => clauseImplies(previous, clause))) return false;
+      // History narrows the candidate set only. Always verify every current
+      // query clause against each candidate: substring implication is not
+      // sufficient proof that the old query entails the new one.
       if (indexedCandidates && useIndexes && state.refreshSettings.indexesEnabled &&
           state.refreshSettings.indexes?.fieldSearch !== false && clause.kind === 'field' &&
           !(clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) {
@@ -15365,7 +15378,8 @@
         return words.every(word => {
           for (const field of MIXED_TEXT_SEARCH_FIELDS) {
             if (stats) stats.fieldChecks += 1;
-            if (advancedFieldValue(book, field).includes(word)) return true;
+            const value = advancedFieldValue(book, field);
+            if (value.includes(word) || fuzzyTextContains(value, word)) return true;
           }
           return false;
         });
@@ -15377,7 +15391,7 @@
           const [start, end] = clause.rawValue.split(/\s*[-–—]\s*/).map(Number);
           return (clean(value).match(/\d{3,4}/g) || []).some(year => Number(year) >= start && Number(year) <= end);
         }
-        return value.includes(clause.value);
+        return value.includes(clause.value) || fuzzyTextContains(value, clause.value);
       }
       return matchesAdvancedQuery(book, { clauses: [clause] });
     });
@@ -15516,6 +15530,65 @@
         memo(book.type) || memo(displayFileType(book.type)) || memo(physicalRepositoryLabel(book));
     };
   }
+  function fuzzyEditDistanceWithin(left, right, limit) {
+    const a = Array.from(left), b = Array.from(right);
+    if (Math.abs(a.length - b.length) > limit) return false;
+    let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      const current = new Array(b.length + 1); current[0] = i;
+      let rowMinimum = i;
+      for (let j = 1; j <= b.length; j++) {
+        current[j] = Math.min(previous[j] + 1, current[j - 1] + 1,
+          previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        rowMinimum = Math.min(rowMinimum, current[j]);
+      }
+      if (rowMinimum > limit) return false;
+      previous = current;
+    }
+    return previous[b.length] <= limit;
+  }
+  function fuzzyWordLimit(word) {
+    // Approximate matching is for lexical words only. Numeric identifiers,
+    // years and ranges must retain their exact/range semantics.
+    if (!/[a-z\u05d0-\u05ea]/i.test(word)) return 0;
+    const length = Array.from(word).length;
+    return length >= 8 ? 2 : length >= 4 ? 1 : 0;
+  }
+  function fuzzyTokenMatches(candidate, queryWord) {
+    const length = Array.from(queryWord).length;
+    // Four-letter queries only tolerate an extra character in the query
+    // (candidate is exactly one character shorter). Do not accept a longer
+    // candidate: that makes "למשה" falsely match "למעשה".
+    if (length === 4 && Array.from(candidate).length !== length - 1) return false;
+    return fuzzyEditDistanceWithin(candidate, queryWord, fuzzyWordLimit(queryWord));
+  }
+  function fuzzyTextContains(haystack, queryValue) {
+    if (haystack.includes(queryValue)) return true;
+    // Callers pass already-normalized clause tokens; do not renormalize
+    // the same query once per candidate book during a cold scan.
+    const queryWords = String(queryValue).split(' ').filter(Boolean);
+    if (!queryWords.length || queryWords.some(word => !fuzzyWordLimit(word))) return false;
+    const words = haystack.split(' ').filter(Boolean);
+    if (queryWords.length === 1) {
+      const queryWord = queryWords[0], limit = fuzzyWordLimit(queryWord);
+      // A missing space is tolerated only when adjacent catalogue words form
+      // one near-exact token. This does not merge unrelated phrase clauses.
+      for (let start = 0; start < words.length; start++) {
+        let candidate = '';
+        for (let width = 1; width <= Math.min(4, words.length - start); width++) {
+          candidate += words[start + width - 1];
+          if (fuzzyTokenMatches(candidate, queryWord)) return true;
+          if (candidate.length > queryWord.length + limit) break;
+        }
+      }
+      return false;
+    }
+    return queryWords.every(queryWord => {
+      const limit = fuzzyWordLimit(queryWord);
+      return words.some(word => fuzzyTokenMatches(word, queryWord));
+    });
+  }
+
   const advancedVerificationCache = new WeakMap();
   function matchesAdvancedQuery(book, parsedQuery) {
     if (!parsedQuery?.clauses?.length) return true;
@@ -15539,7 +15612,8 @@
         if (!alternatives.some(query => matchesAdvancedQuery(book, query))) return false;
         continue;
       }
-      if (rawMatcher && (coldQueryDocBytes >= COLD_QUERY_DOC_LIMIT - 4096 || (plan.mixedField && singleText)) && haystack === undefined) {
+      if (rawMatcher && !(clause.kind === 'text' && singleText && fuzzyWordLimit(words[0])) &&
+          (coldQueryDocBytes >= COLD_QUERY_DOC_LIMIT - 4096 || (plan.mixedField && singleText)) && haystack === undefined) {
         const word = clause.kind === 'text' ? words[0] : clause.value;
         const found = singleText && plan.mixedField ? exactIndependentWordMatch(book, rawMatcher, word) : exactOverflowWordMatch(book, rawMatcher, word);
         if (clause.kind === 'not' ? found : !found) return false;
@@ -15547,7 +15621,9 @@
       }
       if (clause.kind === 'text') {
         haystack ??= bookSearchHaystack(book);
-        for (const word of words) if (!haystack.includes(word)) return false;
+        for (const word of words) {
+          if (!haystack.includes(word) && !fuzzyTextContains(haystack, word)) return false;
+        }
       } else if (clause.kind === 'not') {
         haystack ??= bookSearchHaystack(book);
         if (haystack.includes(clause.value)) return false;
@@ -15563,7 +15639,7 @@
             const year = Number(fieldValue);
             if (year < range[0] || year > range[1]) return false;
           } else if (!(fieldValue.match(/\d{3,4}/g) || []).some(year => Number(year) >= range[0] && Number(year) <= range[1])) return false;
-        } else if (!fieldValue.includes(clause.value)) return false;
+        } else if (!fieldValue.includes(clause.value) && !fuzzyTextContains(fieldValue, clause.value)) return false;
       }
     }
     return true;
