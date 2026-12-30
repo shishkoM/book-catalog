@@ -3211,10 +3211,14 @@
         return lists ? yield* BookCatalogQuery.intersect(lists, scratch) : null;
       }
       const tokenLists = grams.map(gram => byGram.get(gram) || EMPTY_SEARCH_POSITIONS);
-      const tokens = yield* BookCatalogQuery.intersect(tokenLists, scratch);
+      // Exact intersection loses tokens containing a bounded typo (for
+      // example an inserted final letter). A union is a safe candidate
+      // superset; the bounded verifier below decides which tokens qualify.
+      const tokens = yield* BookCatalogQuery.union(tokenLists, index.tokenDictionary.length, scratch);
+      const typoLimit = fuzzyWordLimit(word);
       for (let i = 0; i < tokens.length; i++) {
         const token = index.tokenDictionary[tokens[i]];
-        if (token?.includes(word)) {
+        if (token && (token.includes(word) || (typoLimit && fuzzyTextContains(token, word)))) {
           const posting = map.get(token);
           if (posting?.length) postingLists.push(posting);
         }
