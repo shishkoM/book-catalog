@@ -3294,13 +3294,6 @@
       }
       if (!positions.length) return positions;
     }
-    if (positions?.length === 0 && query.clauses.some(clause =>
-      (clause.kind === 'text' || clause.kind === 'field') &&
-      normalizeText(clause.value).split(' ').some(word => fuzzyWordLimit(word) > 0))) {
-      // Exact gram intersections cannot contain typo variants. Return null so
-      // the cooperative exact verifier can run its bounded fuzzy fallback.
-      return null;
-    }
     return positions;
   }
 
@@ -15524,49 +15517,6 @@
     };
   }
   const advancedVerificationCache = new WeakMap();
-  function fuzzyEditDistanceWithin(left, right, limit) {
-    const a = Array.from(left), b = Array.from(right);
-    if (Math.abs(a.length - b.length) > limit) return false;
-    let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
-    for (let i = 1; i <= a.length; i++) {
-      const current = new Array(b.length + 1); current[0] = i;
-      let rowMinimum = i;
-      for (let j = 1; j <= b.length; j++) {
-        current[j] = Math.min(previous[j] + 1, current[j - 1] + 1,
-          previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-        rowMinimum = Math.min(rowMinimum, current[j]);
-      }
-      if (rowMinimum > limit) return false;
-      previous = current;
-    }
-    return previous[b.length] <= limit;
-  }
-  function fuzzyWordLimit(word) {
-    const length = Array.from(word).length;
-    return length >= 8 ? 2 : length >= 4 ? 1 : 0;
-  }
-  function fuzzyTextContains(haystack, queryValue) {
-    if (haystack.includes(queryValue)) return true;
-    const queryWords = normalizeText(queryValue).split(' ').filter(Boolean);
-    if (!queryWords.length || queryWords.some(word => !fuzzyWordLimit(word))) return false;
-    const words = haystack.split(' ').filter(Boolean);
-    const compactQuery = queryWords.join('');
-    // Also accept a misplaced space inside one catalogue word, but only when
-    // joining the query words produces a near-exact word-sized candidate.
-    for (let start = 0; start < words.length; start++) {
-      for (let width = 1; width <= Math.min(4, queryWords.length + 1, words.length - start); width++) {
-        const candidate = words.slice(start, start + width).join('');
-        if (fuzzyEditDistanceWithin(candidate, compactQuery, Math.max(...queryWords.map(fuzzyWordLimit)))) return true;
-      }
-    }
-    // A single mistyped or omitted/added Hebrew letter is tolerated per word.
-    for (const queryWord of queryWords) {
-      const limit = fuzzyWordLimit(queryWord);
-      if (!words.some(word => fuzzyEditDistanceWithin(word, queryWord, limit))) return false;
-    }
-    return true;
-  }
-
   function matchesAdvancedQuery(book, parsedQuery) {
     if (!parsedQuery?.clauses?.length) return true;
     let plan = advancedVerificationCache.get(parsedQuery);
@@ -15597,7 +15547,7 @@
       }
       if (clause.kind === 'text') {
         haystack ??= bookSearchHaystack(book);
-        if (!words.every(word => haystack.includes(word)) && !fuzzyTextContains(haystack, clause.value)) return false;
+        for (const word of words) if (!haystack.includes(word)) return false;
       } else if (clause.kind === 'not') {
         haystack ??= bookSearchHaystack(book);
         if (haystack.includes(clause.value)) return false;
@@ -15613,7 +15563,7 @@
             const year = Number(fieldValue);
             if (year < range[0] || year > range[1]) return false;
           } else if (!(fieldValue.match(/\d{3,4}/g) || []).some(year => Number(year) >= range[0] && Number(year) <= range[1])) return false;
-        } else if (!fieldValue.includes(clause.value) && !fuzzyTextContains(fieldValue, clause.value)) return false;
+        } else if (!fieldValue.includes(clause.value)) return false;
       }
     }
     return true;
