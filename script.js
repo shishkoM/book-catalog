@@ -15601,7 +15601,8 @@
         if (!alternatives.some(query => matchesAdvancedQuery(book, query))) return false;
         continue;
       }
-      if (rawMatcher && (coldQueryDocBytes >= COLD_QUERY_DOC_LIMIT - 4096 || (plan.mixedField && singleText)) && haystack === undefined) {
+      if (rawMatcher && !(clause.kind === 'text' && singleText && fuzzyWordLimit(words[0])) &&
+          (coldQueryDocBytes >= COLD_QUERY_DOC_LIMIT - 4096 || (plan.mixedField && singleText)) && haystack === undefined) {
         const word = clause.kind === 'text' ? words[0] : clause.value;
         const found = singleText && plan.mixedField ? exactIndependentWordMatch(book, rawMatcher, word) : exactOverflowWordMatch(book, rawMatcher, word);
         if (clause.kind === 'not' ? found : !found) return false;
