@@ -15543,7 +15543,7 @@
   function fuzzyWordLimit(word) {
     // Approximate matching is for lexical words only. Numeric identifiers,
     // years and ranges must retain their exact/range semantics.
-    if (!/[a-z\\u05d0-\\u05ea]/i.test(word)) return 0;
+    if (!/[a-z\u05d0-\u05ea]/i.test(word)) return 0;
     const length = Array.from(word).length;
     return length >= 8 ? 2 : length >= 4 ? 1 : 0;
   }
