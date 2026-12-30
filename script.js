@@ -15550,9 +15550,15 @@
     // years and ranges must retain their exact/range semantics.
     if (!/[a-z\u05d0-\u05ea]/i.test(word)) return 0;
     const length = Array.from(word).length;
-    // Four-letter Hebrew words are too ambiguous for approximate matching.
-    // Keep them exact; longer words allow one bounded edit.
-    return length >= 8 ? 2 : length >= 5 ? 1 : 0;
+    return length >= 8 ? 2 : length >= 4 ? 1 : 0;
+  }
+  function fuzzyTokenMatches(candidate, queryWord) {
+    const length = Array.from(queryWord).length;
+    // Four-letter queries only tolerate one insertion/deletion, not
+    // substitutions. This catches a duplicated/missing character while
+    // avoiding broad fuzzy matches on short Hebrew words.
+    if (length === 4 && Math.abs(Array.from(candidate).length - length) !== 1) return false;
+    return fuzzyEditDistanceWithin(candidate, queryWord, fuzzyWordLimit(queryWord));
   }
   function fuzzyTextContains(haystack, queryValue) {
     if (haystack.includes(queryValue)) return true;
@@ -15569,7 +15575,7 @@
         let candidate = '';
         for (let width = 1; width <= Math.min(4, words.length - start); width++) {
           candidate += words[start + width - 1];
-          if (fuzzyEditDistanceWithin(candidate, queryWord, limit)) return true;
+          if (fuzzyTokenMatches(candidate, queryWord)) return true;
           if (candidate.length > queryWord.length + limit) break;
         }
       }
@@ -15577,7 +15583,7 @@
     }
     return queryWords.every(queryWord => {
       const limit = fuzzyWordLimit(queryWord);
-      return words.some(word => fuzzyEditDistanceWithin(word, queryWord, limit));
+      return words.some(word => fuzzyTokenMatches(word, queryWord));
     });
   }
 
