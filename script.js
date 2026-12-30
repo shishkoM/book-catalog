@@ -15550,7 +15550,9 @@
     // years and ranges must retain their exact/range semantics.
     if (!/[a-z\u05d0-\u05ea]/i.test(word)) return 0;
     const length = Array.from(word).length;
-    return length >= 8 ? 2 : length >= 4 ? 1 : 0;
+    // Four-letter Hebrew words are too ambiguous for approximate matching.
+    // Keep them exact; longer words allow one bounded edit.
+    return length >= 8 ? 2 : length >= 5 ? 1 : 0;
   }
   function fuzzyTextContains(haystack, queryValue) {
     if (haystack.includes(queryValue)) return true;
