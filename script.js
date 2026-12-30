@@ -15541,6 +15541,9 @@
     return previous[b.length] <= limit;
   }
   function fuzzyWordLimit(word) {
+    // Approximate matching is for lexical words only. Numeric identifiers,
+    // years and ranges must retain their exact/range semantics.
+    if (!/[a-z\\u05d0-\\u05ea]/i.test(word)) return 0;
     const length = Array.from(word).length;
     return length >= 8 ? 2 : length >= 4 ? 1 : 0;
   }
@@ -15600,7 +15603,9 @@
       }
       if (clause.kind === 'text') {
         haystack ??= bookSearchHaystack(book);
-        for (const word of words) if (!haystack.includes(word)) return false;
+        for (const word of words) {
+          if (!haystack.includes(word) && !fuzzyTextContains(haystack, word)) return false;
+        }
       } else if (clause.kind === 'not') {
         haystack ??= bookSearchHaystack(book);
         if (haystack.includes(clause.value)) return false;
