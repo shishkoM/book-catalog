@@ -876,6 +876,24 @@
   // event; missing either event leaves sdkCall retrying for up to ~60 seconds
   // and, more importantly, leaves the background instance misidentified as
   // foreground. No SDK calls are made until both lifecycle events have arrived.
+  let lastAutomaticResumeRefreshAt = 0;
+  const AUTOMATIC_RESUME_REFRESH_INTERVAL = 15 * 60 * 1000;
+  function scheduleAutomaticResumeRefresh() {
+    if (appRunMode === 'background' || state.refreshSettings.auto !== true ||
+        standaloneMode || catalogRestoreDisposed || catalogRefreshInProgress) return;
+    const now = Date.now();
+    if (now - lastAutomaticResumeRefreshAt < AUTOMATIC_RESUME_REFRESH_INTERVAL) return;
+    lastAutomaticResumeRefreshAt = now;
+    // Otzaria may suspend the foreground WebView and terminate the one-shot
+    // background contribution. Refresh on resume instead of assuming a timer
+    // can run while the host has suspended this plugin.
+    void Promise.resolve().then(() => {
+      if (pluginSuspended || catalogRestoreDisposed || catalogRefreshInProgress ||
+          appRunMode === 'background' || state.refreshSettings.auto !== true) return;
+      return refreshLibraries();
+    }).catch(error => console.warn('[book-catalog] automatic resume refresh failed', error));
+  }
+
   function registerLifecycleListeners() {
     if (lifecycleListenersRegistered || !window.Otzaria) return;
     lifecycleListenersRegistered = true;
@@ -918,6 +936,7 @@
       if (appRunMode !== 'background') {
         scheduleShortSearchWarmup();
         scheduleIndexReleaseMaintenance('plugin-resumed');
+        scheduleAutomaticResumeRefresh();
       }
     });
   }
