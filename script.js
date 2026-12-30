@@ -3211,11 +3211,12 @@
         return lists ? yield* BookCatalogQuery.intersect(lists, scratch) : null;
       }
       const tokenLists = grams.map(gram => byGram.get(gram) || EMPTY_SEARCH_POSITIONS);
-      // Exact intersection loses tokens containing a bounded typo (for
-      // example an inserted final letter). A union is a safe candidate
-      // superset; the bounded verifier below decides which tokens qualify.
-      const tokens = yield* BookCatalogQuery.union(tokenLists, index.tokenDictionary.length, scratch);
       const typoLimit = fuzzyWordLimit(word);
+      // Keep the exact, selective gram intersection for ordinary queries.
+      // Only typo-tolerant lexical queries need a wider candidate superset.
+      const tokens = typoLimit
+        ? yield* BookCatalogQuery.union(tokenLists, index.tokenDictionary.length, scratch)
+        : yield* BookCatalogQuery.intersect(tokenLists, scratch);
       for (let i = 0; i < tokens.length; i++) {
         const token = index.tokenDictionary[tokens[i]];
         if (token && (token.includes(word) || (typoLimit && fuzzyTextContains(token, word)))) {
@@ -4090,7 +4091,7 @@
     // postings for clauses already proved by it; intersect only new constraints.
     const narrowed = Boolean(!history.exact && history.record);
     const pending = narrowed ? { clauses: query.clauses.filter(clause =>
-      !history.record.clauses.some(previous => clauseImplies(clause, previous))) } : query;
+      !history.record.clauses.some(previous => clauseImplies(previous, clause))) } : query;
     const compact = !history.exact && useIndexes && state.refreshSettings.indexesEnabled &&
       state.refreshSettings.indexes?.search !== false ? yield* largeMaskCandidates(books, pending, scratch, narrowed ? history.record.positions : null) : null;
     let candidates = history.exact ? history.record.positions : compact ? compact.positions : yield* numericSearchCandidatePositions(books, pending, scratch, useIndexes);
@@ -4113,7 +4114,7 @@
       !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
     const residual = { clauses: query.clauses.filter(clause => {
       if (compact?.proved.has(clause)) return false;
-      if (narrowed && history.record.clauses.some(previous => clauseImplies(clause, previous))) return false;
+      if (narrowed && history.record.clauses.some(previous => clauseImplies(previous, clause))) return false;
       if (indexedCandidates && useIndexes && state.refreshSettings.indexesEnabled &&
           state.refreshSettings.indexes?.fieldSearch !== false && clause.kind === 'field' &&
           !(clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) {
