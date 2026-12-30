@@ -4114,7 +4114,7 @@
       !indexNeedsTitleRepair(searchIndexCache.index) ? searchIndexCache.index : null;
     const residual = { clauses: query.clauses.filter(clause => {
       if (compact?.proved.has(clause)) return false;
-      if (narrowed && history.record.clauses.some(previous => clauseImplies(previous, clause))) return false;
+      if (narrowed && history.record.clauses.some(previous => clauseImplies(clause, previous))) return false;
       if (indexedCandidates && useIndexes && state.refreshSettings.indexesEnabled &&
           state.refreshSettings.indexes?.fieldSearch !== false && clause.kind === 'field' &&
           !(clause.field === 'printingYear' && /^\d{3,4}\s*[-–—]\s*\d{3,4}$/.test(clause.rawValue || ''))) {
